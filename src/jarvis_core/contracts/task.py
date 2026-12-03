@@ -1,0 +1,50 @@
+"""Task contract — top-level task record and aggregation policy."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Optional, Tuple
+
+from jarvis_core.contracts.common import SCHEMA_VERSION, FailureRecord
+
+
+class TaskState(str, Enum):
+    PROPOSED = "proposed"
+    AUTHORIZED = "authorized"
+    EXECUTING = "executing"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
+    OBSERVING = "observing"
+    VERIFIED = "verified"
+    UNVERIFIED = "unverified"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class TaskAggregationPolicy(str, Enum):
+    ALL_REQUIRED_VERIFIED = "all_required_verified"
+
+
+@dataclass(frozen=True, slots=True)
+class TaskRecord:
+    task_id: str
+    correlation_id: str
+    trace_id: str
+    goal_summary: str
+    initiated_by: str
+    state: TaskState = TaskState.PROPOSED
+    aggregation_policy: TaskAggregationPolicy = TaskAggregationPolicy.ALL_REQUIRED_VERIFIED
+    action_ids: Tuple[str, ...] = ()
+    created_at_utc: str = ""
+    updated_at_utc: str = ""
+    expires_at_utc: Optional[str] = None
+    cancellation_requested: bool = False
+    has_unverified_side_effects: bool = False
+    optional_failures: Tuple[str, ...] = ()
+    optional_unverified: Tuple[str, ...] = ()
+    failure: Optional[FailureRecord] = None
+    version: str = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if not self.task_id or not self.trace_id or not self.correlation_id:
+            raise ValueError("task_id, trace_id, and correlation_id must be non-empty")

@@ -1,0 +1,309 @@
+"""Trusted, versioned, allowlisted verification predicate registry."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Dict, Mapping, Optional, Tuple
+
+from jarvis_core.contracts.action import ExpectedEffect
+from jarvis_core.contracts.common import (
+    EvidenceSourceTrust,
+    FailureCategory,
+    FailureRecord,
+    JsonValue,
+    utc_now_iso,
+)
+from jarvis_core.contracts.observation import ObservationCompleteness, ObservationRecord
+from jarvis_core.contracts.verification import (
+    PredicateEvaluation,
+    VerificationOutcome,
+    VerificationRecord,
+)
+from jarvis_core.ports.executor import EvidenceStorePort
+
+PredicateFn = Callable[
+    [ExpectedEffect, ObservationRecord, EvidenceStorePort],
+    Tuple[VerificationOutcome, str],
+]
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredPredicate:
+    predicate_id: str
+    version: str
+    evaluator_id: str
+    fn: PredicateFn
+
+
+class TrustedPredicateRegistry:
+    """Allowlisted predicate registry that enforces independent observation."""
+
+    def __init__(self) -> None:
+        self._predicates: Dict[Tuple[str, str], RegisteredPredicate] = {}
+        self._register_defaults()
+
+    def register(
+        self, predicate_id: str, version: str, evaluator_id: str, fn: PredicateFn
+    ) -> None:
+        self._predicates[(predicate_id, version)] = RegisteredPredicate(
+            predicate_id=predicate_id,
+            version=version,
+            evaluator_id=evaluator_id,
+            fn=fn,
+        )
+
+    def has(self, predicate_id: str, version: str) -> bool:
+        return (predicate_id, version) in self._predicates
+
+    def evaluate_effects(
+        self,
+        *,
+        verification_id: str,
+        attempt_id: str,
+        action_id: str,
+        task_id: str,
+        adapter_id: str,
+        expected_effects: Tuple[ExpectedEffect, ...],
+        observations: Tuple[ObservationRecord, ...],
+        evidence_store: EvidenceStorePort,
+        trace_id: str,
+    ) -> VerificationRecord:
+        """Evaluate expected effects strictly against independent, integrity-checked observations."""
+        # 1. Enforce independent observation path
+        trusted_obs = [
+            obs
+            for obs in observations
+            if obs.observer_trust == EvidenceSourceTrust.INDEPENDENT_TRUSTED
+            and obs.observer_id != adapter_id
+        ]
+        if not trusted_obs:
+            return VerificationRecord(
+                verification_id=verification_id,
+                attempt_id=attempt_id,
+                action_id=action_id,
+                task_id=task_id,
+                outcome=VerificationOutcome.UNVERIFIED,
+                independent_observer_verified=False,
+                observation_ids=tuple(o.observation_id for o in observations),
+                verified_at_utc=utc_now_iso(),
+                failure=FailureRecord(
+                    category=FailureCategory.UNTRUSTED_EVIDENCE,
+                    code="no_independent_observation",
+                    message="No independent trusted observation available; adapter self-reports cannot prove outcomes.",
+                    retryable=False,
+                    requires_reconciliation=True,
+                ),
+                trace_id=trace_id,
+            )
+
+        primary_obs = trusted_obs[-1]
+
+        # 2. Verify evidence integrity in EvidenceStorePort
+        for ref in primary_obs.evidence_refs:
+            try:
+                evidence_store.get(ref)
+            except Exception as exc:
+                return VerificationRecord(
+                    verification_id=verification_id,
+                    attempt_id=attempt_id,
+                    action_id=action_id,
+                    task_id=task_id,
+                    outcome=VerificationOutcome.UNVERIFIED,
+                    independent_observer_verified=False,
+                    observation_ids=(primary_obs.observation_id,),
+                    verified_at_utc=utc_now_iso(),
+                    failure=FailureRecord(
+                        category=FailureCategory.UNTRUSTED_EVIDENCE,
+                        code="evidence_integrity_failed",
+                        message=f"Evidence integrity check failed for {ref.evidence_id}: {exc}",
+                        retryable=False,
+                        requires_reconciliation=True,
+                    ),
+                    trace_id=trace_id,
+                )
+
+        if primary_obs.completeness == ObservationCompleteness.UNAVAILABLE:
+            return VerificationRecord(
+                verification_id=verification_id,
+                attempt_id=attempt_id,
+                action_id=action_id,
+                task_id=task_id,
+                outcome=VerificationOutcome.UNVERIFIED,
+                independent_observer_verified=False,
+                observation_ids=(primary_obs.observation_id,),
+                verified_at_utc=utc_now_iso(),
+                failure=FailureRecord(
+                    category=FailureCategory.OBSERVATION_FAILURE,
+                    code="observation_unavailable",
+                    message="Independent observation was unavailable.",
+                    retryable=False,
+                    requires_reconciliation=True,
+                ),
+                trace_id=trace_id,
+            )
+
+        if not expected_effects:
+            return VerificationRecord(
+                verification_id=verification_id,
+                attempt_id=attempt_id,
+                action_id=action_id,
+                task_id=task_id,
+                outcome=VerificationOutcome.UNVERIFIED,
+                independent_observer_verified=True,
+                observation_ids=(primary_obs.observation_id,),
+                verified_at_utc=utc_now_iso(),
+                failure=FailureRecord(
+                    category=FailureCategory.VERIFICATION_INCONCLUSIVE,
+                    code="no_expected_effects",
+                    message="Action declared no expected effects to verify.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                trace_id=trace_id,
+            )
+
+        # 3. Evaluate each expected effect with allowlisted predicate
+        evals: list[PredicateEvaluation] = []
+        any_required_failed = False
+        any_required_unverified = False
+
+        for effect in expected_effects:
+            reg = self._predicates.get((effect.predicate_id, effect.predicate_version))
+            if reg is None:
+                outcome = VerificationOutcome.FAILED
+                reason = f"Unregistered or untrusted predicate {effect.predicate_id}@{effect.predicate_version}"
+                evaluator_id = "registry:reject"
+            else:
+                outcome, reason = reg.fn(effect, primary_obs, evidence_store)
+                evaluator_id = reg.evaluator_id
+
+            evals.append(
+                PredicateEvaluation(
+                    effect_id=effect.effect_id,
+                    predicate_id=effect.predicate_id,
+                    predicate_version=effect.predicate_version,
+                    evaluator_id=evaluator_id,
+                    outcome=outcome,
+                    evidence_ids=tuple(r.evidence_id for r in primary_obs.evidence_refs),
+                    reason=reason,
+                )
+            )
+            if effect.required:
+                if outcome == VerificationOutcome.FAILED:
+                    any_required_failed = True
+                elif outcome == VerificationOutcome.UNVERIFIED:
+                    any_required_unverified = True
+
+        if any_required_failed:
+            overall = VerificationOutcome.FAILED
+            failure = FailureRecord(
+                category=FailureCategory.VERIFICATION_FAILURE,
+                code="expected_effect_failed",
+                message="One or more required expected effects were conclusively contradicted.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+        elif any_required_unverified:
+            overall = VerificationOutcome.UNVERIFIED
+            failure = FailureRecord(
+                category=FailureCategory.VERIFICATION_INCONCLUSIVE,
+                code="expected_effect_unverified",
+                message="One or more required expected effects could not be conclusively verified.",
+                retryable=False,
+                requires_reconciliation=True,
+            )
+        else:
+            overall = VerificationOutcome.VERIFIED
+            failure = None
+
+        return VerificationRecord(
+            verification_id=verification_id,
+            attempt_id=attempt_id,
+            action_id=action_id,
+            task_id=task_id,
+            outcome=overall,
+            independent_observer_verified=True,
+            predicate_evaluations=tuple(evals),
+            observation_ids=(primary_obs.observation_id,),
+            verified_at_utc=utc_now_iso(),
+            failure=failure,
+            trace_id=trace_id,
+        )
+
+    def _register_defaults(self) -> None:
+        self.register("fs.file_exists", "1.0", "builtin:fs:1.0", _eval_file_exists)
+        self.register(
+            "fs.content_sha256_equals",
+            "1.0",
+            "builtin:fs:1.0",
+            _eval_content_sha256_equals,
+        )
+        self.register("ui.window_exists", "1.0", "builtin:ui:1.0", _eval_window_exists)
+        self.register(
+            "ui.control_value_equals",
+            "1.0",
+            "builtin:ui:1.0",
+            _eval_control_value_equals,
+        )
+
+
+def _eval_file_exists(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state: Mapping[str, JsonValue] = obs.structured_state
+    if "file_exists" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'file_exists'"
+    expected = bool(effect.parameters.get("expected", True))
+    actual = bool(state["file_exists"])
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"file_exists == {expected}"
+    return VerificationOutcome.FAILED, f"Expected file_exists={expected}, observed {actual}"
+
+
+def _eval_content_sha256_equals(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if not state.get("file_exists", False):
+        return VerificationOutcome.FAILED, "Target file does not exist"
+    actual_hash = state.get("content_sha256")
+    if not isinstance(actual_hash, str):
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'content_sha256'"
+    expected_hash = effect.parameters.get("sha256")
+    if actual_hash == expected_hash:
+        return VerificationOutcome.VERIFIED, "File SHA-256 matches expected content"
+    return VerificationOutcome.FAILED, f"SHA-256 mismatch: expected {expected_hash}, got {actual_hash}"
+
+
+def _eval_window_exists(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if "window_exists" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'window_exists'"
+    expected = bool(effect.parameters.get("expected", True))
+    actual = bool(state["window_exists"])
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"window_exists == {expected}"
+    return VerificationOutcome.FAILED, f"Expected window_exists={expected}, observed {actual}"
+
+
+def _eval_control_value_equals(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if "control_value" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'control_value'"
+    expected = effect.parameters.get("expected_value")
+    actual = state["control_value"]
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, "Control value matches expected"
+    return VerificationOutcome.FAILED, f"Control value mismatch: expected {expected!r}, got {actual!r}"
