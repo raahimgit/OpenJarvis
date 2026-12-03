@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import uuid
 from typing import Callable, Dict, Mapping, Optional, Tuple
 
-from jarvis_core.contracts.action import ExpectedEffect
+from jarvis_core.contracts.action import ExpectedEffect, Precondition
 from jarvis_core.contracts.common import (
     EvidenceSourceTrust,
     FailureCategory,
@@ -17,6 +18,7 @@ from jarvis_core.contracts.observation import ObservationCompleteness, Observati
 from jarvis_core.contracts.verification import (
     PredicateEvaluation,
     VerificationOutcome,
+    VerificationPhase,
     VerificationRecord,
 )
 from jarvis_core.ports.executor import EvidenceStorePort
@@ -55,11 +57,78 @@ class TrustedPredicateRegistry:
     def has(self, predicate_id: str, version: str) -> bool:
         return (predicate_id, version) in self._predicates
 
+    def evaluate_preconditions(
+        self,
+        *,
+        adapter_id: str,
+        action_id: str,
+        preflight_check_id: str,
+        preconditions: Tuple[Precondition, ...],
+        observation: ObservationRecord,
+        evidence_store: EvidenceStorePort,
+        verification_id: Optional[str] = None,
+    ) -> Tuple[Optional[FailureRecord], VerificationRecord]:
+        """Evaluate all declared preconditions against a fresh independent observation."""
+        ver_id = verification_id or f"ver-{uuid.uuid4().hex[:12]}"
+        if not preconditions:
+            ver = VerificationRecord(
+                verification_id=ver_id,
+                attempt_id=None,
+                action_id=action_id,
+                task_id=observation.task_id,
+                outcome=VerificationOutcome.VERIFIED,
+                independent_observer_verified=observation.observer_trust == EvidenceSourceTrust.INDEPENDENT_TRUSTED,
+                observation_ids=(observation.observation_id,),
+                verified_at_utc=utc_now_iso(),
+                phase=VerificationPhase.PRECONDITION,
+                preflight_check_id=preflight_check_id,
+                trace_id=observation.trace_id,
+            )
+            return None, ver
+
+        effects = tuple(
+            ExpectedEffect(
+                effect_id=f"pre-{idx}",
+                predicate_id=p.predicate_id,
+                predicate_version=p.predicate_version,
+                target_id=p.target_id,
+                parameters=p.parameters,
+                required=True,
+            )
+            for idx, p in enumerate(preconditions)
+        )
+        ver = self.evaluate_effects(
+            verification_id=ver_id,
+            attempt_id=None,
+            action_id=action_id,
+            task_id=observation.task_id,
+            adapter_id=adapter_id,
+            expected_effects=effects,
+            observations=(observation,),
+            evidence_store=evidence_store,
+            trace_id=observation.trace_id,
+            phase=VerificationPhase.PRECONDITION,
+            preflight_check_id=preflight_check_id,
+        )
+        if ver.outcome == VerificationOutcome.VERIFIED:
+            return None, ver
+        reason = ver.failure.message if ver.failure else "Precondition not satisfied"
+        return (
+            FailureRecord(
+                category=FailureCategory.PRECONDITION_FAILED,
+                code="precondition_failed",
+                message=reason,
+                retryable=False,
+                requires_reconciliation=False,
+            ),
+            ver,
+        )
+
     def evaluate_effects(
         self,
         *,
         verification_id: str,
-        attempt_id: str,
+        attempt_id: Optional[str],
         action_id: str,
         task_id: str,
         adapter_id: str,
@@ -67,6 +136,8 @@ class TrustedPredicateRegistry:
         observations: Tuple[ObservationRecord, ...],
         evidence_store: EvidenceStorePort,
         trace_id: str,
+        phase: VerificationPhase = VerificationPhase.POST_EXECUTION,
+        preflight_check_id: Optional[str] = None,
     ) -> VerificationRecord:
         """Evaluate expected effects strictly against independent, integrity-checked observations."""
         # 1. Enforce independent observation path
@@ -93,6 +164,8 @@ class TrustedPredicateRegistry:
                     retryable=False,
                     requires_reconciliation=True,
                 ),
+                phase=phase,
+                preflight_check_id=preflight_check_id,
                 trace_id=trace_id,
             )
 
@@ -119,7 +192,9 @@ class TrustedPredicateRegistry:
                         retryable=False,
                         requires_reconciliation=True,
                     ),
-                    trace_id=trace_id,
+                    phase=phase,
+                preflight_check_id=preflight_check_id,
+                trace_id=trace_id,
                 )
 
         if primary_obs.completeness == ObservationCompleteness.UNAVAILABLE:
@@ -139,6 +214,8 @@ class TrustedPredicateRegistry:
                     retryable=False,
                     requires_reconciliation=True,
                 ),
+                phase=phase,
+                preflight_check_id=preflight_check_id,
                 trace_id=trace_id,
             )
 
@@ -159,6 +236,8 @@ class TrustedPredicateRegistry:
                     retryable=False,
                     requires_reconciliation=False,
                 ),
+                phase=phase,
+                preflight_check_id=preflight_check_id,
                 trace_id=trace_id,
             )
 
@@ -227,6 +306,8 @@ class TrustedPredicateRegistry:
             observation_ids=(primary_obs.observation_id,),
             verified_at_utc=utc_now_iso(),
             failure=failure,
+            phase=phase,
+            preflight_check_id=preflight_check_id,
             trace_id=trace_id,
         )
 

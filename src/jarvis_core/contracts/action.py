@@ -96,8 +96,14 @@ class ActionRecord:
     state: ActionState = ActionState.PROPOSED
     active_permission_decision_id: Optional[str] = None
     attempt_ids: Tuple[str, ...] = ()
+    rejected_attempt_ids: Tuple[str, ...] = ()
     trace_id: str = ""
     version: str = SCHEMA_VERSION
+
+    @property
+    def all_attempt_ids(self) -> Tuple[str, ...]:
+        """Return all persisted attempt IDs (execution + pre-execution rejected/cancelled)."""
+        return self.attempt_ids + self.rejected_attempt_ids
 
     def __post_init__(self) -> None:
         if not self.action_id or not self.task_id:

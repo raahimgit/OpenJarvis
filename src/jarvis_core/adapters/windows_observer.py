@@ -1,0 +1,340 @@
+"""Read-only Windows UI Automation observer implementing DesktopObserverPort."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+
+from jarvis_core.contracts.action import ActionRecord
+from jarvis_core.contracts.common import (
+    EvidenceRef,
+    EvidenceSourceTrust,
+    FailureCategory,
+    FailureRecord,
+    SensitivityClass,
+    utc_now_iso,
+)
+from jarvis_core.contracts.observation import (
+    ObservationCompleteness,
+    ObservationMethod,
+    ObservationRecord,
+)
+from jarvis_core.ports.executor import EvidenceStorePort
+
+CommandRunner = Callable[[Sequence[str], float], str]
+
+_SENSITIVE_TEXT_RE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._\-]{16,})"
+)
+
+_ERROR_CODE_MAP: Dict[str, FailureCategory] = {
+    "target_not_found": FailureCategory.TARGET_NOT_FOUND,
+    "target_ambiguous": FailureCategory.TARGET_AMBIGUOUS,
+    "target_stale": FailureCategory.TARGET_STALE,
+    "access_denied": FailureCategory.OBSERVATION_FAILURE,
+    "timeout": FailureCategory.OBSERVATION_FAILURE,
+    "provider_unavailable": FailureCategory.OBSERVATION_FAILURE,
+    "observer_error": FailureCategory.OBSERVATION_FAILURE,
+}
+
+
+def _default_runner(args: Sequence[str], timeout_seconds: float) -> str:
+    proc = subprocess.run(
+        list(args),
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+        check=False,
+    )
+    if proc.returncode != 0 and not proc.stdout.strip():
+        raise RuntimeError(
+            f"Windows UIA helper exited with code {proc.returncode}: {proc.stderr.strip()}"
+        )
+    return proc.stdout
+
+
+def _redact_text(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    return _SENSITIVE_TEXT_RE.sub("[REDACTED]", value)
+
+
+def _sanitize_tree(node: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if node is None:
+        return None
+    cleaned = dict(node)
+    if isinstance(cleaned.get("text"), str):
+        cleaned["text"] = _redact_text(cleaned["text"])
+    if isinstance(cleaned.get("name"), str):
+        cleaned["name"] = _redact_text(cleaned["name"])
+    children = cleaned.get("children")
+    if isinstance(children, list):
+        cleaned["children"] = [_sanitize_tree(c) for c in children if isinstance(c, dict)]
+    return cleaned
+
+
+def _find_control_value(
+    node: Optional[Dict[str, Any]],
+    *,
+    automation_id: Optional[str],
+    control_name: Optional[str],
+) -> Optional[str]:
+    if not isinstance(node, dict):
+        return None
+    if automation_id and node.get("automation_id") == automation_id:
+        text = node.get("text")
+        return str(text) if text is not None else None
+    if control_name and node.get("name") == control_name:
+        text = node.get("text")
+        return str(text) if text is not None else None
+    for child in node.get("children") or []:
+        found = _find_control_value(
+            child, automation_id=automation_id, control_name=control_name
+        )
+        if found is not None:
+            return found
+    return None
+
+
+class WindowsObserverAdapter:
+    """Strictly read-only DesktopObserverPort backed by the native C# UIA helper."""
+
+    observer_id = "windows.uia.observer:1.0"
+    observer_trust = EvidenceSourceTrust.INDEPENDENT_TRUSTED
+
+    def __init__(
+        self,
+        *,
+        evidence_store: EvidenceStorePort,
+        helper_exe_path: Optional[str | Path] = None,
+        runner: Optional[CommandRunner] = None,
+        default_timeout_ms: int = 4000,
+    ) -> None:
+        self._evidence_store = evidence_store
+        self._helper_exe = (
+            Path(helper_exe_path)
+            if helper_exe_path is not None
+            else Path(__file__).resolve().parent / "windows_uia" / "JarvisWinObserver.exe"
+        )
+        self._runner = runner or _default_runner
+        self._default_timeout_ms = default_timeout_ms
+
+    def enumerate_windows(self, *, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Enumerate accessible top-level desktop windows (read-only)."""
+        eff_timeout = timeout_ms or self._default_timeout_ms
+        args = [str(self._helper_exe), "--mode", "enumerate", "--timeout-ms", str(eff_timeout)]
+        return self._invoke_helper(args, eff_timeout)
+
+    def inspect_window(
+        self,
+        *,
+        hwnd: Optional[str] = None,
+        process_id: Optional[int] = None,
+        process_name: Optional[str] = None,
+        title_contains: Optional[str] = None,
+        max_depth: int = 4,
+        max_nodes: int = 250,
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Inspect a selected window's UIA tree (read-only)."""
+        eff_timeout = timeout_ms or self._default_timeout_ms
+        args: List[str] = [
+            str(self._helper_exe),
+            "--mode",
+            "inspect",
+            "--max-depth",
+            str(max_depth),
+            "--max-nodes",
+            str(max_nodes),
+            "--timeout-ms",
+            str(eff_timeout),
+        ]
+        if hwnd:
+            args.extend(["--hwnd", str(hwnd)])
+        if process_id is not None:
+            args.extend(["--pid", str(process_id)])
+        if process_name:
+            args.extend(["--process-name", str(process_name)])
+        if title_contains:
+            args.extend(["--title-contains", str(title_contains)])
+        return self._invoke_helper(args, eff_timeout)
+
+    def observe(
+        self,
+        *,
+        task_id: str,
+        action: ActionRecord,
+        attempt_id: Optional[str] = None,
+        preflight_check_id: Optional[str] = None,
+        trace_id: str,
+    ) -> ObservationRecord:
+        """Observe target window/desktop state and map to ObservationRecord + EvidenceRef."""
+        t0 = time.perf_counter()
+        loc: Mapping[str, Any] = action.target.semantic_locator
+        mode = str(loc.get("mode", "")).lower()
+        hwnd = loc.get("hwnd")
+        pid = loc.get("process_id")
+        proc_name = loc.get("process_name")
+        title_contains = loc.get("title_contains") or loc.get("title") or loc.get("window_key")
+
+        if mode == "enumerate" or not any([hwnd, pid, proc_name, title_contains]):
+            raw = self.enumerate_windows(timeout_ms=action.timeout_ms)
+        else:
+            raw = self.inspect_window(
+                hwnd=str(hwnd) if hwnd else None,
+                process_id=int(pid) if pid is not None else None,
+                process_name=str(proc_name) if proc_name else None,
+                title_contains=str(title_contains) if title_contains else None,
+                max_depth=int(loc.get("max_depth", 4)),
+                max_nodes=int(loc.get("max_nodes", 250)),
+                timeout_ms=min(action.timeout_ms, self._default_timeout_ms),
+            )
+
+        elapsed_ms = max(0, int((time.perf_counter() - t0) * 1000))
+        return self._map_response_to_record(
+            raw=raw,
+            task_id=task_id,
+            action=action,
+            attempt_id=attempt_id,
+            preflight_check_id=preflight_check_id,
+            trace_id=trace_id,
+            elapsed_ms=elapsed_ms,
+        )
+
+    def _invoke_helper(self, args: Sequence[str], timeout_ms: int) -> Dict[str, Any]:
+        if self._runner is _default_runner and not self._helper_exe.exists():
+            return {
+                "status": "error",
+                "completeness": "unavailable",
+                "observed_at_utc": utc_now_iso(),
+                "error_code": "provider_unavailable",
+                "error_message": f"Windows UIA helper not found at {self._helper_exe}",
+            }
+        try:
+            stdout = self._runner(args, (timeout_ms / 1000.0) + 2.0)
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "error",
+                "completeness": "unavailable",
+                "observed_at_utc": utc_now_iso(),
+                "error_code": "timeout",
+                "error_message": f"Windows UIA helper timed out after {timeout_ms}ms",
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "completeness": "unavailable",
+                "observed_at_utc": utc_now_iso(),
+                "error_code": "provider_unavailable",
+                "error_message": str(exc),
+            }
+
+        try:
+            parsed = json.loads(stdout)
+            if not isinstance(parsed, dict):
+                raise ValueError("Helper output must be a JSON object")
+            return parsed
+        except Exception as exc:
+            return {
+                "status": "error",
+                "completeness": "unavailable",
+                "observed_at_utc": utc_now_iso(),
+                "error_code": "observer_error",
+                "error_message": f"Invalid JSON from Windows UIA helper: {exc}",
+            }
+
+    def _map_response_to_record(
+        self,
+        *,
+        raw: Dict[str, Any],
+        task_id: str,
+        action: ActionRecord,
+        attempt_id: Optional[str],
+        preflight_check_id: Optional[str],
+        trace_id: str,
+        elapsed_ms: int,
+    ) -> ObservationRecord:
+        comp_str = str(raw.get("completeness", "unavailable")).lower()
+        if comp_str == "complete":
+            completeness = ObservationCompleteness.COMPLETE
+        elif comp_str == "partial":
+            completeness = ObservationCompleteness.PARTIAL
+        else:
+            completeness = ObservationCompleteness.UNAVAILABLE
+
+        error_code = raw.get("error_code")
+        failure: Optional[FailureRecord] = None
+        if raw.get("status") == "error" or error_code:
+            code_str = str(error_code or "observer_error")
+            category = _ERROR_CODE_MAP.get(code_str, FailureCategory.OBSERVATION_FAILURE)
+            failure = FailureRecord(
+                category=category,
+                code=code_str,
+                message=str(raw.get("error_message") or "Windows UIA observation error"),
+                retryable=False,
+                requires_reconciliation=True,
+            )
+
+        sanitized_tree = _sanitize_tree(raw.get("tree"))
+        state: Dict[str, Any] = {
+            "native_observer_id": raw.get("observer_id", ""),
+            "partial_reasons": raw.get("partial_reasons") or [],
+            "node_count": int(raw.get("node_count") or 0),
+            "redacted_count": int(raw.get("redacted_count") or 0),
+        }
+        if isinstance(raw.get("windows"), list):
+            state["windows"] = raw["windows"]
+        if isinstance(raw.get("selected_window"), dict):
+            state["selected_window"] = raw["selected_window"]
+            state["window_exists"] = True
+        elif error_code == "target_not_found":
+            state["window_exists"] = False
+
+        if sanitized_tree is not None:
+            state["tree"] = sanitized_tree
+            loc = action.target.semantic_locator
+            ctrl_val = _find_control_value(
+                sanitized_tree,
+                automation_id=loc.get("automation_id"),  # type: ignore[arg-type]
+                control_name=loc.get("control_name") or loc.get("control_key"),  # type: ignore[arg-type]
+            )
+            if ctrl_val is not None:
+                state["control_value"] = ctrl_val
+
+        evidence_refs: tuple[EvidenceRef, ...] = ()
+        if completeness != ObservationCompleteness.UNAVAILABLE:
+            payload_bytes = json.dumps(state, sort_keys=True).encode("utf-8")
+            ref = self._evidence_store.put(
+                payload_bytes,
+                media_type="application/json",
+                source_identity=self.observer_id,
+                source_trust=self.observer_trust,
+                sensitivity=SensitivityClass.INTERNAL,
+            )
+            evidence_refs = (ref,)
+
+        return ObservationRecord(
+            observation_id=f"obs-{uuid.uuid4().hex[:12]}",
+            attempt_id=attempt_id,
+            action_id=action.action_id,
+            task_id=task_id,
+            target_id=action.target.target_id,
+            observer_id=self.observer_id,
+            observer_trust=self.observer_trust,
+            method=ObservationMethod.DIRECT_STATE_QUERY,
+            is_direct=True,
+            completeness=completeness,
+            observed_at_utc=str(raw.get("observed_at_utc") or utc_now_iso()),
+            freshness_ms=elapsed_ms,
+            structured_state=state,
+            evidence_refs=evidence_refs,
+            failure=failure,
+            preflight_check_id=preflight_check_id,
+            trace_id=trace_id,
+        )

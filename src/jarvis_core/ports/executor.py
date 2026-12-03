@@ -49,7 +49,8 @@ class DesktopObserverPort(Protocol):
         *,
         task_id: str,
         action: ActionRecord,
-        attempt_id: str,
+        attempt_id: Optional[str] = None,
+        preflight_check_id: Optional[str] = None,
         trace_id: str,
     ) -> ObservationRecord:
         """Capture an independent observation of the target's actual state."""

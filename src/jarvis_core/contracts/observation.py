@@ -33,7 +33,7 @@ class ObservationCompleteness(str, Enum):
 @dataclass(frozen=True, slots=True)
 class ObservationRecord:
     observation_id: str
-    attempt_id: str
+    attempt_id: Optional[str]
     action_id: str
     task_id: str
     target_id: str
@@ -49,6 +49,7 @@ class ObservationRecord:
     )
     evidence_refs: Tuple[EvidenceRef, ...] = ()
     failure: Optional[FailureRecord] = None
+    preflight_check_id: Optional[str] = None
     trace_id: str = ""
     version: str = SCHEMA_VERSION
 

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Dict, Optional, Sequence, Tuple
 
 from jarvis_core.audit.events import JarvisLifecycleEvent
-from jarvis_core.audit.outbox import AuditOutboxPort, AuditPersistenceError
+from jarvis_core.audit.outbox import AuditOutboxPort
 from jarvis_core.contracts.action import ActionRecord, ActionState, IdempotencyClass
 from jarvis_core.contracts.attempt import AttemptRecord, AttemptState
 from jarvis_core.contracts.common import (
@@ -16,6 +17,7 @@ from jarvis_core.contracts.common import (
     utc_now_iso,
 )
 from jarvis_core.contracts.permission import PermissionDecision, PermissionRequest
+from jarvis_core.contracts.target import TargetIdentity
 from jarvis_core.contracts.task import TaskRecord, TaskState
 from jarvis_core.contracts.verification import VerificationOutcome
 from jarvis_core.lifecycle.policy import ApprovalPolicyEngine
@@ -45,6 +47,29 @@ class TargetResolutionError(RuntimeError):
 
 class AdapterCrashOrTimeoutError(RuntimeError):
     """Raised when an adapter crashes or times out with uncertain outcome."""
+
+
+def _parse_utc(ts: str) -> datetime:
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _is_expired(expires_at_utc: Optional[str], now: Optional[datetime] = None) -> bool:
+    if not expires_at_utc:
+        return False
+    now_dt = now or datetime.now(timezone.utc)
+    return now_dt >= _parse_utc(expires_at_utc)
+
+
+def _is_target_fresh(target: TargetIdentity, now: Optional[datetime] = None) -> bool:
+    if not target.resolved_at_utc:
+        return False
+    now_dt = now or datetime.now(timezone.utc)
+    resolved_dt = _parse_utc(target.resolved_at_utc)
+    age_ms = (now_dt - resolved_dt).total_seconds() * 1000.0
+    return age_ms <= target.freshness_ttl_ms
 
 
 class JarvisCoordinator:
@@ -100,6 +125,26 @@ class JarvisCoordinator:
         )
         self._audit_outbox.append(event)
 
+    def _latest_task(self, task: TaskRecord) -> TaskRecord:
+        return self._state_store.get_task(task.task_id) or task
+
+    def _transition_task(
+        self,
+        task: TaskRecord,
+        target_state: TaskState,
+        **updates: object,
+    ) -> TaskRecord:
+        if task.state != target_state:
+            validate_task_transition(task.state, target_state)
+        updated = replace(
+            task,
+            state=target_state,
+            updated_at_utc=utc_now_iso(),
+            **updates,  # type: ignore[arg-type]
+        )
+        self._state_store.save_task(updated)
+        return updated
+
     def propose_task(
         self,
         *,
@@ -109,31 +154,9 @@ class JarvisCoordinator:
         goal_summary: str,
         initiated_by: str,
         actions: Sequence[ActionRecord],
+        expires_at_utc: Optional[str] = None,
     ) -> TaskRecord:
         now = utc_now_iso()
-        if not actions:
-            task = TaskRecord(
-                task_id=task_id,
-                correlation_id=correlation_id,
-                trace_id=trace_id,
-                goal_summary=goal_summary,
-                initiated_by=initiated_by,
-                state=TaskState.FAILED,
-                action_ids=(),
-                created_at_utc=now,
-                updated_at_utc=now,
-                failure=FailureRecord(
-                    category=FailureCategory.INVALID_TASK,
-                    code="empty_task",
-                    message="Task must contain at least one action.",
-                    retryable=False,
-                    requires_reconciliation=False,
-                ),
-            )
-            self._emit_audit(event_type="task_failed", task=task, payload={"reason": "empty_task"})
-            self._state_store.save_task(task)
-            return task
-
         task = TaskRecord(
             task_id=task_id,
             correlation_id=correlation_id,
@@ -144,7 +167,19 @@ class JarvisCoordinator:
             action_ids=tuple(a.action_id for a in actions),
             created_at_utc=now,
             updated_at_utc=now,
+            expires_at_utc=expires_at_utc,
         )
+        if not actions:
+            failure = FailureRecord(
+                category=FailureCategory.INVALID_TASK,
+                code="empty_task",
+                message="Task must contain at least one action.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+            self._emit_audit(event_type="task_failed", task=task, payload={"reason": "empty_task"})
+            return self._transition_task(task, TaskState.FAILED, failure=failure)
+
         self._emit_audit(event_type="task_proposed", task=task, payload={"action_count": len(actions)})
         self._state_store.save_task(task)
         for action in actions:
@@ -160,7 +195,43 @@ class JarvisCoordinator:
         expires_at_utc: str,
         untrusted_context_present: bool = False,
     ) -> Tuple[ActionRecord, Optional[PermissionDecision], Optional[FailureRecord]]:
-        # Dependency check before authorization
+        task = self._latest_task(task)
+
+        # Task cancellation check
+        if task.cancellation_requested or task.state == TaskState.CANCELLED:
+            validate_action_transition(action.state, ActionState.CANCELLED)
+            cancelled = replace(action, state=ActionState.CANCELLED)
+            fail = FailureRecord(
+                category=FailureCategory.CANCELLED,
+                code="task_cancelled",
+                message="Task cancellation requested before authorization.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+            self._emit_audit(event_type="action_cancelled", task=task, action_id=action.action_id)
+            self._state_store.save_action(cancelled)
+            return cancelled, None, fail
+
+        # Task expiry check
+        if _is_expired(task.expires_at_utc):
+            validate_action_transition(action.state, ActionState.FAILED)
+            failed = replace(action, state=ActionState.FAILED)
+            fail = FailureRecord(
+                category=FailureCategory.POLICY_DENIAL,
+                code="task_expired",
+                message="Task expired before authorization.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+            self._emit_audit(
+                event_type="action_task_expired",
+                task=task,
+                action_id=action.action_id,
+            )
+            self._state_store.save_action(failed)
+            return failed, None, fail
+
+        # Dependency check: all dependencies must be VERIFIED
         dep_failure = self._check_dependencies(action)
         if dep_failure is not None:
             validate_action_transition(action.state, ActionState.FAILED)
@@ -205,6 +276,8 @@ class JarvisCoordinator:
             state=ActionState.AUTHORIZED,
             active_permission_decision_id=decision.permission_decision_id,
         )
+        if task.state == TaskState.PROPOSED:
+            task = self._transition_task(task, TaskState.AUTHORIZED)
         self._emit_audit(
             event_type="action_authorized",
             task=task,
@@ -214,6 +287,69 @@ class JarvisCoordinator:
         self._state_store.save_action(authorized)
         return authorized, decision, None
 
+    def _fail_before_consume(
+        self,
+        *,
+        task: TaskRecord,
+        action: ActionRecord,
+        decision: PermissionDecision,
+        failure: FailureRecord,
+        event_type: str,
+        target_action_state: Optional[ActionState] = None,
+        verification_id: Optional[str] = None,
+    ) -> Tuple[ActionRecord, AttemptRecord]:
+        if target_action_state is not None:
+            resolved_action_state = target_action_state
+        elif failure.category == FailureCategory.CANCELLED:
+            resolved_action_state = ActionState.CANCELLED
+        elif failure.retryable and len(action.attempt_ids) < action.max_attempts:
+            resolved_action_state = ActionState.PROPOSED
+        else:
+            resolved_action_state = ActionState.FAILED
+
+        validate_action_transition(action.state, resolved_action_state)
+
+        target_attempt_state = (
+            AttemptState.CANCELLED
+            if failure.category == FailureCategory.CANCELLED
+            else AttemptState.REJECTED
+        )
+        attempt = AttemptRecord(
+            attempt_id=f"att-{uuid.uuid4().hex[:12]}",
+            action_id=action.action_id,
+            task_id=task.task_id,
+            attempt_number=len(action.attempt_ids) + 1,
+            permission_decision_id=decision.permission_decision_id,
+            state=AttemptState.PENDING,
+            verification_id=verification_id,
+            failure=failure,
+        )
+        validate_attempt_transition(attempt.state, target_attempt_state)
+        attempt = replace(attempt, state=target_attempt_state)
+
+        updated_action = replace(
+            action,
+            state=resolved_action_state,
+            rejected_attempt_ids=action.rejected_attempt_ids + (attempt.attempt_id,),
+        )
+        payload: Dict[str, object] = {
+            "category": failure.category.value,
+            "code": failure.code,
+            "attempt_state": target_attempt_state.value,
+        }
+        if verification_id is not None:
+            payload["verification_id"] = verification_id
+        self._emit_audit(
+            event_type=event_type,
+            task=task,
+            action_id=action.action_id,
+            attempt_id=attempt.attempt_id,
+            payload=payload,
+        )
+        self._state_store.save_attempt(attempt)
+        self._state_store.save_action(updated_action)
+        return updated_action, attempt
+
     def execute_action(
         self,
         *,
@@ -222,36 +358,64 @@ class JarvisCoordinator:
         decision: PermissionDecision,
         untrusted_context_present: bool = False,
     ) -> Tuple[ActionRecord, AttemptRecord]:
-        # Re-validate decision at execution boundary (catches post-approval tampering/expiry)
-        failure = self._policy.validate_decision(
-            action=action,
-            decision=decision,
-            untrusted_context_present=untrusted_context_present,
-        )
-        if failure is not None:
-            validate_action_transition(action.state, ActionState.FAILED)
-            failed = replace(action, state=ActionState.FAILED)
-            attempt = AttemptRecord(
-                attempt_id=f"att-{uuid.uuid4().hex[:12]}",
-                action_id=action.action_id,
-                task_id=task.task_id,
-                attempt_number=len(action.attempt_ids) + 1,
-                permission_decision_id=decision.permission_decision_id,
-                state=AttemptState.CANCELLED,
-                failure=failure,
-            )
-            self._emit_audit(
-                event_type="action_execution_blocked",
-                task=task,
-                action_id=action.action_id,
-                attempt_id=attempt.attempt_id,
-                payload={"category": failure.category.value},
-            )
-            self._state_store.save_attempt(attempt)
-            self._state_store.save_action(failed)
-            return failed, attempt
+        # 1. Load latest task state
+        task = self._latest_task(task)
 
-        # Block retry of NON_IDEMPOTENT action if any previous attempt is unresolved
+        # 2. Validate action state BEFORE consuming approval
+        validate_action_transition(action.state, ActionState.EXECUTING)
+
+        # 3. Task cancellation check BEFORE consuming approval
+        if task.cancellation_requested or task.state == TaskState.CANCELLED:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.CANCELLED,
+                    code="task_cancelled",
+                    message="Task cancellation requested before execution.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.CANCELLED,
+                event_type="action_execution_cancelled",
+            )
+
+        # 4. Task expiry check BEFORE consuming approval
+        if _is_expired(task.expires_at_utc):
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="task_expired",
+                    message="Task expired before execution.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="action_execution_blocked",
+            )
+
+        # 5. Maximum attempts check BEFORE consuming approval
+        if len(action.attempt_ids) >= action.max_attempts:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="max_attempts_exceeded",
+                    message=f"Action reached max_attempts={action.max_attempts}.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="action_execution_blocked",
+            )
+
+        # 6. Block retry of NON_IDEMPOTENT action if any prior attempt is unresolved
         if action.idempotency == IdempotencyClass.NON_IDEMPOTENT:
             for prev_id in action.attempt_ids:
                 prev = self._state_store.get_attempt(prev_id)
@@ -264,68 +428,147 @@ class JarvisCoordinator:
                         f"attempt {prev_id} is reconciled."
                     )
 
-        # Target freshness check before atomic approval consumption
+        # 7. Re-check dependencies immediately before execution (must all be VERIFIED)
+        dep_failure = self._check_dependencies(action)
+        if dep_failure is not None:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=dep_failure,
+                target_action_state=ActionState.FAILED,
+                event_type="action_dependency_failed",
+            )
+
+        # 8. Re-validate PermissionDecision BEFORE consuming approval
+        decision_failure = self._policy.validate_decision(
+            action=action,
+            decision=decision,
+            untrusted_context_present=untrusted_context_present,
+        )
+        if decision_failure is not None:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=decision_failure,
+                target_action_state=ActionState.FAILED,
+                event_type="action_execution_blocked",
+            )
+
+        # 9. Resolve target & check freshness BEFORE consuming approval
         try:
             resolved_target = self._executor.resolve_target(action.target)
         except TargetResolutionError as exc:
-            t_fail = FailureRecord(
-                category=exc.category,
-                code=exc.category.value,
-                message=str(exc),
-                retryable=False,
-                requires_reconciliation=False,
-            )
-            validate_action_transition(action.state, ActionState.FAILED)
-            failed = replace(action, state=ActionState.FAILED)
-            attempt = AttemptRecord(
-                attempt_id=f"att-{uuid.uuid4().hex[:12]}",
-                action_id=action.action_id,
-                task_id=task.task_id,
-                attempt_number=len(action.attempt_ids) + 1,
-                permission_decision_id=decision.permission_decision_id,
-                state=AttemptState.CANCELLED,
-                failure=t_fail,
-            )
-            self._emit_audit(
-                event_type="target_resolution_failed",
+            return self._fail_before_consume(
                 task=task,
-                action_id=action.action_id,
-                attempt_id=attempt.attempt_id,
-                payload={"category": exc.category.value},
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=exc.category,
+                    code=exc.category.value,
+                    message=str(exc),
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="target_resolution_failed",
             )
-            self._state_store.save_attempt(attempt)
-            self._state_store.save_action(failed)
-            return failed, attempt
+
+        if not _is_target_fresh(resolved_target):
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.TARGET_STALE,
+                    code="target_freshness_expired",
+                    message="Resolved target exceeded freshness_ttl_ms.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="target_resolution_failed",
+            )
 
         action = replace(action, target=resolved_target)
 
+        # 10. Evaluate declared preconditions against fresh observation BEFORE consuming approval
+        if action.preconditions:
+            preflight_check_id = f"pre-{uuid.uuid4().hex[:12]}"
+            pre_obs = self._observer.observe(
+                task_id=task.task_id,
+                action=action,
+                attempt_id=None,
+                preflight_check_id=preflight_check_id,
+                trace_id=task.trace_id,
+            )
+            self._state_store.save_observation(pre_obs)
+            pre_failure, pre_verification = self._predicates.evaluate_preconditions(
+                adapter_id=self._executor.adapter_id,
+                action_id=action.action_id,
+                preflight_check_id=preflight_check_id,
+                preconditions=action.preconditions,
+                observation=pre_obs,
+                evidence_store=self._evidence_store,
+            )
+            self._state_store.save_verification(pre_verification)
+            if pre_failure is not None:
+                self._emit_audit(
+                    event_type="precondition_failed",
+                    task=task,
+                    action_id=action.action_id,
+                    payload={
+                        "verification_id": pre_verification.verification_id,
+                        "preflight_check_id": preflight_check_id,
+                        "observation_id": pre_obs.observation_id,
+                        "code": pre_failure.code,
+                    },
+                )
+                return self._fail_before_consume(
+                    task=task,
+                    action=action,
+                    decision=decision,
+                    failure=pre_failure,
+                    verification_id=pre_verification.verification_id,
+                    event_type="action_pre_execution_rejected",
+                )
+            self._emit_audit(
+                event_type="precondition_passed",
+                task=task,
+                action_id=action.action_id,
+                payload={
+                    "verification_id": pre_verification.verification_id,
+                    "preflight_check_id": preflight_check_id,
+                    "observation_id": pre_obs.observation_id,
+                },
+            )
+
+        # 11. Atomically consume approval only after ALL pre-execution gates pass
         attempt_id = f"att-{uuid.uuid4().hex[:12]}"
         try:
             self._approval_provider.consume_atomically(
                 decision, attempt_id=attempt_id, now_utc=utc_now_iso()
             )
         except Exception as exc:
-            c_fail = FailureRecord(
-                category=FailureCategory.APPROVAL_ALREADY_CONSUMED,
-                code="approval_consume_failed",
-                message=str(exc),
-                retryable=False,
-                requires_reconciliation=False,
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.APPROVAL_ALREADY_CONSUMED,
+                    code="approval_consume_failed",
+                    message=str(exc),
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="approval_consume_failed",
             )
-            validate_action_transition(action.state, ActionState.FAILED)
-            failed = replace(action, state=ActionState.FAILED)
-            attempt = AttemptRecord(
-                attempt_id=attempt_id,
-                action_id=action.action_id,
-                task_id=task.task_id,
-                attempt_number=len(action.attempt_ids) + 1,
-                permission_decision_id=decision.permission_decision_id,
-                state=AttemptState.CANCELLED,
-                failure=c_fail,
-            )
-            self._state_store.save_attempt(attempt)
-            self._state_store.save_action(failed)
-            return failed, attempt
+
+        # 12. Transition task & action to EXECUTING and persist RUNNING attempt
+        if task.state != TaskState.EXECUTING:
+            task = self._transition_task(task, TaskState.EXECUTING)
 
         attempt = AttemptRecord(
             attempt_id=attempt_id,
@@ -352,11 +595,10 @@ class JarvisCoordinator:
         self._state_store.save_attempt(attempt)
         self._state_store.save_action(action)
 
-        # Execute via platform adapter
+        # 13. Execute via platform adapter
         try:
             exec_result = self._executor.execute(action, attempt)
         except AdapterCrashOrTimeoutError as exc:
-            # OUTCOME_UNKNOWN -> RECONCILIATION_REQUIRED (never immediately UNVERIFIED)
             validate_attempt_transition(attempt.state, AttemptState.OUTCOME_UNKNOWN)
             unknown_fail = FailureRecord(
                 category=FailureCategory.OUTCOME_UNKNOWN,
@@ -379,6 +621,7 @@ class JarvisCoordinator:
             validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
             action = replace(action, state=ActionState.RECONCILIATION_REQUIRED)
             self._state_store.save_action(action)
+            task = self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
             self._emit_audit(
                 event_type="attempt_reconciliation_required",
                 task=task,
@@ -403,7 +646,8 @@ class JarvisCoordinator:
         )
         self._state_store.save_attempt(attempt)
 
-        # Independent observation & trusted predicate verification
+        # 14. Independent observation & trusted predicate verification
+        task = self._transition_task(task, TaskState.OBSERVING)
         obs = self._observer.observe(
             task_id=task.task_id,
             action=action,
@@ -457,6 +701,7 @@ class JarvisCoordinator:
     def reconcile_attempt(
         self, *, task: TaskRecord, action: ActionRecord, attempt: AttemptRecord
     ) -> Tuple[ActionRecord, AttemptRecord]:
+        task = self._latest_task(task)
         action, attempt, verification = self._recovery.reconcile_attempt(
             action=action, attempt=attempt
         )
@@ -471,6 +716,7 @@ class JarvisCoordinator:
 
     def cancel_task(self, task: TaskRecord) -> TaskRecord:
         """Request task cancellation; running actions enter RECONCILIATION_REQUIRED if not cleanly stopped."""
+        task = self._latest_task(task)
         task = replace(task, cancellation_requested=True, updated_at_utc=utc_now_iso())
         actions = list(self._state_store.list_actions(task.task_id))
         needs_reconciliation = False
@@ -511,49 +757,32 @@ class JarvisCoordinator:
                         self._state_store.save_action(
                             replace(action, state=ActionState.RECONCILIATION_REQUIRED)
                         )
+            elif action.state == ActionState.RECONCILIATION_REQUIRED:
+                needs_reconciliation = True
 
         target_state = (
             TaskState.RECONCILIATION_REQUIRED if needs_reconciliation else TaskState.CANCELLED
         )
-        if task.state != target_state and target_state in (
-            {TaskState.CANCELLED, TaskState.RECONCILIATION_REQUIRED}
-        ):
-            if task.state in {
-                TaskState.PROPOSED,
-                TaskState.AUTHORIZED,
-                TaskState.EXECUTING,
-                TaskState.OBSERVING,
-                TaskState.RECONCILIATION_REQUIRED,
-            }:
-                validate_task_transition(task.state, target_state)
-                task = replace(task, state=target_state)
+        task = self._transition_task(task, target_state)
         self._emit_audit(event_type=f"task_{task.state.value}", task=task)
-        self._state_store.save_task(task)
         return task
 
     def aggregate_task_state(self, task: TaskRecord) -> TaskRecord:
-        """Aggregate action outcomes into TaskRecord with explicit edge-case handling."""
+        """Aggregate action outcomes into TaskRecord, strictly enforcing TASK_TRANSITIONS."""
+        task = self._latest_task(task)
         actions = list(self._state_store.list_actions(task.task_id))
         if not actions:
-            return replace(
-                task,
-                state=TaskState.FAILED,
-                updated_at_utc=utc_now_iso(),
-                failure=FailureRecord(
-                    category=FailureCategory.INVALID_TASK,
-                    code="empty_task",
-                    message="Task has zero actions.",
-                    retryable=False,
-                    requires_reconciliation=False,
-                ),
+            failure = FailureRecord(
+                category=FailureCategory.INVALID_TASK,
+                code="empty_task",
+                message="Task has zero actions.",
+                retryable=False,
+                requires_reconciliation=False,
             )
+            return self._transition_task(task, TaskState.FAILED, failure=failure)
 
         if any(a.state == ActionState.RECONCILIATION_REQUIRED for a in actions):
-            return replace(
-                task,
-                state=TaskState.RECONCILIATION_REQUIRED,
-                updated_at_utc=utc_now_iso(),
-            )
+            return self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
 
         required_actions = [a for a in actions if a.required]
         optional_actions = [a for a in actions if not a.required]
@@ -567,14 +796,22 @@ class JarvisCoordinator:
             for a in optional_actions
         )
 
-        # Edge case: zero required actions (all optional)
         if not required_actions:
             if has_unverified_side_effects:
                 new_state = TaskState.UNVERIFIED
             elif len(opt_failures) == len(optional_actions):
                 new_state = TaskState.FAILED
-            elif any(a.state in {ActionState.PROPOSED, ActionState.AUTHORIZED, ActionState.EXECUTING, ActionState.OBSERVED} for a in optional_actions):
-                new_state = TaskState.EXECUTING
+            elif any(
+                a.state
+                in {
+                    ActionState.PROPOSED,
+                    ActionState.AUTHORIZED,
+                    ActionState.EXECUTING,
+                    ActionState.OBSERVED,
+                }
+                for a in optional_actions
+            ):
+                new_state = task.state
             else:
                 new_state = TaskState.VERIFIED
         else:
@@ -582,37 +819,35 @@ class JarvisCoordinator:
                 new_state = TaskState.FAILED
             elif any(a.state == ActionState.CANCELLED for a in required_actions):
                 new_state = TaskState.CANCELLED
-            elif any(a.state == ActionState.UNVERIFIED for a in required_actions) or has_unverified_side_effects:
+            elif (
+                any(a.state == ActionState.UNVERIFIED for a in required_actions)
+                or has_unverified_side_effects
+            ):
                 new_state = TaskState.UNVERIFIED
             elif all(a.state == ActionState.VERIFIED for a in required_actions):
                 new_state = TaskState.VERIFIED
             else:
-                new_state = TaskState.EXECUTING
+                new_state = task.state
 
-        updated = replace(
+        updated = self._transition_task(
             task,
-            state=new_state,
-            updated_at_utc=utc_now_iso(),
+            new_state,
             has_unverified_side_effects=has_unverified_side_effects,
             optional_failures=opt_failures,
             optional_unverified=opt_unverified,
         )
         self._emit_audit(event_type=f"task_aggregated_{new_state.value}", task=updated)
-        self._state_store.save_task(updated)
         return updated
 
     def _check_dependencies(self, action: ActionRecord) -> Optional[FailureRecord]:
         for dep_id in action.depends_on:
             dep = self._state_store.get_action(dep_id)
-            if dep is None or dep.state in {
-                ActionState.FAILED,
-                ActionState.UNVERIFIED,
-                ActionState.CANCELLED,
-            }:
+            if dep is None or dep.state != ActionState.VERIFIED:
+                state_str = dep.state.value if dep is not None else "missing"
                 return FailureRecord(
                     category=FailureCategory.DEPENDENCY_FAILED,
-                    code="dependency_failed",
-                    message=f"Required dependency '{dep_id}' did not verify.",
+                    code="dependency_not_verified",
+                    message=f"Required dependency '{dep_id}' is '{state_str}', expected 'verified'.",
                     retryable=False,
                     requires_reconciliation=False,
                 )

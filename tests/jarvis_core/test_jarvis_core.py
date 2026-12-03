@@ -28,23 +28,27 @@ from jarvis_core.contracts.action import (
     ActionState,
     ExpectedEffect,
     IdempotencyClass,
+    Precondition,
 )
-from jarvis_core.contracts.attempt import AttemptState
+from jarvis_core.contracts.attempt import AttemptRecord, AttemptState
 from jarvis_core.contracts.common import (
     SCHEMA_VERSION,
     EvidenceSourceTrust,
     FailureCategory,
+    FailureRecord,
     RiskClass,
 )
 from jarvis_core.contracts.execution import ExecutionResult
 from jarvis_core.contracts.permission import ApprovalMethod, ApprovalOutcome
 from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
 from jarvis_core.contracts.task import TaskState
+from jarvis_core.contracts.verification import VerificationOutcome, VerificationPhase
 from jarvis_core.lifecycle.coordinator import JarvisCoordinator
 from jarvis_core.lifecycle.policy import ApprovalPolicyEngine
 from jarvis_core.lifecycle.state_machine import (
     InvalidTransitionError,
     validate_attempt_transition,
+    validate_task_transition,
 )
 
 SIGNING_KEY = b"jarvis-core-test-signing-key-32b"
@@ -468,6 +472,502 @@ class TestCoordinatorAndVerification(unittest.TestCase):
             validate_attempt_transition(
                 AttemptState.OUTCOME_UNKNOWN, AttemptState.REPORTED_SUCCESS
             )
+
+    def test_illegal_task_transition_rejected_and_valid_progression_recorded(self) -> None:
+        with self.assertRaises(InvalidTransitionError):
+            validate_task_transition(TaskState.PROPOSED, TaskState.VERIFIED)
+
+        act = self._make_fs_write_action(task_id="task-prog")
+        task = self.coordinator.propose_task(
+            task_id="task-prog",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Progression",
+            initiated_by="u",
+            actions=[act],
+        )
+        self.assertEqual(self.state_store.get_task("task-prog").state, TaskState.PROPOSED)  # type: ignore[union-attr]
+        act, dec, _ = self.coordinator.authorize_action(
+            task=task, action=act, reason="r", expires_at_utc=_future_iso()
+        )
+        self.assertEqual(self.state_store.get_task("task-prog").state, TaskState.AUTHORIZED)  # type: ignore[union-attr]
+        assert dec is not None
+        self.coordinator.execute_action(task=task, action=act, decision=dec)
+        self.assertEqual(self.state_store.get_task("task-prog").state, TaskState.OBSERVING)  # type: ignore[union-attr]
+        final_task = self.coordinator.aggregate_task_state(task)
+        self.assertEqual(final_task.state, TaskState.VERIFIED)
+
+    def test_unverified_dependency_blocked_at_authorize_and_changed_dep_blocked_at_execute(self) -> None:
+        act1 = self._make_fs_write_action(action_id="d1", task_id="task-d", seq=0)
+        act2 = self._make_fs_write_action(
+            action_id="d2", task_id="task-d", seq=1, depends_on=("d1",)
+        )
+        t = self.coordinator.propose_task(
+            task_id="task-d",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Deps",
+            initiated_by="u",
+            actions=[act1, act2],
+        )
+        # d1 is still PROPOSED -> authorizing d2 must fail
+        act2_blocked, _, err = self.coordinator.authorize_action(
+            task=t, action=act2, reason="r", expires_at_utc=_future_iso()
+        )
+        self.assertIsNotNone(err)
+        assert err is not None
+        self.assertEqual(err.category, FailureCategory.DEPENDENCY_FAILED)
+        self.assertEqual(act2_blocked.state, ActionState.FAILED)
+
+        # Now test dependency changing between authorization and execution
+        act1_b = self._make_fs_write_action(action_id="d1b", task_id="task-d2", seq=0)
+        act2_b = self._make_fs_write_action(
+            action_id="d2b", task_id="task-d2", seq=1, depends_on=("d1b",)
+        )
+        t2 = self.coordinator.propose_task(
+            task_id="task-d2",
+            correlation_id="c2",
+            trace_id="t2",
+            goal_summary="Dep change",
+            initiated_by="u",
+            actions=[act1_b, act2_b],
+        )
+        act1_b, dec1_b, _ = self.coordinator.authorize_action(
+            task=t2, action=act1_b, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec1_b is not None
+        act1_b, _ = self.coordinator.execute_action(task=t2, action=act1_b, decision=dec1_b)
+        self.assertEqual(act1_b.state, ActionState.VERIFIED)
+
+        act2_b, dec2_b, err2 = self.coordinator.authorize_action(
+            task=t2, action=act2_b, reason="r", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(err2)
+        assert dec2_b is not None
+
+        # Simulate dependency invalidation before execution
+        self.state_store.save_action(replace(act1_b, state=ActionState.UNVERIFIED))
+        act2_b, att2_b = self.coordinator.execute_action(
+            task=t2, action=act2_b, decision=dec2_b
+        )
+        self.assertEqual(act2_b.state, ActionState.FAILED)
+        assert att2_b.failure is not None
+        self.assertEqual(att2_b.failure.category, FailureCategory.DEPENDENCY_FAILED)
+        # Approval must NOT be consumed
+        grant = self.approval_provider.get_grant_state(dec2_b.permission_decision_id)
+        assert grant is not None
+        self.assertEqual(grant.uses_remaining, 1)
+
+    def test_precondition_failure_blocks_execution_without_consuming_approval(self) -> None:
+        base = self._make_fs_write_action(action_id="pre-1", task_id="task-pre")
+        pre = Precondition(
+            predicate_id="fs.file_exists",
+            predicate_version="1.0",
+            target_id=base.target.target_id,
+            parameters={"expected": True},
+        )
+        act = replace(base, preconditions=(pre,))
+        t = self.coordinator.propose_task(
+            task_id="task-pre",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Precondition",
+            initiated_by="u",
+            actions=[act],
+        )
+        act, dec, _ = self.coordinator.authorize_action(
+            task=t, action=act, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec is not None
+        # File does not exist in world -> precondition fails
+        act, att = self.coordinator.execute_action(task=t, action=act, decision=dec)
+        self.assertEqual(act.state, ActionState.FAILED)
+        assert att.failure is not None
+        self.assertEqual(att.failure.category, FailureCategory.PRECONDITION_FAILED)
+        grant = self.approval_provider.get_grant_state(dec.permission_decision_id)
+        assert grant is not None
+        self.assertEqual(grant.uses_remaining, 1)
+
+    def test_expired_task_and_stale_target_do_not_consume_approval(self) -> None:
+        # 1. Expired task at authorize
+        act_exp = self._make_fs_write_action(action_id="exp-1", task_id="task-exp")
+        t_exp = self.coordinator.propose_task(
+            task_id="task-exp",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Expired",
+            initiated_by="u",
+            actions=[act_exp],
+            expires_at_utc=_past_iso(),
+        )
+        act_exp, _, err = self.coordinator.authorize_action(
+            task=t_exp, action=act_exp, reason="r", expires_at_utc=_future_iso()
+        )
+        self.assertIsNotNone(err)
+        assert err is not None
+        self.assertEqual(err.code, "task_expired")
+
+        # 2. Stale target at execute
+        self.adapter.return_stale_timestamp = True
+        act_stale = self._make_fs_write_action(action_id="st-1", task_id="task-stale")
+        t_stale = self.coordinator.propose_task(
+            task_id="task-stale",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Stale",
+            initiated_by="u",
+            actions=[act_stale],
+        )
+        act_stale, dec_stale, _ = self.coordinator.authorize_action(
+            task=t_stale, action=act_stale, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec_stale is not None
+        act_stale, att_stale = self.coordinator.execute_action(
+            task=t_stale, action=act_stale, decision=dec_stale
+        )
+        self.assertEqual(act_stale.state, ActionState.FAILED)
+        assert att_stale.failure is not None
+        self.assertEqual(att_stale.failure.category, FailureCategory.TARGET_STALE)
+        grant = self.approval_provider.get_grant_state(dec_stale.permission_decision_id)
+        assert grant is not None
+        self.assertEqual(grant.uses_remaining, 1)
+
+    def test_cancellation_before_and_during_execution(self) -> None:
+        # 1. Cancel before execution -> approval not consumed
+        act1 = self._make_fs_write_action(action_id="c-1", task_id="task-c1")
+        t1 = self.coordinator.propose_task(
+            task_id="task-c1",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Cancel before exec",
+            initiated_by="u",
+            actions=[act1],
+        )
+        act1, dec1, _ = self.coordinator.authorize_action(
+            task=t1, action=act1, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec1 is not None
+        t1 = self.coordinator.cancel_task(t1)
+        self.assertEqual(t1.state, TaskState.CANCELLED)
+        self.assertEqual(self.state_store.get_action("c-1").state, ActionState.CANCELLED)  # type: ignore[union-attr]
+        grant = self.approval_provider.get_grant_state(dec1.permission_decision_id)
+        assert grant is not None
+        self.assertEqual(grant.uses_remaining, 1)
+
+        # 2. Cancel during RUNNING execution when adapter cannot confirm stop -> RECONCILIATION_REQUIRED
+        act2 = self._make_fs_write_action(action_id="c-2", task_id="task-c2")
+        t2 = self.coordinator.propose_task(
+            task_id="task-c2",
+            correlation_id="c2",
+            trace_id="t2",
+            goal_summary="Cancel while running",
+            initiated_by="u",
+            actions=[act2],
+        )
+        act2, dec2, _ = self.coordinator.authorize_action(
+            task=t2, action=act2, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec2 is not None
+        att_running = AttemptRecord(
+            attempt_id="att-running-1",
+            action_id=act2.action_id,
+            task_id=t2.task_id,
+            attempt_number=1,
+            permission_decision_id=dec2.permission_decision_id,
+            state=AttemptState.RUNNING,
+        )
+        self.state_store.save_attempt(att_running)
+        self.state_store.save_action(
+            replace(act2, state=ActionState.EXECUTING, attempt_ids=("att-running-1",))
+        )
+        self.state_store.save_task(replace(t2, state=TaskState.EXECUTING))
+        self.adapter.allow_cancel = False
+        t2_cancelled = self.coordinator.cancel_task(t2)
+        self.assertEqual(t2_cancelled.state, TaskState.RECONCILIATION_REQUIRED)
+        self.assertEqual(
+            self.state_store.get_action("c-2").state,  # type: ignore[union-attr]
+            ActionState.RECONCILIATION_REQUIRED,
+        )
+        self.assertEqual(
+            self.state_store.get_attempt("att-running-1").state,  # type: ignore[union-attr]
+            AttemptState.RECONCILIATION_REQUIRED,
+        )
+
+    def test_max_attempts_and_invalid_action_state_do_not_consume_approval(self) -> None:
+        # 1. Invalid action state (PROPOSED) must not consume approval
+        act_prop = self._make_fs_write_action(action_id="inv-1", task_id="task-inv")
+        t_inv = self.coordinator.propose_task(
+            task_id="task-inv",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Invalid state",
+            initiated_by="u",
+            actions=[act_prop],
+        )
+        req = self.policy_engine.build_request(
+            permission_request_id="preq-inv",
+            action=act_prop,
+            reason="r",
+            expires_at_utc=_future_iso(),
+        )
+        dec_inv = self.approval_provider.request_approval(req)
+        with self.assertRaises(InvalidTransitionError):
+            self.coordinator.execute_action(task=t_inv, action=act_prop, decision=dec_inv)
+        grant = self.approval_provider.get_grant_state(dec_inv.permission_decision_id)
+        assert grant is not None
+        self.assertEqual(grant.uses_remaining, 1)
+
+        # 2. Max attempts exceeded
+        act_max = replace(
+            self._make_fs_write_action(action_id="max-1", task_id="task-max"),
+            max_attempts=1,
+            attempt_ids=("att-prev",),
+        )
+        t_max = self.coordinator.propose_task(
+            task_id="task-max",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Max attempts",
+            initiated_by="u",
+            actions=[act_max],
+        )
+        act_max, dec_max, _ = self.coordinator.authorize_action(
+            task=t_max, action=act_max, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec_max is not None
+        act_max, att_max = self.coordinator.execute_action(
+            task=t_max, action=act_max, decision=dec_max
+        )
+        self.assertEqual(act_max.state, ActionState.FAILED)
+        assert att_max.failure is not None
+        self.assertEqual(att_max.failure.code, "max_attempts_exceeded")
+        grant2 = self.approval_provider.get_grant_state(dec_max.permission_decision_id)
+        assert grant2 is not None
+        self.assertEqual(grant2.uses_remaining, 1)
+
+    def test_attempt_linkage_rejection_vs_cancellation_and_retry_budget(self) -> None:
+        # 1. Pre-execution rejection -> AttemptState.REJECTED, linked via rejected_attempt_ids,
+        # does NOT consume max_attempts execution budget.
+        base = self._make_fs_write_action(action_id="lnk-1", task_id="task-lnk")
+        pre = Precondition(
+            predicate_id="fs.file_exists",
+            predicate_version="1.0",
+            target_id=base.target.target_id,
+            parameters={"expected": True},
+        )
+        act = replace(base, preconditions=(pre,), max_attempts=1)
+        t = self.coordinator.propose_task(
+            task_id="task-lnk",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Linkage & budget",
+            initiated_by="u",
+            actions=[act],
+        )
+        act, dec, _ = self.coordinator.authorize_action(
+            task=t, action=act, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec is not None
+        act, att_rej = self.coordinator.execute_action(task=t, action=act, decision=dec)
+        self.assertEqual(att_rej.state, AttemptState.REJECTED)
+        self.assertIn(att_rej.attempt_id, act.rejected_attempt_ids)
+        self.assertIn(att_rej.attempt_id, act.all_attempt_ids)
+        self.assertEqual(act.attempt_ids, ())  # Execution budget untouched
+        persisted_attempts = self.state_store.list_attempts(act.action_id)
+        self.assertEqual({a.attempt_id for a in persisted_attempts}, set(act.all_attempt_ids))
+
+        # 2. Genuine cancellation before execution -> AttemptState.CANCELLED (not REJECTED)
+        act_c = self._make_fs_write_action(action_id="lnk-c", task_id="task-lnk-c")
+        t_c = self.coordinator.propose_task(
+            task_id="task-lnk-c",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Cancel vs reject",
+            initiated_by="u",
+            actions=[act_c],
+        )
+        act_c, dec_c, _ = self.coordinator.authorize_action(
+            task=t_c, action=act_c, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec_c is not None
+        self.state_store.save_task(replace(t_c, cancellation_requested=True))
+        act_c, att_can = self.coordinator.execute_action(task=t_c, action=act_c, decision=dec_c)
+        self.assertEqual(att_can.state, AttemptState.CANCELLED)
+        self.assertEqual(act_c.state, ActionState.CANCELLED)
+        self.assertIn(att_can.attempt_id, act_c.rejected_attempt_ids)
+
+    def test_retryable_vs_terminal_pre_execution_rejection_lifecycle(self) -> None:
+        # Retryable rejection transitions AUTHORIZED -> PROPOSED (can be reauthorized)
+        act = self._make_fs_write_action(action_id="ret-1", task_id="task-ret")
+        t = self.coordinator.propose_task(
+            task_id="task-ret",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Retryable vs terminal",
+            initiated_by="u",
+            actions=[act],
+        )
+        act, dec, _ = self.coordinator.authorize_action(
+            task=t, action=act, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec is not None
+        retryable_fail = FailureRecord(
+            category=FailureCategory.TARGET_STALE,
+            code="transient_stale",
+            message="Transiently stale",
+            retryable=True,
+            requires_reconciliation=False,
+        )
+        act_prop, att_rej = self.coordinator._fail_before_consume(
+            task=t,
+            action=act,
+            decision=dec,
+            failure=retryable_fail,
+            event_type="action_pre_execution_rejected",
+        )
+        self.assertEqual(att_rej.state, AttemptState.REJECTED)
+        self.assertEqual(act_prop.state, ActionState.PROPOSED)
+        self.assertEqual(act_prop.attempt_ids, ())
+        # Re-authorization succeeds from PROPOSED and actual execution counts toward max_attempts=1
+        act_reauth, dec2, err2 = self.coordinator.authorize_action(
+            task=t, action=act_prop, reason="retry", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(err2)
+        assert dec2 is not None
+        act_exec, att_exec = self.coordinator.execute_action(
+            task=t, action=act_reauth, decision=dec2
+        )
+        self.assertEqual(act_exec.state, ActionState.VERIFIED)
+        self.assertEqual(len(act_exec.attempt_ids), 1)
+        self.assertEqual(att_exec.attempt_number, 1)
+
+        # Terminal rejection (retryable=False) transitions AUTHORIZED -> FAILED (cannot reauthorize)
+        act2 = self._make_fs_write_action(action_id="term-1", task_id="task-term")
+        t2 = self.coordinator.propose_task(
+            task_id="task-term",
+            correlation_id="c2",
+            trace_id="t2",
+            goal_summary="Terminal",
+            initiated_by="u",
+            actions=[act2],
+        )
+        act2, dec_t, _ = self.coordinator.authorize_action(
+            task=t2, action=act2, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec_t is not None
+        terminal_fail = FailureRecord(
+            category=FailureCategory.POLICY_DENIAL,
+            code="terminal_policy",
+            message="Denied",
+            retryable=False,
+            requires_reconciliation=False,
+        )
+        act2_failed, _ = self.coordinator._fail_before_consume(
+            task=t2,
+            action=act2,
+            decision=dec_t,
+            failure=terminal_fail,
+            event_type="action_pre_execution_rejected",
+        )
+        self.assertEqual(act2_failed.state, ActionState.FAILED)
+        with self.assertRaises(InvalidTransitionError):
+            self.coordinator.authorize_action(
+                task=t2, action=act2_failed, reason="retry", expires_at_utc=_future_iso()
+            )
+
+    def test_precondition_verification_ids_persistence_and_audit_traceability(self) -> None:
+        # 1. Failed precondition -> VerificationRecord persisted & audited with unique ID
+        base_fail = self._make_fs_write_action(
+            action_id="pre-a1", task_id="task-pre-trace", path="/tmp/pre_trace.txt"
+        )
+        pre_fail = Precondition(
+            predicate_id="fs.file_exists",
+            predicate_version="1.0",
+            target_id=base_fail.target.target_id,
+            parameters={"expected": True},
+        )
+        act_fail = replace(base_fail, preconditions=(pre_fail,))
+        t_fail = self.coordinator.propose_task(
+            task_id="task-pre-trace",
+            correlation_id="c-pre",
+            trace_id="trace-pre",
+            goal_summary="Precondition fail trace",
+            initiated_by="u",
+            actions=[act_fail],
+        )
+        act_fail, dec_fail, _ = self.coordinator.authorize_action(
+            task=t_fail, action=act_fail, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec_fail is not None
+        act_fail, att_fail = self.coordinator.execute_action(
+            task=t_fail, action=act_fail, decision=dec_fail
+        )
+        self.assertIsNotNone(att_fail.verification_id)
+        assert att_fail.verification_id is not None
+        ver_fail = self.state_store.get_verification(att_fail.verification_id)
+        assert ver_fail is not None
+        self.assertEqual(ver_fail.outcome, VerificationOutcome.FAILED)
+        self.assertEqual(ver_fail.phase, VerificationPhase.PRECONDITION)
+        self.assertIsNone(ver_fail.attempt_id)
+        self.assertEqual(ver_fail.action_id, "pre-a1")
+        self.assertEqual(ver_fail.task_id, "task-pre-trace")
+        self.assertIsNotNone(ver_fail.preflight_check_id)
+        obs_fail = self.state_store.get_observation(ver_fail.observation_ids[0])
+        assert obs_fail is not None
+        self.assertIsNone(obs_fail.attempt_id)
+        self.assertEqual(obs_fail.preflight_check_id, ver_fail.preflight_check_id)
+
+        fail_events = [
+            e
+            for e in self.audit_outbox.list_events("task-pre-trace")
+            if e.event_type == "precondition_failed"
+        ]
+        self.assertEqual(len(fail_events), 1)
+        self.assertEqual(fail_events[0].payload["verification_id"], ver_fail.verification_id)
+
+        # 2. Passing precondition -> VerificationRecord persisted & audited with distinct ID
+        self.world.files["/tmp/pre_ok.txt"] = b"initial"
+        base_ok = self._make_fs_write_action(
+            action_id="pre-a2", task_id="task-pre-ok", path="/tmp/pre_ok.txt"
+        )
+        pre_ok = Precondition(
+            predicate_id="fs.file_exists",
+            predicate_version="1.0",
+            target_id=base_ok.target.target_id,
+            parameters={"expected": True},
+        )
+        act_ok = replace(base_ok, preconditions=(pre_ok,))
+        t_ok = self.coordinator.propose_task(
+            task_id="task-pre-ok",
+            correlation_id="c-ok",
+            trace_id="trace-ok",
+            goal_summary="Precondition pass trace",
+            initiated_by="u",
+            actions=[act_ok],
+        )
+        act_ok, dec_ok, _ = self.coordinator.authorize_action(
+            task=t_ok, action=act_ok, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec_ok is not None
+        act_ok, _ = self.coordinator.execute_action(
+            task=t_ok, action=act_ok, decision=dec_ok
+        )
+        self.assertEqual(act_ok.state, ActionState.VERIFIED)
+        pass_events = [
+            e
+            for e in self.audit_outbox.list_events("task-pre-ok")
+            if e.event_type == "precondition_passed"
+        ]
+        self.assertEqual(len(pass_events), 1)
+        pass_ver_id = str(pass_events[0].payload["verification_id"])
+        self.assertNotEqual(pass_ver_id, ver_fail.verification_id)
+        ver_pass = self.state_store.get_verification(pass_ver_id)
+        assert ver_pass is not None
+        self.assertEqual(ver_pass.outcome, VerificationOutcome.VERIFIED)
+        self.assertEqual(ver_pass.phase, VerificationPhase.PRECONDITION)
+        self.assertIsNone(ver_pass.attempt_id)
+        self.assertEqual(ver_pass.action_id, "pre-a2")
+        self.assertEqual(ver_pass.task_id, "task-pre-ok")
 
 
 if __name__ == "__main__":

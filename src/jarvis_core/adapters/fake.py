@@ -265,6 +265,7 @@ class FakeDesktopAdapter:
         self.crash_after_apply: bool = False
         self.crash_before_apply: bool = False
         self.stale_target: bool = False
+        self.return_stale_timestamp: bool = False
         self.ambiguous_target: bool = False
         self.allow_cancel: bool = True
 
@@ -277,10 +278,15 @@ class FakeDesktopAdapter:
             raise TargetResolutionError(
                 FailureCategory.TARGET_AMBIGUOUS, "Simulated ambiguous target (2 matches)"
             )
+        resolved_ts = (
+            "2020-01-01T00:00:00+00:00"
+            if self.return_stale_timestamp
+            else utc_now_iso()
+        )
         return replace(
             target,
             generation=target.generation + 1,
-            resolved_at_utc=utc_now_iso(),
+            resolved_at_utc=resolved_ts,
         )
 
     def execute(self, action: ActionRecord, attempt: AttemptRecord) -> ExecutionResult:
@@ -348,7 +354,8 @@ class FakeIndependentObserver:
         *,
         task_id: str,
         action: ActionRecord,
-        attempt_id: str,
+        attempt_id: Optional[str] = None,
+        preflight_check_id: Optional[str] = None,
         trace_id: str,
     ) -> ObservationRecord:
         observer_id = self.spoof_as_adapter_id or self.observer_id
@@ -366,6 +373,7 @@ class FakeIndependentObserver:
                 completeness=ObservationCompleteness.UNAVAILABLE,
                 observed_at_utc=utc_now_iso(),
                 freshness_ms=0,
+                preflight_check_id=preflight_check_id,
                 trace_id=trace_id,
             )
 
@@ -411,5 +419,6 @@ class FakeIndependentObserver:
             freshness_ms=1,
             structured_state=state,
             evidence_refs=tuple(refs),
+            preflight_check_id=preflight_check_id,
             trace_id=trace_id,
         )

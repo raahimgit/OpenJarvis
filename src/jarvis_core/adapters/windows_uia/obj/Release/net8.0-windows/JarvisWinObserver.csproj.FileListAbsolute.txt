@@ -1,0 +1,15 @@
+C:\Users\PC\AppData\Local\Jarvis\WindowsObserver\JarvisWinObserver.exe
+C:\Users\PC\AppData\Local\Jarvis\WindowsObserver\JarvisWinObserver.deps.json
+C:\Users\PC\AppData\Local\Jarvis\WindowsObserver\JarvisWinObserver.runtimeconfig.json
+C:\Users\PC\AppData\Local\Jarvis\WindowsObserver\JarvisWinObserver.dll
+C:\Users\PC\AppData\Local\Jarvis\WindowsObserver\JarvisWinObserver.pdb
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.GeneratedMSBuildEditorConfig.editorconfig
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.AssemblyInfoInputs.cache
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.AssemblyInfo.cs
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.csproj.CoreCompileInputs.cache
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.sourcelink.json
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.dll
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\refint\JarvisWinObserver.dll
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.pdb
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\JarvisWinObserver.genruntimeconfig.cache
+\\wsl.localhost\Ubuntu-24.04\home\raahimunix\.openjarvis\src\src\jarvis_core\adapters\windows_uia\obj\Release\net8.0-windows\ref\JarvisWinObserver.dll

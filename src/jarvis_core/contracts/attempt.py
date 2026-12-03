@@ -16,6 +16,7 @@ class AttemptState(str, Enum):
     REPORTED_FAILURE = "reported_failure"
     OUTCOME_UNKNOWN = "outcome_unknown"
     RECONCILIATION_REQUIRED = "reconciliation_required"
+    REJECTED = "rejected"
     CANCELLED = "cancelled"
 
 

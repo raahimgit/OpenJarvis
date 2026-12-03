@@ -29,6 +29,7 @@ TASK_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
         TaskState.CANCELLED,
     }),
     TaskState.RECONCILIATION_REQUIRED: frozenset({
+        TaskState.EXECUTING,
         TaskState.OBSERVING,
         TaskState.VERIFIED,
         TaskState.UNVERIFIED,
@@ -36,6 +37,7 @@ TASK_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
         TaskState.CANCELLED,
     }),
     TaskState.OBSERVING: frozenset({
+        TaskState.EXECUTING,
         TaskState.VERIFIED,
         TaskState.UNVERIFIED,
         TaskState.FAILED,
@@ -55,6 +57,7 @@ ACTION_TRANSITIONS: dict[ActionState, frozenset[ActionState]] = {
         ActionState.CANCELLED,
     }),
     ActionState.AUTHORIZED: frozenset({
+        ActionState.PROPOSED,
         ActionState.EXECUTING,
         ActionState.FAILED,
         ActionState.CANCELLED,
@@ -87,6 +90,7 @@ ACTION_TRANSITIONS: dict[ActionState, frozenset[ActionState]] = {
 ATTEMPT_TRANSITIONS: dict[AttemptState, frozenset[AttemptState]] = {
     AttemptState.PENDING: frozenset({
         AttemptState.RUNNING,
+        AttemptState.REJECTED,
         AttemptState.CANCELLED,
     }),
     AttemptState.RUNNING: frozenset({
@@ -105,6 +109,7 @@ ATTEMPT_TRANSITIONS: dict[AttemptState, frozenset[AttemptState]] = {
     }),
     AttemptState.REPORTED_SUCCESS: frozenset(),
     AttemptState.REPORTED_FAILURE: frozenset(),
+    AttemptState.REJECTED: frozenset(),
     AttemptState.CANCELLED: frozenset(),
 }
 

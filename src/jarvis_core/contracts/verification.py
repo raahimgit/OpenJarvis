@@ -15,6 +15,11 @@ class VerificationOutcome(str, Enum):
     FAILED = "failed"
 
 
+class VerificationPhase(str, Enum):
+    PRECONDITION = "precondition"
+    POST_EXECUTION = "post_execution"
+
+
 @dataclass(frozen=True, slots=True)
 class PredicateEvaluation:
     effect_id: str
@@ -30,7 +35,7 @@ class PredicateEvaluation:
 @dataclass(frozen=True, slots=True)
 class VerificationRecord:
     verification_id: str
-    attempt_id: str
+    attempt_id: Optional[str]
     action_id: str
     task_id: str
     outcome: VerificationOutcome
@@ -39,5 +44,7 @@ class VerificationRecord:
     observation_ids: Tuple[str, ...] = ()
     verified_at_utc: str = ""
     failure: Optional[FailureRecord] = None
+    phase: VerificationPhase = VerificationPhase.POST_EXECUTION
+    preflight_check_id: Optional[str] = None
     trace_id: str = ""
     version: str = SCHEMA_VERSION

@@ -36,6 +36,7 @@ from jarvis_core.contracts.task import TaskAggregationPolicy, TaskRecord, TaskSt
 from jarvis_core.contracts.verification import (
     PredicateEvaluation,
     VerificationOutcome,
+    VerificationPhase,
     VerificationRecord,
 )
 
@@ -72,5 +73,6 @@ __all__ = [
     "TaskRecord",
     "TaskState",
     "VerificationOutcome",
+    "VerificationPhase",
     "VerificationRecord",
 ]
