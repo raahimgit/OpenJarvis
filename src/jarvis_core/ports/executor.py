@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Protocol, Sequence
+from typing import ContextManager, Optional, Protocol, Sequence
 
 from jarvis_core.contracts.action import ActionRecord
 from jarvis_core.contracts.attempt import AttemptRecord
@@ -107,6 +107,7 @@ class ApprovalProviderPort(Protocol):
 class TaskStateStorePort(Protocol):
     """Durable state store for tasks, actions, attempts, and lifecycle artifacts."""
 
+    def transaction(self) -> ContextManager[None]: ...
     def save_task(self, task: TaskRecord) -> None: ...
     def get_task(self, task_id: str) -> Optional[TaskRecord]: ...
     def save_action(self, action: ActionRecord) -> None: ...

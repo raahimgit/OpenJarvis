@@ -1,0 +1,942 @@
+"""SQLite transactional persistence adapter for Jarvis Core state and audit outbox."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+
+from jarvis_core.audit.events import JarvisLifecycleEvent
+from jarvis_core.audit.outbox import AuditPersistenceError
+from jarvis_core.contracts.action import (
+    ActionRecord,
+    ActionState,
+    ExpectedEffect,
+    IdempotencyClass,
+    Precondition,
+)
+from jarvis_core.contracts.attempt import AttemptRecord, AttemptState
+from jarvis_core.contracts.common import (
+    EvidenceRef,
+    EvidenceSourceTrust,
+    FailureCategory,
+    FailureRecord,
+    RiskClass,
+    SensitivityClass,
+    unfreeze_json_value,
+    utc_now_iso,
+)
+from jarvis_core.contracts.execution import ExecutionResult, ReportedEffect
+from jarvis_core.contracts.observation import (
+    ObservationCompleteness,
+    ObservationMethod,
+    ObservationRecord,
+)
+from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
+from jarvis_core.contracts.task import TaskAggregationPolicy, TaskRecord, TaskState
+from jarvis_core.contracts.verification import (
+    PredicateEvaluation,
+    VerificationOutcome,
+    VerificationPhase,
+    VerificationRecord,
+)
+
+CURRENT_SCHEMA_VERSION = 1
+
+
+class StatePersistenceError(RuntimeError):
+    """Raised when durable SQLite state persistence fails."""
+
+
+# ---------------------------------------------------------------------------
+# JSON serialization / deserialization helpers
+# ---------------------------------------------------------------------------
+
+
+def _failure_to_dict(f: Optional[FailureRecord]) -> Optional[Dict[str, Any]]:
+    if f is None:
+        return None
+    return {
+        "version": f.version,
+        "category": f.category.value,
+        "code": f.code,
+        "message": f.message,
+        "retryable": f.retryable,
+        "requires_reconciliation": f.requires_reconciliation,
+        "details": unfreeze_json_value(f.details),
+    }
+
+
+def _failure_from_dict(d: Optional[Dict[str, Any]]) -> Optional[FailureRecord]:
+    if d is None:
+        return None
+    return FailureRecord(
+        category=FailureCategory(d["category"]),
+        code=d["code"],
+        message=d["message"],
+        retryable=bool(d["retryable"]),
+        requires_reconciliation=bool(d["requires_reconciliation"]),
+        details=d.get("details") or {},
+        version=d.get("version", "1.0"),
+    )
+
+
+def _evidence_to_dict(r: EvidenceRef) -> Dict[str, Any]:
+    return {
+        "version": r.version,
+        "evidence_id": r.evidence_id,
+        "content_hash": r.content_hash,
+        "media_type": r.media_type,
+        "byte_length": r.byte_length,
+        "captured_at_utc": r.captured_at_utc,
+        "source_identity": r.source_identity,
+        "source_trust": r.source_trust.value,
+        "sensitivity": r.sensitivity.value,
+        "retention_ttl_seconds": r.retention_ttl_seconds,
+    }
+
+
+def _evidence_from_dict(d: Dict[str, Any]) -> EvidenceRef:
+    return EvidenceRef(
+        evidence_id=d["evidence_id"],
+        content_hash=d["content_hash"],
+        media_type=d["media_type"],
+        byte_length=int(d["byte_length"]),
+        captured_at_utc=d["captured_at_utc"],
+        source_identity=d["source_identity"],
+        source_trust=EvidenceSourceTrust(d["source_trust"]),
+        sensitivity=SensitivityClass(d.get("sensitivity", "internal")),
+        retention_ttl_seconds=d.get("retention_ttl_seconds"),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _target_to_dict(t: TargetIdentity) -> Dict[str, Any]:
+    return {
+        "version": t.version,
+        "target_id": t.target_id,
+        "adapter_namespace": t.adapter_namespace,
+        "strategy": t.strategy.value,
+        "semantic_locator": unfreeze_json_value(t.semantic_locator),
+        "native_handle_token": t.native_handle_token,
+        "generation": t.generation,
+        "resolved_at_utc": t.resolved_at_utc,
+        "freshness_ttl_ms": t.freshness_ttl_ms,
+        "untrusted_label_hash": t.untrusted_label_hash,
+    }
+
+
+def _target_from_dict(d: Dict[str, Any]) -> TargetIdentity:
+    return TargetIdentity(
+        target_id=d["target_id"],
+        adapter_namespace=d["adapter_namespace"],
+        strategy=LocatorStrategy(d["strategy"]),
+        semantic_locator=d.get("semantic_locator") or {},
+        native_handle_token=d.get("native_handle_token"),
+        generation=int(d.get("generation", 0)),
+        resolved_at_utc=d.get("resolved_at_utc"),
+        freshness_ttl_ms=int(d.get("freshness_ttl_ms", 5000)),
+        untrusted_label_hash=d.get("untrusted_label_hash"),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _task_to_json(t: TaskRecord) -> str:
+    return json.dumps(
+        {
+            "version": t.version,
+            "task_id": t.task_id,
+            "correlation_id": t.correlation_id,
+            "trace_id": t.trace_id,
+            "goal_summary": t.goal_summary,
+            "initiated_by": t.initiated_by,
+            "state": t.state.value,
+            "aggregation_policy": t.aggregation_policy.value,
+            "action_ids": list(t.action_ids),
+            "created_at_utc": t.created_at_utc,
+            "updated_at_utc": t.updated_at_utc,
+            "expires_at_utc": t.expires_at_utc,
+            "cancellation_requested": t.cancellation_requested,
+            "has_unverified_side_effects": t.has_unverified_side_effects,
+            "optional_failures": list(t.optional_failures),
+            "optional_unverified": list(t.optional_unverified),
+            "failure": _failure_to_dict(t.failure),
+        },
+        sort_keys=True,
+    )
+
+
+def _task_from_json(raw: str) -> TaskRecord:
+    d = json.loads(raw)
+    return TaskRecord(
+        task_id=d["task_id"],
+        correlation_id=d["correlation_id"],
+        trace_id=d["trace_id"],
+        goal_summary=d["goal_summary"],
+        initiated_by=d["initiated_by"],
+        state=TaskState(d["state"]),
+        aggregation_policy=TaskAggregationPolicy(d["aggregation_policy"]),
+        action_ids=tuple(d.get("action_ids") or ()),
+        created_at_utc=d.get("created_at_utc", ""),
+        updated_at_utc=d.get("updated_at_utc", ""),
+        expires_at_utc=d.get("expires_at_utc"),
+        cancellation_requested=bool(d.get("cancellation_requested", False)),
+        has_unverified_side_effects=bool(d.get("has_unverified_side_effects", False)),
+        optional_failures=tuple(d.get("optional_failures") or ()),
+        optional_unverified=tuple(d.get("optional_unverified") or ()),
+        failure=_failure_from_dict(d.get("failure")),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _action_to_json(a: ActionRecord) -> str:
+    return json.dumps(
+        {
+            "version": a.version,
+            "action_id": a.action_id,
+            "task_id": a.task_id,
+            "sequence_index": a.sequence_index,
+            "operation": a.operation,
+            "target": _target_to_dict(a.target),
+            "arguments": unfreeze_json_value(a.arguments),
+            "arguments_digest": a.arguments_digest,
+            "depends_on": list(a.depends_on),
+            "risk_class": a.risk_class.value,
+            "idempotency": a.idempotency.value,
+            "required": a.required,
+            "externally_consequential": a.externally_consequential,
+            "preconditions": [
+                {
+                    "version": p.version,
+                    "predicate_id": p.predicate_id,
+                    "predicate_version": p.predicate_version,
+                    "target_id": p.target_id,
+                    "parameters": unfreeze_json_value(p.parameters),
+                }
+                for p in a.preconditions
+            ],
+            "expected_effects": [
+                {
+                    "version": e.version,
+                    "effect_id": e.effect_id,
+                    "predicate_id": e.predicate_id,
+                    "predicate_version": e.predicate_version,
+                    "target_id": e.target_id,
+                    "parameters": unfreeze_json_value(e.parameters),
+                    "required": e.required,
+                }
+                for e in a.expected_effects
+            ],
+            "timeout_ms": a.timeout_ms,
+            "max_attempts": a.max_attempts,
+            "state": a.state.value,
+            "active_permission_decision_id": a.active_permission_decision_id,
+            "attempt_ids": list(a.attempt_ids),
+            "rejected_attempt_ids": list(a.rejected_attempt_ids),
+            "trace_id": a.trace_id,
+        },
+        sort_keys=True,
+    )
+
+
+def _action_from_json(raw: str) -> ActionRecord:
+    d = json.loads(raw)
+    return ActionRecord(
+        action_id=d["action_id"],
+        task_id=d["task_id"],
+        sequence_index=int(d["sequence_index"]),
+        operation=d["operation"],
+        target=_target_from_dict(d["target"]),
+        arguments=d.get("arguments") or {},
+        arguments_digest=d.get("arguments_digest", ""),
+        depends_on=tuple(d.get("depends_on") or ()),
+        risk_class=RiskClass(d["risk_class"]),
+        idempotency=IdempotencyClass(d["idempotency"]),
+        required=bool(d.get("required", True)),
+        externally_consequential=bool(d.get("externally_consequential", True)),
+        preconditions=tuple(
+            Precondition(
+                predicate_id=p["predicate_id"],
+                predicate_version=p["predicate_version"],
+                target_id=p["target_id"],
+                parameters=p.get("parameters") or {},
+                version=p.get("version", "1.0"),
+            )
+            for p in d.get("preconditions") or ()
+        ),
+        expected_effects=tuple(
+            ExpectedEffect(
+                effect_id=e["effect_id"],
+                predicate_id=e["predicate_id"],
+                predicate_version=e["predicate_version"],
+                target_id=e["target_id"],
+                parameters=e.get("parameters") or {},
+                required=bool(e.get("required", True)),
+                version=e.get("version", "1.0"),
+            )
+            for e in d.get("expected_effects") or ()
+        ),
+        timeout_ms=int(d.get("timeout_ms", 10000)),
+        max_attempts=int(d.get("max_attempts", 1)),
+        state=ActionState(d["state"]),
+        active_permission_decision_id=d.get("active_permission_decision_id"),
+        attempt_ids=tuple(d.get("attempt_ids") or ()),
+        rejected_attempt_ids=tuple(d.get("rejected_attempt_ids") or ()),
+        trace_id=d.get("trace_id", ""),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _attempt_to_json(a: AttemptRecord) -> str:
+    return json.dumps(
+        {
+            "version": a.version,
+            "attempt_id": a.attempt_id,
+            "action_id": a.action_id,
+            "task_id": a.task_id,
+            "attempt_number": a.attempt_number,
+            "permission_decision_id": a.permission_decision_id,
+            "state": a.state.value,
+            "started_at_utc": a.started_at_utc,
+            "ended_at_utc": a.ended_at_utc,
+            "timeout_ms": a.timeout_ms,
+            "cancellation_requested_at_utc": a.cancellation_requested_at_utc,
+            "execution_result_id": a.execution_result_id,
+            "observation_ids": list(a.observation_ids),
+            "verification_id": a.verification_id,
+            "failure": _failure_to_dict(a.failure),
+        },
+        sort_keys=True,
+    )
+
+
+def _attempt_from_json(raw: str) -> AttemptRecord:
+    d = json.loads(raw)
+    return AttemptRecord(
+        attempt_id=d["attempt_id"],
+        action_id=d["action_id"],
+        task_id=d["task_id"],
+        attempt_number=int(d["attempt_number"]),
+        permission_decision_id=d["permission_decision_id"],
+        state=AttemptState(d["state"]),
+        started_at_utc=d.get("started_at_utc"),
+        ended_at_utc=d.get("ended_at_utc"),
+        timeout_ms=int(d.get("timeout_ms", 10000)),
+        cancellation_requested_at_utc=d.get("cancellation_requested_at_utc"),
+        execution_result_id=d.get("execution_result_id"),
+        observation_ids=tuple(d.get("observation_ids") or ()),
+        verification_id=d.get("verification_id"),
+        failure=_failure_from_dict(d.get("failure")),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _exec_result_to_json(r: ExecutionResult) -> str:
+    return json.dumps(
+        {
+            "version": r.version,
+            "execution_result_id": r.execution_result_id,
+            "attempt_id": r.attempt_id,
+            "action_id": r.action_id,
+            "task_id": r.task_id,
+            "adapter_id": r.adapter_id,
+            "adapter_reported_success": r.adapter_reported_success,
+            "reported_effects": [
+                {
+                    "version": e.version,
+                    "description": e.description,
+                    "claimed_success": e.claimed_success,
+                    "raw_adapter_code": e.raw_adapter_code,
+                }
+                for e in r.reported_effects
+            ],
+            "evidence_refs": [_evidence_to_dict(ref) for ref in r.evidence_refs],
+            "started_at_utc": r.started_at_utc,
+            "ended_at_utc": r.ended_at_utc,
+            "duration_ms": r.duration_ms,
+            "failure": _failure_to_dict(r.failure),
+            "trace_id": r.trace_id,
+        },
+        sort_keys=True,
+    )
+
+
+def _exec_result_from_json(raw: str) -> ExecutionResult:
+    d = json.loads(raw)
+    return ExecutionResult(
+        execution_result_id=d["execution_result_id"],
+        attempt_id=d["attempt_id"],
+        action_id=d["action_id"],
+        task_id=d["task_id"],
+        adapter_id=d["adapter_id"],
+        adapter_reported_success=bool(d["adapter_reported_success"]),
+        reported_effects=tuple(
+            ReportedEffect(
+                description=e["description"],
+                claimed_success=bool(e["claimed_success"]),
+                raw_adapter_code=e.get("raw_adapter_code"),
+                version=e.get("version", "1.0"),
+            )
+            for e in d.get("reported_effects") or ()
+        ),
+        evidence_refs=tuple(_evidence_from_dict(r) for r in d.get("evidence_refs") or ()),
+        started_at_utc=d.get("started_at_utc", ""),
+        ended_at_utc=d.get("ended_at_utc", ""),
+        duration_ms=int(d.get("duration_ms", 0)),
+        failure=_failure_from_dict(d.get("failure")),
+        trace_id=d.get("trace_id", ""),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _observation_to_json(o: ObservationRecord) -> str:
+    return json.dumps(
+        {
+            "version": o.version,
+            "observation_id": o.observation_id,
+            "attempt_id": o.attempt_id,
+            "action_id": o.action_id,
+            "task_id": o.task_id,
+            "target_id": o.target_id,
+            "observer_id": o.observer_id,
+            "observer_trust": o.observer_trust.value,
+            "method": o.method.value,
+            "is_direct": o.is_direct,
+            "completeness": o.completeness.value,
+            "observed_at_utc": o.observed_at_utc,
+            "freshness_ms": o.freshness_ms,
+            "structured_state": unfreeze_json_value(o.structured_state),
+            "evidence_refs": [_evidence_to_dict(r) for r in o.evidence_refs],
+            "failure": _failure_to_dict(o.failure),
+            "preflight_check_id": o.preflight_check_id,
+            "trace_id": o.trace_id,
+        },
+        sort_keys=True,
+    )
+
+
+def _observation_from_json(raw: str) -> ObservationRecord:
+    d = json.loads(raw)
+    return ObservationRecord(
+        observation_id=d["observation_id"],
+        attempt_id=d.get("attempt_id"),
+        action_id=d["action_id"],
+        task_id=d["task_id"],
+        target_id=d["target_id"],
+        observer_id=d["observer_id"],
+        observer_trust=EvidenceSourceTrust(d["observer_trust"]),
+        method=ObservationMethod(d["method"]),
+        is_direct=bool(d["is_direct"]),
+        completeness=ObservationCompleteness(d["completeness"]),
+        observed_at_utc=d["observed_at_utc"],
+        freshness_ms=int(d["freshness_ms"]),
+        structured_state=d.get("structured_state") or {},
+        evidence_refs=tuple(_evidence_from_dict(r) for r in d.get("evidence_refs") or ()),
+        failure=_failure_from_dict(d.get("failure")),
+        preflight_check_id=d.get("preflight_check_id"),
+        trace_id=d.get("trace_id", ""),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _verification_to_json(v: VerificationRecord) -> str:
+    return json.dumps(
+        {
+            "version": v.version,
+            "verification_id": v.verification_id,
+            "attempt_id": v.attempt_id,
+            "action_id": v.action_id,
+            "task_id": v.task_id,
+            "outcome": v.outcome.value,
+            "independent_observer_verified": v.independent_observer_verified,
+            "predicate_evaluations": [
+                {
+                    "version": pe.version,
+                    "effect_id": pe.effect_id,
+                    "predicate_id": pe.predicate_id,
+                    "predicate_version": pe.predicate_version,
+                    "evaluator_id": pe.evaluator_id,
+                    "outcome": pe.outcome.value,
+                    "evidence_ids": list(pe.evidence_ids),
+                    "reason": pe.reason,
+                }
+                for pe in v.predicate_evaluations
+            ],
+            "observation_ids": list(v.observation_ids),
+            "verified_at_utc": v.verified_at_utc,
+            "failure": _failure_to_dict(v.failure),
+            "phase": v.phase.value,
+            "preflight_check_id": v.preflight_check_id,
+            "trace_id": v.trace_id,
+        },
+        sort_keys=True,
+    )
+
+
+def _verification_from_json(raw: str) -> VerificationRecord:
+    d = json.loads(raw)
+    return VerificationRecord(
+        verification_id=d["verification_id"],
+        attempt_id=d.get("attempt_id"),
+        action_id=d["action_id"],
+        task_id=d["task_id"],
+        outcome=VerificationOutcome(d["outcome"]),
+        independent_observer_verified=bool(d["independent_observer_verified"]),
+        predicate_evaluations=tuple(
+            PredicateEvaluation(
+                effect_id=pe["effect_id"],
+                predicate_id=pe["predicate_id"],
+                predicate_version=pe["predicate_version"],
+                evaluator_id=pe["evaluator_id"],
+                outcome=VerificationOutcome(pe["outcome"]),
+                evidence_ids=tuple(pe.get("evidence_ids") or ()),
+                reason=pe.get("reason", ""),
+                version=pe.get("version", "1.0"),
+            )
+            for pe in d.get("predicate_evaluations") or ()
+        ),
+        observation_ids=tuple(d.get("observation_ids") or ()),
+        verified_at_utc=d.get("verified_at_utc", ""),
+        failure=_failure_from_dict(d.get("failure")),
+        phase=VerificationPhase(d.get("phase", "post_execution")),
+        preflight_check_id=d.get("preflight_check_id"),
+        trace_id=d.get("trace_id", ""),
+        version=d.get("version", "1.0"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# SqliteJarvisStore
+# ---------------------------------------------------------------------------
+
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    correlation_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actions (
+    action_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    sequence_index INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    active_permission_decision_id TEXT,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actions_task_seq ON actions(task_id, sequence_index);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL REFERENCES actions(action_id),
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_number INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    permission_decision_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_action_num ON attempts(action_id, attempt_number);
+
+CREATE TABLE IF NOT EXISTS execution_results (
+    execution_result_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    action_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS observations (
+    observation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    attempt_id TEXT,
+    preflight_check_id TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS verifications (
+    verification_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    attempt_id TEXT,
+    preflight_check_id TEXT,
+    outcome TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    task_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    correlation_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    timestamp_utc TEXT NOT NULL,
+    action_id TEXT,
+    attempt_id TEXT,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_task_seq ON audit_events(task_id, seq);
+"""
+
+
+class SqliteJarvisStore:
+    """Single-connection SQLite adapter implementing TaskStateStorePort and AuditOutboxPort.
+
+    Both state mutations and audit outbox appends share the same SQLite database,
+    connection, lock, and ``BEGIN IMMEDIATE`` transaction boundary.
+    """
+
+    def __init__(self, db_path: Union[str, Path]) -> None:
+        self._db_path = Path(db_path)
+        if str(db_path) != ":memory:":
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        self._conn = sqlite3.connect(
+            str(self._db_path),
+            check_same_thread=False,
+            timeout=30.0,
+            isolation_level=None,  # Explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK
+        )
+        # Fault-injection hooks for tests (must be set before _init_schema)
+        self.fail_on_save_task = False
+        self.fail_on_save_action = False
+        self.fail_on_audit_append = False
+        self.fail_on_commit = False
+
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA busy_timeout = 30000")
+        self._conn.execute("PRAGMA synchronous = FULL")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(_DDL)
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT version FROM schema_migrations WHERE version = ?",
+                (CURRENT_SCHEMA_VERSION,),
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
+                    (CURRENT_SCHEMA_VERSION, utc_now_iso()),
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Acquire the store lock and run an atomic ``BEGIN IMMEDIATE`` transaction."""
+        with self._lock:
+            is_outer = self._tx_depth == 0
+            if is_outer:
+                self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if is_outer:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
+            else:
+                self._tx_depth -= 1
+                if is_outer:
+                    if self.fail_on_commit:
+                        self._conn.execute("ROLLBACK")
+                        raise StatePersistenceError("Simulated SQLite commit failure")
+                    self._conn.execute("COMMIT")
+
+    # -- TaskStateStorePort --------------------------------------------------
+
+    def save_task(self, task: TaskRecord) -> None:
+        with self.transaction():
+            if self.fail_on_save_task:
+                raise StatePersistenceError("Simulated save_task failure")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO tasks (task_id, correlation_id, trace_id, state, created_at_utc, updated_at_utc, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(task_id) DO UPDATE SET
+                        state = excluded.state,
+                        updated_at_utc = excluded.updated_at_utc,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        task.task_id,
+                        task.correlation_id,
+                        task.trace_id,
+                        task.state.value,
+                        task.created_at_utc,
+                        task.updated_at_utc,
+                        _task_to_json(task),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(f"Failed to save task {task.task_id}: {exc}") from exc
+
+    def get_task(self, task_id: str) -> Optional[TaskRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return _task_from_json(row[0]) if row else None
+
+    def save_action(self, action: ActionRecord) -> None:
+        with self.transaction():
+            if self.fail_on_save_action:
+                raise StatePersistenceError("Simulated save_action failure")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO actions (action_id, task_id, sequence_index, state, active_permission_decision_id, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(action_id) DO UPDATE SET
+                        state = excluded.state,
+                        active_permission_decision_id = excluded.active_permission_decision_id,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        action.action_id,
+                        action.task_id,
+                        action.sequence_index,
+                        action.state.value,
+                        action.active_permission_decision_id,
+                        _action_to_json(action),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(f"Failed to save action {action.action_id}: {exc}") from exc
+
+    def get_action(self, action_id: str) -> Optional[ActionRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM actions WHERE action_id = ?", (action_id,)
+            ).fetchone()
+            return _action_from_json(row[0]) if row else None
+
+    def list_actions(self, task_id: str) -> Sequence[ActionRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM actions WHERE task_id = ? ORDER BY sequence_index ASC",
+                (task_id,),
+            ).fetchall()
+            return [_action_from_json(r[0]) for r in rows]
+
+    def save_attempt(self, attempt: AttemptRecord) -> None:
+        with self.transaction():
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO attempts (attempt_id, action_id, task_id, attempt_number, state, permission_decision_id, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(attempt_id) DO UPDATE SET
+                        state = excluded.state,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        attempt.attempt_id,
+                        attempt.action_id,
+                        attempt.task_id,
+                        attempt.attempt_number,
+                        attempt.state.value,
+                        attempt.permission_decision_id,
+                        _attempt_to_json(attempt),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(f"Failed to save attempt {attempt.attempt_id}: {exc}") from exc
+
+    def get_attempt(self, attempt_id: str) -> Optional[AttemptRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM attempts WHERE attempt_id = ?", (attempt_id,)
+            ).fetchone()
+            return _attempt_from_json(row[0]) if row else None
+
+    def list_attempts(self, action_id: str) -> Sequence[AttemptRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM attempts WHERE action_id = ? ORDER BY attempt_number ASC, rowid ASC",
+                (action_id,),
+            ).fetchall()
+            return [_attempt_from_json(r[0]) for r in rows]
+
+    def save_execution_result(self, result: ExecutionResult) -> None:
+        with self.transaction():
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO execution_results (execution_result_id, attempt_id, action_id, task_id, payload_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(execution_result_id) DO UPDATE SET
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        result.execution_result_id,
+                        result.attempt_id,
+                        result.action_id,
+                        result.task_id,
+                        _exec_result_to_json(result),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(
+                    f"Failed to save execution_result {result.execution_result_id}: {exc}"
+                ) from exc
+
+    def get_execution_result(self, execution_result_id: str) -> Optional[ExecutionResult]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM execution_results WHERE execution_result_id = ?",
+                (execution_result_id,),
+            ).fetchone()
+            return _exec_result_from_json(row[0]) if row else None
+
+    def save_observation(self, observation: ObservationRecord) -> None:
+        with self.transaction():
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO observations (observation_id, task_id, action_id, attempt_id, preflight_check_id, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(observation_id) DO UPDATE SET
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        observation.observation_id,
+                        observation.task_id,
+                        observation.action_id,
+                        observation.attempt_id,
+                        observation.preflight_check_id,
+                        _observation_to_json(observation),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(
+                    f"Failed to save observation {observation.observation_id}: {exc}"
+                ) from exc
+
+    def get_observation(self, observation_id: str) -> Optional[ObservationRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM observations WHERE observation_id = ?",
+                (observation_id,),
+            ).fetchone()
+            return _observation_from_json(row[0]) if row else None
+
+    def save_verification(self, verification: VerificationRecord) -> None:
+        with self.transaction():
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO verifications (verification_id, task_id, action_id, attempt_id, preflight_check_id, outcome, phase, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(verification_id) DO UPDATE SET
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        verification.verification_id,
+                        verification.task_id,
+                        verification.action_id,
+                        verification.attempt_id,
+                        verification.preflight_check_id,
+                        verification.outcome.value,
+                        verification.phase.value,
+                        _verification_to_json(verification),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(
+                    f"Failed to save verification {verification.verification_id}: {exc}"
+                ) from exc
+
+    def get_verification(self, verification_id: str) -> Optional[VerificationRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM verifications WHERE verification_id = ?",
+                (verification_id,),
+            ).fetchone()
+            return _verification_from_json(row[0]) if row else None
+
+    # -- AuditOutboxPort -----------------------------------------------------
+
+    def append(self, event: JarvisLifecycleEvent) -> None:
+        with self.transaction():
+            if self.fail_on_audit_append:
+                raise AuditPersistenceError("Simulated SQLite audit append failure")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO audit_events (
+                        event_id, task_id, trace_id, correlation_id,
+                        event_type, timestamp_utc, action_id, attempt_id, payload_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event.event_id,
+                        event.task_id,
+                        event.trace_id,
+                        event.correlation_id,
+                        event.event_type,
+                        event.timestamp_utc,
+                        event.action_id,
+                        event.attempt_id,
+                        json.dumps(unfreeze_json_value(event.payload), sort_keys=True),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise AuditPersistenceError(
+                    f"Failed to persist audit event {event.event_id}: {exc}"
+                ) from exc
+
+    def list_events(self, task_id: str) -> List[JarvisLifecycleEvent]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT event_id, event_type, task_id, trace_id, correlation_id,
+                       timestamp_utc, action_id, attempt_id, payload_json
+                FROM audit_events
+                WHERE task_id = ?
+                ORDER BY seq ASC
+                """,
+                (task_id,),
+            ).fetchall()
+            return [
+                JarvisLifecycleEvent(
+                    event_id=r[0],
+                    event_type=r[1],
+                    task_id=r[2],
+                    trace_id=r[3],
+                    correlation_id=r[4],
+                    timestamp_utc=r[5],
+                    action_id=r[6],
+                    attempt_id=r[7],
+                    payload=json.loads(r[8]),
+                )
+                for r in rows
+            ]

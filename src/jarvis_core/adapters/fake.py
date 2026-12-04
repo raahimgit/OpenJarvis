@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Iterator, List, Optional, Sequence
 
 from jarvis_core.contracts.action import ActionRecord
 from jarvis_core.contracts.attempt import AttemptRecord
@@ -195,6 +196,11 @@ class InMemoryTaskStateStore:
         self._results: Dict[str, ExecutionResult] = {}
         self._observations: Dict[str, ObservationRecord] = {}
         self._verifications: Dict[str, VerificationRecord] = {}
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """In-memory transaction boundary (no-op for fast isolated unit tests)."""
+        yield
 
     def save_task(self, task: TaskRecord) -> None:
         self._tasks[task.task_id] = task

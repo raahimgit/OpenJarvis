@@ -177,13 +177,17 @@ class JarvisCoordinator:
                 retryable=False,
                 requires_reconciliation=False,
             )
-            self._emit_audit(event_type="task_failed", task=task, payload={"reason": "empty_task"})
-            return self._transition_task(task, TaskState.FAILED, failure=failure)
+            with self._state_store.transaction():
+                self._state_store.save_task(task)
+                task = self._transition_task(task, TaskState.FAILED, failure=failure)
+                self._emit_audit(event_type="task_failed", task=task, payload={"reason": "empty_task"})
+            return task
 
-        self._emit_audit(event_type="task_proposed", task=task, payload={"action_count": len(actions)})
-        self._state_store.save_task(task)
-        for action in actions:
-            self._state_store.save_action(action)
+        with self._state_store.transaction():
+            self._state_store.save_task(task)
+            for action in actions:
+                self._state_store.save_action(action)
+            self._emit_audit(event_type="task_proposed", task=task, payload={"action_count": len(actions)})
         return task
 
     def authorize_action(
@@ -208,8 +212,9 @@ class JarvisCoordinator:
                 retryable=False,
                 requires_reconciliation=False,
             )
-            self._emit_audit(event_type="action_cancelled", task=task, action_id=action.action_id)
-            self._state_store.save_action(cancelled)
+            with self._state_store.transaction():
+                self._state_store.save_action(cancelled)
+                self._emit_audit(event_type="action_cancelled", task=task, action_id=action.action_id)
             return cancelled, None, fail
 
         # Task expiry check
@@ -223,12 +228,13 @@ class JarvisCoordinator:
                 retryable=False,
                 requires_reconciliation=False,
             )
-            self._emit_audit(
-                event_type="action_task_expired",
-                task=task,
-                action_id=action.action_id,
-            )
-            self._state_store.save_action(failed)
+            with self._state_store.transaction():
+                self._state_store.save_action(failed)
+                self._emit_audit(
+                    event_type="action_task_expired",
+                    task=task,
+                    action_id=action.action_id,
+                )
             return failed, None, fail
 
         # Dependency check: all dependencies must be VERIFIED
@@ -236,13 +242,14 @@ class JarvisCoordinator:
         if dep_failure is not None:
             validate_action_transition(action.state, ActionState.FAILED)
             failed = replace(action, state=ActionState.FAILED)
-            self._emit_audit(
-                event_type="action_dependency_failed",
-                task=task,
-                action_id=action.action_id,
-                payload={"code": dep_failure.code},
-            )
-            self._state_store.save_action(failed)
+            with self._state_store.transaction():
+                self._state_store.save_action(failed)
+                self._emit_audit(
+                    event_type="action_dependency_failed",
+                    task=task,
+                    action_id=action.action_id,
+                    payload={"code": dep_failure.code},
+                )
             return failed, None, dep_failure
 
         req: PermissionRequest = self._policy.build_request(
@@ -261,13 +268,14 @@ class JarvisCoordinator:
         if failure is not None:
             validate_action_transition(action.state, ActionState.FAILED)
             failed = replace(action, state=ActionState.FAILED)
-            self._emit_audit(
-                event_type="action_authorization_denied",
-                task=task,
-                action_id=action.action_id,
-                payload={"category": failure.category.value, "code": failure.code},
-            )
-            self._state_store.save_action(failed)
+            with self._state_store.transaction():
+                self._state_store.save_action(failed)
+                self._emit_audit(
+                    event_type="action_authorization_denied",
+                    task=task,
+                    action_id=action.action_id,
+                    payload={"category": failure.category.value, "code": failure.code},
+                )
             return failed, decision, failure
 
         validate_action_transition(action.state, ActionState.AUTHORIZED)
@@ -276,15 +284,16 @@ class JarvisCoordinator:
             state=ActionState.AUTHORIZED,
             active_permission_decision_id=decision.permission_decision_id,
         )
-        if task.state == TaskState.PROPOSED:
-            task = self._transition_task(task, TaskState.AUTHORIZED)
-        self._emit_audit(
-            event_type="action_authorized",
-            task=task,
-            action_id=action.action_id,
-            payload={"permission_decision_id": decision.permission_decision_id},
-        )
-        self._state_store.save_action(authorized)
+        with self._state_store.transaction():
+            if task.state == TaskState.PROPOSED:
+                task = self._transition_task(task, TaskState.AUTHORIZED)
+            self._state_store.save_action(authorized)
+            self._emit_audit(
+                event_type="action_authorized",
+                task=task,
+                action_id=action.action_id,
+                payload={"permission_decision_id": decision.permission_decision_id},
+            )
         return authorized, decision, None
 
     def _revoke_if_supported(self, permission_decision_id: Optional[str], *, reason: str) -> None:
@@ -363,15 +372,16 @@ class JarvisCoordinator:
         }
         if verification_id is not None:
             payload["verification_id"] = verification_id
-        self._emit_audit(
-            event_type=event_type,
-            task=task,
-            action_id=action.action_id,
-            attempt_id=attempt.attempt_id,
-            payload=payload,
-        )
-        self._state_store.save_attempt(attempt)
-        self._state_store.save_action(updated_action)
+        with self._state_store.transaction():
+            self._state_store.save_attempt(attempt)
+            self._state_store.save_action(updated_action)
+            self._emit_audit(
+                event_type=event_type,
+                task=task,
+                action_id=action.action_id,
+                attempt_id=attempt.attempt_id,
+                payload=payload,
+            )
         return updated_action, attempt
 
     def execute_action(
@@ -596,7 +606,6 @@ class JarvisCoordinator:
                 preflight_check_id=preflight_check_id,
                 trace_id=task.trace_id,
             )
-            self._state_store.save_observation(pre_obs)
             pre_failure, pre_verification = self._predicates.evaluate_preconditions(
                 adapter_id=self._executor.adapter_id,
                 action_id=action.action_id,
@@ -605,37 +614,39 @@ class JarvisCoordinator:
                 observation=pre_obs,
                 evidence_store=self._evidence_store,
             )
-            self._state_store.save_verification(pre_verification)
-            if pre_failure is not None:
+            with self._state_store.transaction():
+                self._state_store.save_observation(pre_obs)
+                self._state_store.save_verification(pre_verification)
+                if pre_failure is not None:
+                    self._emit_audit(
+                        event_type="precondition_failed",
+                        task=task,
+                        action_id=action.action_id,
+                        payload={
+                            "verification_id": pre_verification.verification_id,
+                            "preflight_check_id": preflight_check_id,
+                            "observation_id": pre_obs.observation_id,
+                            "code": pre_failure.code,
+                        },
+                    )
+                    return self._fail_before_consume(
+                        task=task,
+                        action=action,
+                        decision=decision,
+                        failure=pre_failure,
+                        verification_id=pre_verification.verification_id,
+                        event_type="action_pre_execution_rejected",
+                    )
                 self._emit_audit(
-                    event_type="precondition_failed",
+                    event_type="precondition_passed",
                     task=task,
                     action_id=action.action_id,
                     payload={
                         "verification_id": pre_verification.verification_id,
                         "preflight_check_id": preflight_check_id,
                         "observation_id": pre_obs.observation_id,
-                        "code": pre_failure.code,
                     },
                 )
-                return self._fail_before_consume(
-                    task=task,
-                    action=action,
-                    decision=decision,
-                    failure=pre_failure,
-                    verification_id=pre_verification.verification_id,
-                    event_type="action_pre_execution_rejected",
-                )
-            self._emit_audit(
-                event_type="precondition_passed",
-                task=task,
-                action_id=action.action_id,
-                payload={
-                    "verification_id": pre_verification.verification_id,
-                    "preflight_check_id": preflight_check_id,
-                    "observation_id": pre_obs.observation_id,
-                },
-            )
 
         # 11. Atomically consume approval only after ALL pre-execution gates pass
         attempt_id = f"att-{uuid.uuid4().hex[:12]}"
@@ -659,10 +670,7 @@ class JarvisCoordinator:
                 event_type="approval_consume_failed",
             )
 
-        # 12. Transition task & action to EXECUTING and persist RUNNING attempt
-        if task.state != TaskState.EXECUTING:
-            task = self._transition_task(task, TaskState.EXECUTING)
-
+        # 12. Atomically persist & audit RUNNING attempt before invoking external adapter
         attempt = AttemptRecord(
             attempt_id=attempt_id,
             action_id=action.action_id,
@@ -679,15 +687,18 @@ class JarvisCoordinator:
             state=ActionState.EXECUTING,
             attempt_ids=action.attempt_ids + (attempt_id,),
         )
-        self._emit_audit(
-            event_type="attempt_started",
-            task=task,
-            action_id=action.action_id,
-            attempt_id=attempt_id,
-            payload={"permission_decision_id": decision.permission_decision_id},
-        )
-        self._state_store.save_attempt(attempt)
-        self._state_store.save_action(action)
+        with self._state_store.transaction():
+            if task.state != TaskState.EXECUTING:
+                task = self._transition_task(task, TaskState.EXECUTING)
+            self._state_store.save_attempt(attempt)
+            self._state_store.save_action(action)
+            self._emit_audit(
+                event_type="attempt_started",
+                task=task,
+                action_id=action.action_id,
+                attempt_id=attempt_id,
+                payload={"permission_decision_id": decision.permission_decision_id},
+            )
 
         # 13. Execute via platform adapter
         try:
@@ -701,30 +712,28 @@ class JarvisCoordinator:
                 retryable=False,
                 requires_reconciliation=True,
             )
-            attempt = replace(
+            attempt_unknown = replace(
                 attempt,
                 state=AttemptState.OUTCOME_UNKNOWN,
                 ended_at_utc=utc_now_iso(),
                 failure=unknown_fail,
             )
-            self._state_store.save_attempt(attempt)
-            validate_attempt_transition(attempt.state, AttemptState.RECONCILIATION_REQUIRED)
-            attempt = replace(attempt, state=AttemptState.RECONCILIATION_REQUIRED)
-            self._state_store.save_attempt(attempt)
-
+            validate_attempt_transition(attempt_unknown.state, AttemptState.RECONCILIATION_REQUIRED)
+            attempt = replace(attempt_unknown, state=AttemptState.RECONCILIATION_REQUIRED)
             validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
             action = replace(action, state=ActionState.RECONCILIATION_REQUIRED)
-            self._state_store.save_action(action)
-            task = self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
-            self._emit_audit(
-                event_type="attempt_reconciliation_required",
-                task=task,
-                action_id=action.action_id,
-                attempt_id=attempt_id,
-            )
+            with self._state_store.transaction():
+                self._state_store.save_attempt(attempt)
+                self._state_store.save_action(action)
+                task = self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
+                self._emit_audit(
+                    event_type="attempt_reconciliation_required",
+                    task=task,
+                    action_id=action.action_id,
+                    attempt_id=attempt_id,
+                )
             return action, attempt
 
-        self._state_store.save_execution_result(exec_result)
         next_att_state = (
             AttemptState.REPORTED_SUCCESS
             if exec_result.adapter_reported_success
@@ -738,21 +747,16 @@ class JarvisCoordinator:
             execution_result_id=exec_result.execution_result_id,
             failure=exec_result.failure,
         )
-        self._state_store.save_attempt(attempt)
 
         # 14. Independent observation & trusted predicate verification
-        task = self._transition_task(task, TaskState.OBSERVING)
         obs = self._observer.observe(
             task_id=task.task_id,
             action=action,
             attempt_id=attempt_id,
             trace_id=task.trace_id,
         )
-        self._state_store.save_observation(obs)
-
         validate_action_transition(action.state, ActionState.OBSERVED)
-        action = replace(action, state=ActionState.OBSERVED)
-        self._state_store.save_action(action)
+        observed_action = replace(action, state=ActionState.OBSERVED)
 
         verification = self._predicates.evaluate_effects(
             verification_id=f"ver-{uuid.uuid4().hex[:12]}",
@@ -765,7 +769,6 @@ class JarvisCoordinator:
             evidence_store=self._evidence_store,
             trace_id=task.trace_id,
         )
-        self._state_store.save_verification(verification)
 
         if verification.outcome == VerificationOutcome.VERIFIED:
             final_state = ActionState.VERIFIED
@@ -774,38 +777,44 @@ class JarvisCoordinator:
         else:
             final_state = ActionState.UNVERIFIED
 
-        validate_action_transition(action.state, final_state)
-        action = replace(action, state=final_state)
+        validate_action_transition(observed_action.state, final_state)
+        action = replace(observed_action, state=final_state)
         attempt = replace(
             attempt,
             observation_ids=attempt.observation_ids + (obs.observation_id,),
             verification_id=verification.verification_id,
         )
-        self._emit_audit(
-            event_type=f"action_{final_state.value}",
-            task=task,
-            action_id=action.action_id,
-            attempt_id=attempt_id,
-            payload={"verification_id": verification.verification_id},
-        )
-        self._state_store.save_attempt(attempt)
-        self._state_store.save_action(action)
+        with self._state_store.transaction():
+            self._state_store.save_execution_result(exec_result)
+            task = self._transition_task(task, TaskState.OBSERVING)
+            self._state_store.save_observation(obs)
+            self._state_store.save_verification(verification)
+            self._state_store.save_attempt(attempt)
+            self._state_store.save_action(action)
+            self._emit_audit(
+                event_type=f"action_{final_state.value}",
+                task=task,
+                action_id=action.action_id,
+                attempt_id=attempt_id,
+                payload={"verification_id": verification.verification_id},
+            )
         return action, attempt
 
     def reconcile_attempt(
         self, *, task: TaskRecord, action: ActionRecord, attempt: AttemptRecord
     ) -> Tuple[ActionRecord, AttemptRecord]:
-        task = self._latest_task(task)
-        action, attempt, verification = self._recovery.reconcile_attempt(
-            action=action, attempt=attempt
-        )
-        self._emit_audit(
-            event_type=f"attempt_reconciled_{action.state.value}",
-            task=task,
-            action_id=action.action_id,
-            attempt_id=attempt.attempt_id,
-            payload={"verification_id": verification.verification_id},
-        )
+        with self._state_store.transaction():
+            task = self._latest_task(task)
+            action, attempt, verification = self._recovery.reconcile_attempt(
+                action=action, attempt=attempt
+            )
+            self._emit_audit(
+                event_type=f"attempt_reconciled_{action.state.value}",
+                task=task,
+                action_id=action.action_id,
+                attempt_id=attempt.attempt_id,
+                payload={"verification_id": verification.verification_id},
+            )
         return action, attempt
 
     def cancel_task(self, task: TaskRecord) -> TaskRecord:
@@ -815,61 +824,62 @@ class JarvisCoordinator:
         actions = list(self._state_store.list_actions(task.task_id))
         needs_reconciliation = False
 
-        for action in actions:
-            if action.state in {ActionState.PROPOSED, ActionState.AUTHORIZED}:
-                if action.active_permission_decision_id:
-                    self._revoke_if_supported(
-                        action.active_permission_decision_id,
-                        reason="task_cancelled",
+        with self._state_store.transaction():
+            for action in actions:
+                if action.state in {ActionState.PROPOSED, ActionState.AUTHORIZED}:
+                    if action.active_permission_decision_id:
+                        self._revoke_if_supported(
+                            action.active_permission_decision_id,
+                            reason="task_cancelled",
+                        )
+                    validate_action_transition(action.state, ActionState.CANCELLED)
+                    self._state_store.save_action(
+                        replace(
+                            action,
+                            state=ActionState.CANCELLED,
+                            active_permission_decision_id=None,
+                        )
                     )
-                validate_action_transition(action.state, ActionState.CANCELLED)
-                self._state_store.save_action(
-                    replace(
-                        action,
-                        state=ActionState.CANCELLED,
-                        active_permission_decision_id=None,
-                    )
-                )
-            elif action.state == ActionState.EXECUTING and action.attempt_ids:
-                last_att = self._state_store.get_attempt(action.attempt_ids[-1])
-                if last_att and last_att.state == AttemptState.RUNNING:
-                    cancelled = self._executor.cancel(last_att.attempt_id)
-                    if cancelled:
-                        validate_attempt_transition(last_att.state, AttemptState.CANCELLED)
-                        self._state_store.save_attempt(
-                            replace(
+                elif action.state == ActionState.EXECUTING and action.attempt_ids:
+                    last_att = self._state_store.get_attempt(action.attempt_ids[-1])
+                    if last_att and last_att.state == AttemptState.RUNNING:
+                        cancelled = self._executor.cancel(last_att.attempt_id)
+                        if cancelled:
+                            validate_attempt_transition(last_att.state, AttemptState.CANCELLED)
+                            self._state_store.save_attempt(
+                                replace(
+                                    last_att,
+                                    state=AttemptState.CANCELLED,
+                                    cancellation_requested_at_utc=utc_now_iso(),
+                                )
+                            )
+                            validate_action_transition(action.state, ActionState.CANCELLED)
+                            self._state_store.save_action(replace(action, state=ActionState.CANCELLED))
+                        else:
+                            needs_reconciliation = True
+                            validate_attempt_transition(last_att.state, AttemptState.OUTCOME_UNKNOWN)
+                            att_u = replace(
                                 last_att,
-                                state=AttemptState.CANCELLED,
+                                state=AttemptState.OUTCOME_UNKNOWN,
                                 cancellation_requested_at_utc=utc_now_iso(),
                             )
-                        )
-                        validate_action_transition(action.state, ActionState.CANCELLED)
-                        self._state_store.save_action(replace(action, state=ActionState.CANCELLED))
-                    else:
-                        needs_reconciliation = True
-                        validate_attempt_transition(last_att.state, AttemptState.OUTCOME_UNKNOWN)
-                        att_u = replace(
-                            last_att,
-                            state=AttemptState.OUTCOME_UNKNOWN,
-                            cancellation_requested_at_utc=utc_now_iso(),
-                        )
-                        self._state_store.save_attempt(att_u)
-                        validate_attempt_transition(att_u.state, AttemptState.RECONCILIATION_REQUIRED)
-                        self._state_store.save_attempt(
-                            replace(att_u, state=AttemptState.RECONCILIATION_REQUIRED)
-                        )
-                        validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
-                        self._state_store.save_action(
-                            replace(action, state=ActionState.RECONCILIATION_REQUIRED)
-                        )
-            elif action.state == ActionState.RECONCILIATION_REQUIRED:
-                needs_reconciliation = True
+                            self._state_store.save_attempt(att_u)
+                            validate_attempt_transition(att_u.state, AttemptState.RECONCILIATION_REQUIRED)
+                            self._state_store.save_attempt(
+                                replace(att_u, state=AttemptState.RECONCILIATION_REQUIRED)
+                            )
+                            validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
+                            self._state_store.save_action(
+                                replace(action, state=ActionState.RECONCILIATION_REQUIRED)
+                            )
+                elif action.state == ActionState.RECONCILIATION_REQUIRED:
+                    needs_reconciliation = True
 
-        target_state = (
-            TaskState.RECONCILIATION_REQUIRED if needs_reconciliation else TaskState.CANCELLED
-        )
-        task = self._transition_task(task, target_state)
-        self._emit_audit(event_type=f"task_{task.state.value}", task=task)
+            target_state = (
+                TaskState.RECONCILIATION_REQUIRED if needs_reconciliation else TaskState.CANCELLED
+            )
+            task = self._transition_task(task, target_state)
+            self._emit_audit(event_type=f"task_{task.state.value}", task=task)
         return task
 
     def aggregate_task_state(self, task: TaskRecord) -> TaskRecord:
@@ -934,14 +944,15 @@ class JarvisCoordinator:
             else:
                 new_state = task.state
 
-        updated = self._transition_task(
-            task,
-            new_state,
-            has_unverified_side_effects=has_unverified_side_effects,
-            optional_failures=opt_failures,
-            optional_unverified=opt_unverified,
-        )
-        self._emit_audit(event_type=f"task_aggregated_{new_state.value}", task=updated)
+        with self._state_store.transaction():
+            updated = self._transition_task(
+                task,
+                new_state,
+                has_unverified_side_effects=has_unverified_side_effects,
+                optional_failures=opt_failures,
+                optional_unverified=opt_unverified,
+            )
+            self._emit_audit(event_type=f"task_aggregated_{new_state.value}", task=updated)
         return updated
 
     def _check_dependencies(self, action: ActionRecord) -> Optional[FailureRecord]:
