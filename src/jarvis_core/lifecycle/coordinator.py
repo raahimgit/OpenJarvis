@@ -287,6 +287,18 @@ class JarvisCoordinator:
         self._state_store.save_action(authorized)
         return authorized, decision, None
 
+    def _revoke_if_supported(self, permission_decision_id: Optional[str], *, reason: str) -> None:
+        if not permission_decision_id:
+            return
+        try:
+            state = self._approval_provider.get_grant_state(permission_decision_id)
+            if state is not None and state.revoked_at_utc is None:
+                self._approval_provider.revoke(permission_decision_id, reason=reason)
+        except Exception:
+            # Provider may not hold a grant record (e.g., forged/unknown decision); fail-closed
+            # identity & signature checks still block execution.
+            pass
+
     def _fail_before_consume(
         self,
         *,
@@ -307,7 +319,8 @@ class JarvisCoordinator:
         else:
             resolved_action_state = ActionState.FAILED
 
-        validate_action_transition(action.state, resolved_action_state)
+        if resolved_action_state != action.state:
+            validate_action_transition(action.state, resolved_action_state)
 
         target_attempt_state = (
             AttemptState.CANCELLED
@@ -327,15 +340,26 @@ class JarvisCoordinator:
         validate_attempt_transition(attempt.state, target_attempt_state)
         attempt = replace(attempt, state=target_attempt_state)
 
+        clear_active = resolved_action_state != ActionState.AUTHORIZED
+        if clear_active and action.active_permission_decision_id:
+            self._revoke_if_supported(
+                action.active_permission_decision_id,
+                reason=f"action_{resolved_action_state.value}:{failure.code}",
+            )
+
         updated_action = replace(
             action,
             state=resolved_action_state,
+            active_permission_decision_id=(
+                None if clear_active else action.active_permission_decision_id
+            ),
             rejected_attempt_ids=action.rejected_attempt_ids + (attempt.attempt_id,),
         )
         payload: Dict[str, object] = {
             "category": failure.category.value,
             "code": failure.code,
             "attempt_state": target_attempt_state.value,
+            "permission_decision_id": decision.permission_decision_id,
         }
         if verification_id is not None:
             payload["verification_id"] = verification_id
@@ -440,7 +464,29 @@ class JarvisCoordinator:
                 event_type="action_dependency_failed",
             )
 
-        # 8. Re-validate PermissionDecision BEFORE consuming approval
+        # 8. Enforce active decision identity & re-validate PermissionDecision + grant state BEFORE target/preconditions/consume
+        if (
+            not action.active_permission_decision_id
+            or decision.permission_decision_id != action.active_permission_decision_id
+        ):
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="superseded_or_inactive_decision",
+                    message=(
+                        f"PermissionDecision '{decision.permission_decision_id}' is not the "
+                        f"active decision '{action.active_permission_decision_id}'."
+                    ),
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=action.state,
+                event_type="action_execution_blocked",
+            )
+
         decision_failure = self._policy.validate_decision(
             action=action,
             decision=decision,
@@ -452,6 +498,53 @@ class JarvisCoordinator:
                 action=action,
                 decision=decision,
                 failure=decision_failure,
+                target_action_state=ActionState.FAILED,
+                event_type="action_execution_blocked",
+            )
+
+        grant_state = self._approval_provider.get_grant_state(decision.permission_decision_id)
+        if grant_state is None:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="missing_grant_state",
+                    message="Grant state could not be established for PermissionDecision.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="action_execution_blocked",
+            )
+        if grant_state.revoked_at_utc is not None:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.APPROVAL_REVOKED,
+                    code="approval_revoked",
+                    message="PermissionDecision has been revoked.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="action_execution_blocked",
+            )
+        if grant_state.uses_remaining <= 0:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.APPROVAL_ALREADY_CONSUMED,
+                    code="approval_already_consumed",
+                    message="PermissionDecision has already been consumed.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
                 target_action_state=ActionState.FAILED,
                 event_type="action_execution_blocked",
             )
@@ -591,6 +684,7 @@ class JarvisCoordinator:
             task=task,
             action_id=action.action_id,
             attempt_id=attempt_id,
+            payload={"permission_decision_id": decision.permission_decision_id},
         )
         self._state_store.save_attempt(attempt)
         self._state_store.save_action(action)
@@ -723,8 +817,19 @@ class JarvisCoordinator:
 
         for action in actions:
             if action.state in {ActionState.PROPOSED, ActionState.AUTHORIZED}:
+                if action.active_permission_decision_id:
+                    self._revoke_if_supported(
+                        action.active_permission_decision_id,
+                        reason="task_cancelled",
+                    )
                 validate_action_transition(action.state, ActionState.CANCELLED)
-                self._state_store.save_action(replace(action, state=ActionState.CANCELLED))
+                self._state_store.save_action(
+                    replace(
+                        action,
+                        state=ActionState.CANCELLED,
+                        active_permission_decision_id=None,
+                    )
+                )
             elif action.state == ActionState.EXECUTING and action.attempt_ids:
                 last_att = self._state_store.get_attempt(action.attempt_ids[-1])
                 if last_att and last_att.state == AttemptState.RUNNING:

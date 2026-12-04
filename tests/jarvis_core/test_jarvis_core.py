@@ -969,6 +969,280 @@ class TestCoordinatorAndVerification(unittest.TestCase):
         self.assertEqual(ver_pass.action_id, "pre-a2")
         self.assertEqual(ver_pass.task_id, "task-pre-ok")
 
+    def test_superseded_decision_rejected_and_current_decision_remains_usable(self) -> None:
+        act = self._make_fs_write_action(action_id="sup-1", task_id="task-sup")
+        task = self.coordinator.propose_task(
+            task_id="task-sup",
+            correlation_id="c-sup",
+            trace_id="trace-sup",
+            goal_summary="Supersession",
+            initiated_by="u",
+            actions=[act],
+        )
+        act1, dec1, err1 = self.coordinator.authorize_action(
+            task=task, action=act, reason="r1", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(err1)
+        assert dec1 is not None
+        self.assertEqual(act1.active_permission_decision_id, dec1.permission_decision_id)
+
+        # Trigger retryable pre-execution rejection -> AUTHORIZED -> PROPOSED, active cleared & dec1 revoked
+        retryable_fail = FailureRecord(
+            category=FailureCategory.TARGET_STALE,
+            code="transient_stale",
+            message="Transiently stale",
+            retryable=True,
+            requires_reconciliation=False,
+        )
+        act_prop, att_rej1 = self.coordinator._fail_before_consume(
+            task=task,
+            action=act1,
+            decision=dec1,
+            failure=retryable_fail,
+            event_type="action_pre_execution_rejected",
+        )
+        self.assertEqual(act_prop.state, ActionState.PROPOSED)
+        self.assertIsNone(act_prop.active_permission_decision_id)
+        self.assertEqual(att_rej1.state, AttemptState.REJECTED)
+        g1 = self.approval_provider.get_grant_state(dec1.permission_decision_id)
+        assert g1 is not None
+        self.assertIsNotNone(g1.revoked_at_utc)
+
+        # Reauthorize with dec2
+        act2, dec2, err2 = self.coordinator.authorize_action(
+            task=task, action=act_prop, reason="r2", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(err2)
+        assert dec2 is not None
+        self.assertNotEqual(dec1.permission_decision_id, dec2.permission_decision_id)
+        self.assertEqual(act2.active_permission_decision_id, dec2.permission_decision_id)
+
+        # Submit stale dec1 while dec2 is active -> rejected, dec2 NOT consumed, act2 stays AUTHORIZED
+        act_after_stale, att_stale = self.coordinator.execute_action(
+            task=task, action=act2, decision=dec1
+        )
+        self.assertEqual(act_after_stale.state, ActionState.AUTHORIZED)
+        self.assertEqual(
+            act_after_stale.active_permission_decision_id, dec2.permission_decision_id
+        )
+        self.assertEqual(att_stale.state, AttemptState.REJECTED)
+        self.assertEqual(att_stale.permission_decision_id, dec1.permission_decision_id)
+        assert att_stale.failure is not None
+        self.assertEqual(att_stale.failure.code, "superseded_or_inactive_decision")
+        self.assertEqual(act_after_stale.attempt_ids, ())
+        g2 = self.approval_provider.get_grant_state(dec2.permission_decision_id)
+        assert g2 is not None
+        self.assertEqual(g2.uses_remaining, 1)
+
+        # Audit attribution: blocked event records dec1
+        blocked_evts = [
+            e
+            for e in self.audit_outbox.list_events("task-sup")
+            if e.event_type == "action_execution_blocked"
+        ]
+        self.assertEqual(len(blocked_evts), 1)
+        self.assertEqual(
+            blocked_evts[0].payload["permission_decision_id"], dec1.permission_decision_id
+        )
+
+        # Current dec2 remains usable and executes cleanly
+        act_final, att_ok = self.coordinator.execute_action(
+            task=task, action=act_after_stale, decision=dec2
+        )
+        self.assertEqual(act_final.state, ActionState.VERIFIED)
+        self.assertEqual(att_ok.permission_decision_id, dec2.permission_decision_id)
+        started_evts = [
+            e
+            for e in self.audit_outbox.list_events("task-sup")
+            if e.event_type == "attempt_started"
+        ]
+        self.assertEqual(len(started_evts), 1)
+        self.assertEqual(
+            started_evts[0].payload["permission_decision_id"], dec2.permission_decision_id
+        )
+
+    def test_consumed_approval_cannot_be_reused(self) -> None:
+        act = replace(
+            self._make_fs_write_action(action_id="cons-1", task_id="task-cons"),
+            idempotency=IdempotencyClass.IDEMPOTENT,
+            max_attempts=2,
+        )
+        task = self.coordinator.propose_task(
+            task_id="task-cons",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Consumed reuse",
+            initiated_by="u",
+            actions=[act],
+        )
+        act, dec, _ = self.coordinator.authorize_action(
+            task=task, action=act, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec is not None
+        act_done, _ = self.coordinator.execute_action(task=task, action=act, decision=dec)
+        self.assertEqual(act_done.state, ActionState.VERIFIED)
+
+        # Even if an action is forced back to AUTHORIZED with the same decision ID, consumed grant is rejected
+        act_replayed = replace(act_done, state=ActionState.AUTHORIZED)
+        act_blocked, att_blocked = self.coordinator.execute_action(
+            task=task, action=act_replayed, decision=dec
+        )
+        self.assertEqual(act_blocked.state, ActionState.FAILED)
+        self.assertEqual(att_blocked.state, AttemptState.REJECTED)
+        assert att_blocked.failure is not None
+        self.assertEqual(att_blocked.failure.category, FailureCategory.APPROVAL_ALREADY_CONSUMED)
+
+    def test_revoked_approval_fails_closed_before_target_or_consumption(self) -> None:
+        # Configure adapter to raise TARGET_STALE if resolve_target were called
+        self.adapter.stale_target = True
+        act = self._make_fs_write_action(action_id="rev-1", task_id="task-rev")
+        task = self.coordinator.propose_task(
+            task_id="task-rev",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Revoked",
+            initiated_by="u",
+            actions=[act],
+        )
+        act, dec, _ = self.coordinator.authorize_action(
+            task=task, action=act, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec is not None
+        self.approval_provider.revoke(dec.permission_decision_id, reason="user_revoked")
+        act_res, att_res = self.coordinator.execute_action(task=task, action=act, decision=dec)
+        self.assertEqual(act_res.state, ActionState.FAILED)
+        self.assertEqual(att_res.state, AttemptState.REJECTED)
+        assert att_res.failure is not None
+        self.assertEqual(att_res.failure.category, FailureCategory.APPROVAL_REVOKED)
+
+    def test_expired_and_denied_approvals_rejected(self) -> None:
+        # 1. Denied approval cannot authorize execution
+        self.approval_provider.auto_outcome = ApprovalOutcome.DENIED
+        act_den = self._make_fs_write_action(action_id="den-1", task_id="task-den")
+        t_den = self.coordinator.propose_task(
+            task_id="task-den",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Denied",
+            initiated_by="u",
+            actions=[act_den],
+        )
+        act_den, dec_den, err_den = self.coordinator.authorize_action(
+            task=t_den, action=act_den, reason="r", expires_at_utc=_future_iso()
+        )
+        self.assertEqual(act_den.state, ActionState.FAILED)
+        self.assertIsNotNone(err_den)
+        assert err_den is not None
+        self.assertEqual(err_den.category, FailureCategory.POLICY_DENIAL)
+
+        # 2. Expired approval rejected at execute_action
+        self.approval_provider.auto_outcome = ApprovalOutcome.APPROVED
+        act_exp = self._make_fs_write_action(action_id="exp-dec-1", task_id="task-exp-dec")
+        t_exp = self.coordinator.propose_task(
+            task_id="task-exp-dec",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Expired decision",
+            initiated_by="u",
+            actions=[act_exp],
+        )
+        act_exp, dec_exp, err_auth = self.coordinator.authorize_action(
+            task=t_exp, action=act_exp, reason="r", expires_at_utc=_future_iso(120)
+        )
+        self.assertIsNone(err_auth)
+        assert dec_exp is not None
+        # Re-sign an expired copy? Instead, test with an expired decision directly stored as active:
+        from jarvis_core.lifecycle.policy import sign_decision
+
+        expired_dec = sign_decision(
+            replace(dec_exp, expires_at_utc=_past_iso(5)), SIGNING_KEY
+        )
+        act_exp_active = replace(
+            act_exp, active_permission_decision_id=expired_dec.permission_decision_id
+        )
+        act_exp_res, att_exp_res = self.coordinator.execute_action(
+            task=t_exp, action=act_exp_active, decision=expired_dec
+        )
+        self.assertEqual(act_exp_res.state, ActionState.FAILED)
+        assert att_exp_res.failure is not None
+        self.assertEqual(att_exp_res.failure.category, FailureCategory.APPROVAL_EXPIRED)
+
+    def test_cross_action_decision_reuse_rejected_without_consumption(self) -> None:
+        a1 = self._make_fs_write_action(action_id="xa-1", task_id="task-xa", seq=0)
+        a2 = self._make_fs_write_action(action_id="xa-2", task_id="task-xa", seq=1)
+        task = self.coordinator.propose_task(
+            task_id="task-xa",
+            correlation_id="c",
+            trace_id="t",
+            goal_summary="Cross action",
+            initiated_by="u",
+            actions=[a1, a2],
+        )
+        a1, dec1, _ = self.coordinator.authorize_action(
+            task=task, action=a1, reason="r1", expires_at_utc=_future_iso()
+        )
+        a2, dec2, _ = self.coordinator.authorize_action(
+            task=task, action=a2, reason="r2", expires_at_utc=_future_iso()
+        )
+        assert dec1 is not None and dec2 is not None
+
+        a2_res, att_res = self.coordinator.execute_action(task=task, action=a2, decision=dec1)
+        self.assertEqual(a2_res.state, ActionState.AUTHORIZED)
+        self.assertEqual(att_res.state, AttemptState.REJECTED)
+        assert att_res.failure is not None
+        self.assertEqual(att_res.failure.code, "superseded_or_inactive_decision")
+        g1 = self.approval_provider.get_grant_state(dec1.permission_decision_id)
+        g2 = self.approval_provider.get_grant_state(dec2.permission_decision_id)
+        assert g1 is not None and g2 is not None
+        self.assertEqual(g1.uses_remaining, 1)
+        self.assertEqual(g2.uses_remaining, 1)
+
+    def test_cancellation_clears_and_revokes_authorized_decision_without_affecting_others(self) -> None:
+        a_cancel = self._make_fs_write_action(action_id="ca-1", task_id="task-ca")
+        t_cancel = self.coordinator.propose_task(
+            task_id="task-ca",
+            correlation_id="c1",
+            trace_id="t1",
+            goal_summary="Cancel auth",
+            initiated_by="u",
+            actions=[a_cancel],
+        )
+        a_other = self._make_fs_write_action(action_id="ca-other", task_id="task-other")
+        t_other = self.coordinator.propose_task(
+            task_id="task-other",
+            correlation_id="c2",
+            trace_id="t2",
+            goal_summary="Other task",
+            initiated_by="u",
+            actions=[a_other],
+        )
+        a_cancel, dec_cancel, _ = self.coordinator.authorize_action(
+            task=t_cancel, action=a_cancel, reason="r", expires_at_utc=_future_iso()
+        )
+        a_other, dec_other, _ = self.coordinator.authorize_action(
+            task=t_other, action=a_other, reason="r", expires_at_utc=_future_iso()
+        )
+        assert dec_cancel is not None and dec_other is not None
+
+        t_cancel = self.coordinator.cancel_task(t_cancel)
+        self.assertEqual(t_cancel.state, TaskState.CANCELLED)
+        a_cancel_stored = self.state_store.get_action("ca-1")
+        assert a_cancel_stored is not None
+        self.assertEqual(a_cancel_stored.state, ActionState.CANCELLED)
+        self.assertIsNone(a_cancel_stored.active_permission_decision_id)
+
+        g_cancel = self.approval_provider.get_grant_state(dec_cancel.permission_decision_id)
+        g_other = self.approval_provider.get_grant_state(dec_other.permission_decision_id)
+        assert g_cancel is not None and g_other is not None
+        self.assertIsNotNone(g_cancel.revoked_at_utc)
+        self.assertIsNone(g_other.revoked_at_utc)
+        self.assertEqual(g_other.uses_remaining, 1)
+
+        with self.assertRaises(InvalidTransitionError):
+            self.coordinator.execute_action(
+                task=t_cancel, action=a_cancel_stored, decision=dec_cancel
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

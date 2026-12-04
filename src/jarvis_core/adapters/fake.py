@@ -174,9 +174,10 @@ class InMemoryApprovalProvider:
     def revoke(self, permission_decision_id: str, *, reason: str) -> PermissionGrantState:
         with self._lock:
             state = self._grants[permission_decision_id]
+            if state.revoked_at_utc is not None:
+                return state
             updated = replace(
                 state,
-                uses_remaining=0,
                 revoked_at_utc=utc_now_iso(),
                 revocation_reason=reason,
             )
