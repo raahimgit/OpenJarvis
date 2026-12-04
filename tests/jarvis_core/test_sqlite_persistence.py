@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -20,9 +21,10 @@ from jarvis_core.adapters.fake import (
     FakeWorldState,
     InMemoryApprovalProvider,
     InMemoryEvidenceStore,
+    InMemoryTaskStateStore,
 )
 from jarvis_core.audit.events import JarvisLifecycleEvent
-from jarvis_core.audit.outbox import AuditPersistenceError
+from jarvis_core.audit.outbox import AuditPersistenceError, InMemoryAuditOutbox
 from jarvis_core.contracts.action import ActionRecord, ActionState, ExpectedEffect
 from jarvis_core.contracts.common import RiskClass
 from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
@@ -342,6 +344,169 @@ class TestSqliteTransactionalPersistence(unittest.TestCase):
             assert t_db is not None
             self.assertEqual(t_db.state, TaskState.VERIFIED)
             self.assertEqual(len(self.store.list_events(f"t-conc-{i}")), 5)
+
+    def test_realistic_commit_error_rolls_back_and_allows_subsequent_tx(self) -> None:
+        coord = self._coordinator()
+        act = _make_action(task_id="t-real-commit", action_id="a-rc")
+        self.store.commit_error_override = sqlite3.OperationalError("disk I/O error")
+        with self.assertRaises(StatePersistenceError) as ctx:
+            coord.propose_task(
+                task_id="t-real-commit",
+                correlation_id="c1",
+                trace_id="tr1",
+                goal_summary="Commit error",
+                initiated_by="u",
+                actions=[act],
+            )
+        self.assertIsInstance(ctx.exception.__cause__, sqlite3.OperationalError)
+        self.assertFalse(self.store._conn.in_transaction)
+        self.assertEqual(self.store._tx_depth, 0)
+
+        # Clear transient commit error -> subsequent transaction on same store succeeds
+        self.store.commit_error_override = None
+        act2 = _make_action(task_id="t-after-commit-err", action_id="a-ok")
+        t2 = coord.propose_task(
+            task_id="t-after-commit-err",
+            correlation_id="c2",
+            trace_id="tr2",
+            goal_summary="After error",
+            initiated_by="u",
+            actions=[act2],
+        )
+        self.assertEqual(t2.state, TaskState.PROPOSED)
+        self.store.close()
+
+        reopened = SqliteJarvisStore(self.db_path)
+        try:
+            self.assertIsNone(reopened.get_task("t-real-commit"))
+            self.assertEqual(reopened.list_events("t-real-commit"), [])
+            self.assertIsNotNone(reopened.get_task("t-after-commit-err"))
+            self.assertEqual(len(reopened.list_events("t-after-commit-err")), 1)
+        finally:
+            reopened.close()
+
+    def test_rollback_failure_marks_connection_unhealthy_until_reopen(self) -> None:
+        coord = self._coordinator()
+        act = _make_action(task_id="t-rb-fail", action_id="a-rb")
+        self.store.fail_on_commit = True
+        self.store.fail_on_rollback = True
+        with self.assertRaises(StatePersistenceError):
+            coord.propose_task(
+                task_id="t-rb-fail",
+                correlation_id="c1",
+                trace_id="tr1",
+                goal_summary="Rollback fail",
+                initiated_by="u",
+                actions=[act],
+            )
+        self.store.fail_on_commit = False
+        self.store.fail_on_rollback = False
+
+        # Subsequent operation must not silently continue in an abandoned transaction
+        with self.assertRaises(StatePersistenceError):
+            coord.propose_task(
+                task_id="t-subsequent",
+                correlation_id="c2",
+                trace_id="tr2",
+                goal_summary="Blocked",
+                initiated_by="u",
+                actions=[_make_action(task_id="t-subsequent", action_id="a-sub")],
+            )
+        self.store.close()
+
+        # Reopening DB recovers cleanly with no partial state persisted
+        reopened = SqliteJarvisStore(self.db_path)
+        try:
+            self.assertIsNone(reopened.get_task("t-rb-fail"))
+            self.assertIsNone(reopened.get_task("t-subsequent"))
+            self.assertEqual(reopened.list_events("t-rb-fail"), [])
+            t_rec = self._coordinator(reopened).propose_task(
+                task_id="t-recovered",
+                correlation_id="c3",
+                trace_id="tr3",
+                goal_summary="Recovered",
+                initiated_by="u",
+                actions=[_make_action(task_id="t-recovered", action_id="a-rec")],
+            )
+            self.assertEqual(t_rec.state, TaskState.PROPOSED)
+        finally:
+            reopened.close()
+
+    def test_in_memory_transaction_rollback_and_nested_rollback(self) -> None:
+        mem_store = InMemoryTaskStateStore()
+        outbox = InMemoryAuditOutbox()
+        coord = JarvisCoordinator(
+            executor=self.adapter,
+            observer=self.observer,
+            approval_provider=self.approval_provider,
+            evidence_store=self.evidence_store,
+            state_store=mem_store,
+            audit_outbox=outbox,
+            policy_engine=self.policy_engine,
+        )
+        act = _make_action(task_id="t-mem", action_id="a-mem")
+        outbox.fail_on_append = True
+        with self.assertRaises(AuditPersistenceError):
+            coord.propose_task(
+                task_id="t-mem",
+                correlation_id="c",
+                trace_id="tr",
+                goal_summary="Mem rollback",
+                initiated_by="u",
+                actions=[act],
+            )
+        # InMemoryTaskStateStore must NOT leak partial task or action mutations
+        self.assertIsNone(mem_store.get_task("t-mem"))
+        self.assertIsNone(mem_store.get_action("a-mem"))
+
+        # Nested in-memory transaction rollback: inner failure rolls back inner writes only
+        outbox.fail_on_append = False
+        task = coord.propose_task(
+            task_id="t-mem",
+            correlation_id="c",
+            trace_id="tr",
+            goal_summary="Nested",
+            initiated_by="u",
+            actions=[act],
+        )
+        with mem_store.transaction():
+            mem_store.save_task(coord._transition_task(task, TaskState.AUTHORIZED))
+            try:
+                with mem_store.transaction():
+                    mem_store.save_action(
+                        ActionRecord(
+                            action_id="a-inner-only",
+                            task_id="t-mem",
+                            sequence_index=1,
+                            operation="fs.write",
+                            target=act.target,
+                        )
+                    )
+                    raise RuntimeError("inner failure")
+            except RuntimeError:
+                pass
+            self.assertIsNone(mem_store.get_action("a-inner-only"))
+            self.assertEqual(mem_store.get_task("t-mem").state, TaskState.AUTHORIZED)  # type: ignore[union-attr]
+
+        # Outer failure rolls back both outer and inner mutations
+        with self.assertRaises(RuntimeError):
+            with mem_store.transaction():
+                mem_store.save_task(
+                    coord._transition_task(mem_store.get_task("t-mem"), TaskState.EXECUTING)  # type: ignore[arg-type]
+                )
+                with mem_store.transaction():
+                    mem_store.save_action(
+                        ActionRecord(
+                            action_id="a-outer-inner",
+                            task_id="t-mem",
+                            sequence_index=2,
+                            operation="fs.write",
+                            target=act.target,
+                        )
+                    )
+                raise RuntimeError("outer failure")
+        self.assertEqual(mem_store.get_task("t-mem").state, TaskState.AUTHORIZED)  # type: ignore[union-attr]
+        self.assertIsNone(mem_store.get_action("a-outer-inner"))
 
 
 if __name__ == "__main__":

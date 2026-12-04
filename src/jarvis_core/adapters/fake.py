@@ -190,6 +190,7 @@ class InMemoryTaskStateStore:
     """In-memory TaskStateStorePort for prototype and conformance testing."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._tasks: Dict[str, TaskRecord] = {}
         self._actions: Dict[str, ActionRecord] = {}
         self._attempts: Dict[str, AttemptRecord] = {}
@@ -199,8 +200,28 @@ class InMemoryTaskStateStore:
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """In-memory transaction boundary (no-op for fast isolated unit tests)."""
-        yield
+        """In-memory transaction boundary with snapshot rollback on exception."""
+        with self._lock:
+            snapshot = (
+                self._tasks.copy(),
+                self._actions.copy(),
+                self._attempts.copy(),
+                self._results.copy(),
+                self._observations.copy(),
+                self._verifications.copy(),
+            )
+            try:
+                yield
+            except BaseException:
+                (
+                    self._tasks,
+                    self._actions,
+                    self._attempts,
+                    self._results,
+                    self._observations,
+                    self._verifications,
+                ) = snapshot
+                raise
 
     def save_task(self, task: TaskRecord) -> None:
         self._tasks[task.task_id] = task

@@ -607,6 +607,7 @@ class SqliteJarvisStore:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._tx_depth = 0
+        self._unhealthy = False
         self._conn = sqlite3.connect(
             str(self._db_path),
             check_same_thread=False,
@@ -618,6 +619,8 @@ class SqliteJarvisStore:
         self.fail_on_save_action = False
         self.fail_on_audit_append = False
         self.fail_on_commit = False
+        self.commit_error_override: Optional[BaseException] = None
+        self.fail_on_rollback = False
 
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -643,13 +646,38 @@ class SqliteJarvisStore:
         with self._lock:
             self._conn.close()
 
+    def _execute_commit(self) -> None:
+        if self.commit_error_override is not None:
+            raise self.commit_error_override
+        if self.fail_on_commit:
+            raise sqlite3.OperationalError("Simulated SQLite commit failure")
+        self._conn.execute("COMMIT")
+
+    def _execute_rollback(self) -> None:
+        if self.fail_on_rollback:
+            raise sqlite3.OperationalError("Simulated SQLite rollback failure")
+        if self._conn.in_transaction:
+            self._conn.execute("ROLLBACK")
+
     @contextmanager
     def transaction(self) -> Iterator[None]:
         """Acquire the store lock and run an atomic ``BEGIN IMMEDIATE`` transaction."""
         with self._lock:
+            if self._unhealthy:
+                raise StatePersistenceError(
+                    "SQLite connection is unhealthy after a failed rollback; close and reopen store."
+                )
             is_outer = self._tx_depth == 0
             if is_outer:
-                self._conn.execute("BEGIN IMMEDIATE")
+                if self._conn.in_transaction:
+                    self._unhealthy = True
+                    raise StatePersistenceError(
+                        "Unexpected active SQLite transaction before BEGIN IMMEDIATE."
+                    )
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as exc:
+                    raise StatePersistenceError(f"Failed to begin SQLite transaction: {exc}") from exc
             self._tx_depth += 1
             try:
                 yield
@@ -657,17 +685,26 @@ class SqliteJarvisStore:
                 self._tx_depth -= 1
                 if is_outer:
                     try:
-                        self._conn.execute("ROLLBACK")
+                        self._execute_rollback()
                     except sqlite3.Error:
-                        pass
+                        self._unhealthy = True
                 raise
             else:
                 self._tx_depth -= 1
                 if is_outer:
-                    if self.fail_on_commit:
-                        self._conn.execute("ROLLBACK")
-                        raise StatePersistenceError("Simulated SQLite commit failure")
-                    self._conn.execute("COMMIT")
+                    try:
+                        self._execute_commit()
+                    except sqlite3.Error as commit_exc:
+                        try:
+                            self._execute_rollback()
+                        except sqlite3.Error as rb_exc:
+                            self._unhealthy = True
+                            raise StatePersistenceError(
+                                f"SQLite COMMIT failed ({commit_exc}) and ROLLBACK failed ({rb_exc})"
+                            ) from commit_exc
+                        raise StatePersistenceError(
+                            f"SQLite COMMIT failed: {commit_exc}"
+                        ) from commit_exc
 
     # -- TaskStateStorePort --------------------------------------------------
 
