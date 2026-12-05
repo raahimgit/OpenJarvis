@@ -738,7 +738,7 @@ class JarvisCoordinator:
             )
         action = executing_action
 
-        # 13. Execute via platform adapter with wall-clock timeout enforcement
+        # 13. Execute via platform adapter with wall-clock timeout & fail-safe exception handling
         if action.timeout_ms <= 0:
             raise ValueError("action.timeout_ms must be positive")
         future = _submit_daemon_execution(self._executor.execute, action, attempt)
@@ -752,7 +752,6 @@ class JarvisCoordinator:
             except Exception:
                 cancellation_confirmed = False
 
-            # Late-completion guard: never allow a late result to overwrite reconciled/newer state
             def _ignore_late_result(done_fut: "concurrent.futures.Future") -> None:
                 try:
                     done_fut.exception()
@@ -760,79 +759,48 @@ class JarvisCoordinator:
                     pass
 
             future.add_done_callback(_ignore_late_result)
-
-            validate_attempt_transition(attempt.state, AttemptState.OUTCOME_UNKNOWN)
-            timeout_fail = FailureRecord(
-                category=FailureCategory.OUTCOME_UNKNOWN,
+            return self._record_uncertain_outcome(
+                task=task,
+                action=action,
+                attempt=attempt,
                 code="execution_timeout",
                 message=(
                     f"Execution exceeded timeout_ms={action.timeout_ms}; "
                     "outcome uncertain until reconciled."
                 ),
-                retryable=False,
-                requires_reconciliation=True,
+                cancellation_requested_at_utc=cancel_req_ts,
                 details={
                     "timeout_ms": action.timeout_ms,
                     "cancellation_requested": True,
                     "cancellation_confirmed": cancellation_confirmed,
                 },
+                audit_payload={
+                    "reason": "execution_timeout",
+                    "cancellation_confirmed": cancellation_confirmed,
+                },
             )
-            attempt_unknown = replace(
-                attempt,
-                state=AttemptState.OUTCOME_UNKNOWN,
-                ended_at_utc=utc_now_iso(),
-                cancellation_requested_at_utc=cancel_req_ts,
-                failure=timeout_fail,
-            )
-            validate_attempt_transition(attempt_unknown.state, AttemptState.RECONCILIATION_REQUIRED)
-            attempt = replace(attempt_unknown, state=AttemptState.RECONCILIATION_REQUIRED)
-            validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
-            action = replace(action, state=ActionState.RECONCILIATION_REQUIRED)
-            with self._state_store.transaction():
-                self._state_store.save_attempt(attempt)
-                self._state_store.save_action(action)
-                task = self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
-                self._emit_audit(
-                    event_type="attempt_reconciliation_required",
-                    task=task,
-                    action_id=action.action_id,
-                    attempt_id=attempt_id,
-                    payload={
-                        "reason": "execution_timeout",
-                        "cancellation_confirmed": cancellation_confirmed,
-                    },
-                )
-            return action, attempt
         except AdapterCrashOrTimeoutError as exc:
-            validate_attempt_transition(attempt.state, AttemptState.OUTCOME_UNKNOWN)
-            unknown_fail = FailureRecord(
-                category=FailureCategory.OUTCOME_UNKNOWN,
+            return self._record_uncertain_outcome(
+                task=task,
+                action=action,
+                attempt=attempt,
                 code="adapter_crash_or_timeout",
-                message=str(exc),
-                retryable=False,
-                requires_reconciliation=True,
+                message=f"{type(exc).__name__}: {str(exc)[:200]}",
+                audit_payload={"reason": "adapter_crash_or_timeout"},
             )
-            attempt_unknown = replace(
-                attempt,
-                state=AttemptState.OUTCOME_UNKNOWN,
-                ended_at_utc=utc_now_iso(),
-                failure=unknown_fail,
+        except Exception as exc:
+            return self._record_uncertain_outcome(
+                task=task,
+                action=action,
+                attempt=attempt,
+                code="unexpected_executor_exception",
+                message=f"{type(exc).__name__}: {str(exc)[:200]}",
+                details={"exception_type": type(exc).__name__},
+                audit_payload={
+                    "reason": "unexpected_executor_exception",
+                    "exception_type": type(exc).__name__,
+                },
             )
-            validate_attempt_transition(attempt_unknown.state, AttemptState.RECONCILIATION_REQUIRED)
-            attempt = replace(attempt_unknown, state=AttemptState.RECONCILIATION_REQUIRED)
-            validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
-            action = replace(action, state=ActionState.RECONCILIATION_REQUIRED)
-            with self._state_store.transaction():
-                self._state_store.save_attempt(attempt)
-                self._state_store.save_action(action)
-                task = self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
-                self._emit_audit(
-                    event_type="attempt_reconciliation_required",
-                    task=task,
-                    action_id=action.action_id,
-                    attempt_id=attempt_id,
-                )
-            return action, attempt
 
         next_att_state = (
             AttemptState.REPORTED_SUCCESS
@@ -897,6 +865,55 @@ class JarvisCoordinator:
                 action_id=action.action_id,
                 attempt_id=attempt_id,
                 payload={"verification_id": verification.verification_id},
+            )
+        return action, attempt
+
+    def _record_uncertain_outcome(
+        self,
+        *,
+        task: TaskRecord,
+        action: ActionRecord,
+        attempt: AttemptRecord,
+        code: str,
+        message: str,
+        cancellation_requested_at_utc: Optional[str] = None,
+        details: Optional[Dict[str, object]] = None,
+        audit_payload: Optional[Dict[str, object]] = None,
+    ) -> Tuple[ActionRecord, AttemptRecord]:
+        validate_attempt_transition(attempt.state, AttemptState.OUTCOME_UNKNOWN)
+        unknown_fail = FailureRecord(
+            category=FailureCategory.OUTCOME_UNKNOWN,
+            code=code,
+            message=message,
+            retryable=False,
+            requires_reconciliation=True,
+            details=details or {},
+        )
+        attempt_unknown = replace(
+            attempt,
+            state=AttemptState.OUTCOME_UNKNOWN,
+            ended_at_utc=utc_now_iso(),
+            cancellation_requested_at_utc=(
+                cancellation_requested_at_utc or attempt.cancellation_requested_at_utc
+            ),
+            failure=unknown_fail,
+        )
+        validate_attempt_transition(
+            attempt_unknown.state, AttemptState.RECONCILIATION_REQUIRED
+        )
+        attempt = replace(attempt_unknown, state=AttemptState.RECONCILIATION_REQUIRED)
+        validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
+        action = replace(action, state=ActionState.RECONCILIATION_REQUIRED)
+        with self._state_store.transaction():
+            self._state_store.save_attempt(attempt)
+            self._state_store.save_action(action)
+            task = self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
+            self._emit_audit(
+                event_type="attempt_reconciliation_required",
+                task=task,
+                action_id=action.action_id,
+                attempt_id=attempt.attempt_id,
+                payload=audit_payload or {},
             )
         return action, attempt
 

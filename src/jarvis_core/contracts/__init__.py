@@ -10,6 +10,7 @@ from jarvis_core.contracts.action import (
 from jarvis_core.contracts.attempt import AttemptRecord, AttemptState
 from jarvis_core.contracts.common import (
     SCHEMA_VERSION,
+    EvidenceExpiredError,
     EvidenceRef,
     EvidenceSourceTrust,
     FailureCategory,
@@ -51,6 +52,7 @@ __all__ = [
     "ApprovalScope",
     "AttemptRecord",
     "AttemptState",
+    "EvidenceExpiredError",
     "EvidenceRef",
     "EvidenceSourceTrust",
     "ExecutionResult",

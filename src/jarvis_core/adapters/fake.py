@@ -8,12 +8,13 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterator, List, Optional, Sequence
 
 from jarvis_core.contracts.action import ActionRecord
 from jarvis_core.contracts.attempt import AttemptRecord
 from jarvis_core.contracts.common import (
+    EvidenceExpiredError,
     EvidenceRef,
     EvidenceSourceTrust,
     FailureCategory,
@@ -90,6 +91,16 @@ class InMemoryEvidenceStore:
                 f"Evidence integrity mismatch for '{ref.evidence_id}': "
                 f"expected {ref.content_hash}, got {actual}"
             )
+        if ref.retention_ttl_seconds is not None:
+            captured_dt = datetime.fromisoformat(ref.captured_at_utc)
+            if captured_dt.tzinfo is None:
+                captured_dt = captured_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) >= captured_dt + timedelta(
+                seconds=ref.retention_ttl_seconds
+            ):
+                raise EvidenceExpiredError(
+                    f"Evidence '{ref.evidence_id}' has expired"
+                )
         return data
 
 

@@ -131,6 +131,10 @@ class FailureCategory(str, Enum):
     INVALID_TASK = "invalid_task"
 
 
+class EvidenceExpiredError(ValueError):
+    """Raised when an EvidenceRef has exceeded its retention_ttl_seconds."""
+
+
 @dataclass(frozen=True, slots=True)
 class FailureRecord:
     category: FailureCategory
@@ -145,6 +149,10 @@ class FailureRecord:
         object.__setattr__(
             self, "details", freeze_json_mapping(self.details, path="$.details")
         )
+
+
+class EvidenceExpiredError(ValueError):
+    """Raised when an EvidenceRef has exceeded its retention_ttl_seconds."""
 
 
 @dataclass(frozen=True, slots=True)

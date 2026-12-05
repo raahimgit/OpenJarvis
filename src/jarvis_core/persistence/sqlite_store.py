@@ -9,7 +9,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
@@ -24,6 +24,7 @@ from jarvis_core.contracts.action import (
 )
 from jarvis_core.contracts.attempt import AttemptRecord, AttemptState
 from jarvis_core.contracts.common import (
+    EvidenceExpiredError,
     EvidenceRef,
     EvidenceSourceTrust,
     FailureCategory,
@@ -727,13 +728,19 @@ class SqliteJarvisStore:
     connection, lock, and ``BEGIN IMMEDIATE`` transaction boundary.
     """
 
-    def __init__(self, db_path: Union[str, Path]) -> None:
+    def __init__(
+        self,
+        db_path: Union[str, Path],
+        *,
+        _fail_migration_for_test: bool = False,
+    ) -> None:
         self._db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._unhealthy = False
+        self._fail_migration_for_test = _fail_migration_for_test
         self._conn = sqlite3.connect(
             str(self._db_path),
             check_same_thread=False,
@@ -755,26 +762,34 @@ class SqliteJarvisStore:
         self._init_schema()
 
     def _init_schema(self) -> None:
-        with self._lock:
-            self._conn.executescript(_DDL)
-            cols = {
-                r[1]
-                for r in self._conn.execute("PRAGMA table_info(permission_decisions)").fetchall()
-            }
-            if "key_id" not in cols:
-                self._conn.execute(
-                    "ALTER TABLE permission_decisions ADD COLUMN key_id TEXT NOT NULL DEFAULT 'legacy-default'"
-                )
-        with self.transaction():
-            row = self._conn.execute(
-                "SELECT version FROM schema_migrations WHERE version = ?",
-                (CURRENT_SCHEMA_VERSION,),
-            ).fetchone()
-            if row is None:
-                self._conn.execute(
-                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
-                    (CURRENT_SCHEMA_VERSION, utc_now_iso()),
-                )
+        statements = [s.strip() for s in _DDL.split(";") if s.strip()]
+        try:
+            with self.transaction():
+                for stmt in statements:
+                    self._conn.execute(stmt)
+                cols = {
+                    r[1]
+                    for r in self._conn.execute(
+                        "PRAGMA table_info(permission_decisions)"
+                    ).fetchall()
+                }
+                if "key_id" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE permission_decisions ADD COLUMN key_id TEXT NOT NULL DEFAULT 'legacy-default'"
+                    )
+                if self._fail_migration_for_test:
+                    raise StatePersistenceError("Simulated schema migration failure")
+                row = self._conn.execute(
+                    "SELECT version FROM schema_migrations WHERE version = ?",
+                    (CURRENT_SCHEMA_VERSION,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
+                        (CURRENT_SCHEMA_VERSION, utc_now_iso()),
+                    )
+        except sqlite3.Error as exc:
+            raise StatePersistenceError(f"Schema migration failed: {exc}") from exc
 
     def close(self) -> None:
         with self._lock:
@@ -1292,15 +1307,18 @@ class SqliteJarvisStore:
                 return None
             return _evidence_from_dict(json.loads(row[0]))
 
-    def get(self, ref: EvidenceRef) -> bytes:
+    def get(
+        self, ref: EvidenceRef, *, now_utc: Optional[str] = None
+    ) -> bytes:
         with self._lock:
             row = self._conn.execute(
-                "SELECT content_hash, byte_length, payload_blob FROM evidence_blobs WHERE evidence_id = ?",
+                "SELECT content_hash, byte_length, captured_at_utc, retention_ttl_seconds, payload_blob "
+                "FROM evidence_blobs WHERE evidence_id = ?",
                 (ref.evidence_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Evidence '{ref.evidence_id}' not found")
-            stored_hash, stored_len, blob = row
+            stored_hash, stored_len, captured_at_utc, stored_ttl, blob = row
             data = bytes(blob)
             if stored_hash != ref.content_hash or stored_len != len(data):
                 raise ValueError(
@@ -1312,7 +1330,74 @@ class SqliteJarvisStore:
                     f"Evidence integrity mismatch for '{ref.evidence_id}': "
                     f"expected {ref.content_hash}, got {actual_hash}"
                 )
+            effective_ttl = stored_ttl if stored_ttl is not None else ref.retention_ttl_seconds
+            if effective_ttl is not None:
+                now_dt = (
+                    datetime.fromisoformat(now_utc)
+                    if now_utc is not None
+                    else datetime.now(timezone.utc)
+                )
+                if now_dt.tzinfo is None:
+                    now_dt = now_dt.replace(tzinfo=timezone.utc)
+                cap_dt = datetime.fromisoformat(captured_at_utc)
+                if cap_dt.tzinfo is None:
+                    cap_dt = cap_dt.replace(tzinfo=timezone.utc)
+                if now_dt >= cap_dt + timedelta(seconds=int(effective_ttl)):
+                    raise EvidenceExpiredError(
+                        f"Evidence '{ref.evidence_id}' expired at "
+                        f"{(cap_dt + timedelta(seconds=int(effective_ttl))).isoformat()}"
+                    )
             return data
+
+    def prune_expired_evidence(self, *, now_utc: Optional[str] = None) -> int:
+        """Delete expired evidence rows not protected by active/non-terminal actions."""
+        now_dt = (
+            datetime.fromisoformat(now_utc)
+            if now_utc is not None
+            else datetime.now(timezone.utc)
+        )
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+
+        with self.transaction():
+            # Protect any evidence referenced by non-terminal actions
+            protected_ids: set[str] = set()
+            obs_rows = self._conn.execute(
+                """
+                SELECT o.payload_json
+                FROM observations o
+                JOIN actions a ON o.action_id = a.action_id
+                WHERE a.state IN ('proposed', 'authorized', 'executing', 'observed', 'reconciliation_required')
+                """
+            ).fetchall()
+            for (obs_json,) in obs_rows:
+                obs_data = json.loads(obs_json)
+                for ev in obs_data.get("evidence_refs") or ():
+                    if isinstance(ev, dict) and ev.get("evidence_id"):
+                        protected_ids.add(str(ev["evidence_id"]))
+
+            candidates = self._conn.execute(
+                """
+                SELECT evidence_id, captured_at_utc, retention_ttl_seconds
+                FROM evidence_blobs
+                WHERE retention_ttl_seconds IS NOT NULL
+                """
+            ).fetchall()
+            to_delete: list[str] = []
+            for ev_id, cap_str, ttl in candidates:
+                if ev_id in protected_ids:
+                    continue
+                cap_dt = datetime.fromisoformat(cap_str)
+                if cap_dt.tzinfo is None:
+                    cap_dt = cap_dt.replace(tzinfo=timezone.utc)
+                if now_dt >= cap_dt + timedelta(seconds=int(ttl)):
+                    to_delete.append(ev_id)
+
+            for ev_id in to_delete:
+                self._conn.execute(
+                    "DELETE FROM evidence_blobs WHERE evidence_id = ?", (ev_id,)
+                )
+            return len(to_delete)
 
 
 class SqliteApprovalProvider:
