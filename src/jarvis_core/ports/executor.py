@@ -10,9 +10,11 @@ from jarvis_core.contracts.common import EvidenceRef, EvidenceSourceTrust, Sensi
 from jarvis_core.contracts.execution import ExecutionResult
 from jarvis_core.contracts.observation import ObservationRecord
 from jarvis_core.contracts.permission import (
+    KeyStatus,
     PermissionDecision,
     PermissionGrantState,
     PermissionRequest,
+    SigningKeyMaterial,
 )
 from jarvis_core.contracts.target import TargetIdentity
 from jarvis_core.contracts.task import TaskRecord
@@ -101,6 +103,22 @@ class ApprovalProviderPort(Protocol):
 
     def revoke(self, permission_decision_id: str, *, reason: str) -> PermissionGrantState:
         """Revoke an existing approval decision."""
+        ...
+
+
+class SigningKeyProviderPort(Protocol):
+    """Port for managed HMAC signing & historical verification keys.
+
+    Production implementations should back this with OS keychains / HSMs;
+    plaintext keys must never be persisted in SQLite or exposed in logs/errors.
+    """
+
+    def get_active_signing_key(self) -> SigningKeyMaterial:
+        """Return the active key used to sign new PermissionDecisions."""
+        ...
+
+    def get_verification_key(self, key_id: str) -> Optional[SigningKeyMaterial]:
+        """Return key material (ACTIVE, RETIRED, or REVOKED) for *key_id*, or None if unknown."""
         ...
 
 

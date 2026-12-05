@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import threading
 import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -47,6 +49,27 @@ class TargetResolutionError(RuntimeError):
 
 class AdapterCrashOrTimeoutError(RuntimeError):
     """Raised when an adapter crashes or times out with uncertain outcome."""
+
+
+def _submit_daemon_execution(
+    fn, *args
+) -> "concurrent.futures.Future":
+    """Run *fn(*args)* in a daemon thread so a hung adapter cannot block exit."""
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+
+    def _runner() -> None:
+        if not fut.set_running_or_notify_cancel():
+            return
+        try:
+            res = fn(*args)
+        except BaseException as exc:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(res)
+
+    t = threading.Thread(target=_runner, daemon=True, name="jarvis-exec")
+    t.start()
+    return fut
 
 
 def _parse_utc(ts: str) -> datetime:
@@ -448,18 +471,18 @@ class JarvisCoordinator:
                 event_type="action_execution_blocked",
             )
 
-        # 6. Block retry of NON_IDEMPOTENT action if any prior attempt is unresolved
-        if action.idempotency == IdempotencyClass.NON_IDEMPOTENT:
-            for prev_id in action.attempt_ids:
-                prev = self._state_store.get_attempt(prev_id)
-                if prev and prev.state in {
-                    AttemptState.OUTCOME_UNKNOWN,
-                    AttemptState.RECONCILIATION_REQUIRED,
-                }:
-                    raise ValueError(
-                        f"Cannot retry NON_IDEMPOTENT action {action.action_id} until "
-                        f"attempt {prev_id} is reconciled."
-                    )
+        # 6. Block retry while any prior attempt is in-flight or unresolved
+        for prev_id in action.attempt_ids:
+            prev = self._state_store.get_attempt(prev_id)
+            if prev and prev.state in {
+                AttemptState.RUNNING,
+                AttemptState.OUTCOME_UNKNOWN,
+                AttemptState.RECONCILIATION_REQUIRED,
+            }:
+                raise ValueError(
+                    f"Cannot execute action {action.action_id} while attempt "
+                    f"{prev_id} is '{prev.state.value}'."
+                )
 
         # 7. Re-check dependencies immediately before execution (must all be VERIFIED)
         dep_failure = self._check_dependencies(action)
@@ -715,9 +738,71 @@ class JarvisCoordinator:
             )
         action = executing_action
 
-        # 13. Execute via platform adapter
+        # 13. Execute via platform adapter with wall-clock timeout enforcement
+        if action.timeout_ms <= 0:
+            raise ValueError("action.timeout_ms must be positive")
+        future = _submit_daemon_execution(self._executor.execute, action, attempt)
         try:
-            exec_result = self._executor.execute(action, attempt)
+            exec_result = future.result(timeout=action.timeout_ms / 1000.0)
+        except concurrent.futures.TimeoutError:
+            cancel_req_ts = utc_now_iso()
+            cancellation_confirmed = False
+            try:
+                cancellation_confirmed = bool(self._executor.cancel(attempt_id))
+            except Exception:
+                cancellation_confirmed = False
+
+            # Late-completion guard: never allow a late result to overwrite reconciled/newer state
+            def _ignore_late_result(done_fut: "concurrent.futures.Future") -> None:
+                try:
+                    done_fut.exception()
+                except Exception:
+                    pass
+
+            future.add_done_callback(_ignore_late_result)
+
+            validate_attempt_transition(attempt.state, AttemptState.OUTCOME_UNKNOWN)
+            timeout_fail = FailureRecord(
+                category=FailureCategory.OUTCOME_UNKNOWN,
+                code="execution_timeout",
+                message=(
+                    f"Execution exceeded timeout_ms={action.timeout_ms}; "
+                    "outcome uncertain until reconciled."
+                ),
+                retryable=False,
+                requires_reconciliation=True,
+                details={
+                    "timeout_ms": action.timeout_ms,
+                    "cancellation_requested": True,
+                    "cancellation_confirmed": cancellation_confirmed,
+                },
+            )
+            attempt_unknown = replace(
+                attempt,
+                state=AttemptState.OUTCOME_UNKNOWN,
+                ended_at_utc=utc_now_iso(),
+                cancellation_requested_at_utc=cancel_req_ts,
+                failure=timeout_fail,
+            )
+            validate_attempt_transition(attempt_unknown.state, AttemptState.RECONCILIATION_REQUIRED)
+            attempt = replace(attempt_unknown, state=AttemptState.RECONCILIATION_REQUIRED)
+            validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
+            action = replace(action, state=ActionState.RECONCILIATION_REQUIRED)
+            with self._state_store.transaction():
+                self._state_store.save_attempt(attempt)
+                self._state_store.save_action(action)
+                task = self._transition_task(task, TaskState.RECONCILIATION_REQUIRED)
+                self._emit_audit(
+                    event_type="attempt_reconciliation_required",
+                    task=task,
+                    action_id=action.action_id,
+                    attempt_id=attempt_id,
+                    payload={
+                        "reason": "execution_timeout",
+                        "cancellation_confirmed": cancellation_confirmed,
+                    },
+                )
+            return action, attempt
         except AdapterCrashOrTimeoutError as exc:
             validate_attempt_transition(attempt.state, AttemptState.OUTCOME_UNKNOWN)
             unknown_fail = FailureRecord(
@@ -818,18 +903,26 @@ class JarvisCoordinator:
     def reconcile_attempt(
         self, *, task: TaskRecord, action: ActionRecord, attempt: AttemptRecord
     ) -> Tuple[ActionRecord, AttemptRecord]:
-        with self._state_store.transaction():
-            task = self._latest_task(task)
-            action, attempt, verification = self._recovery.reconcile_attempt(
-                action=action, attempt=attempt
-            )
+        latest_task = self._latest_task(task)
+
+        def _on_commit(
+            updated_action: ActionRecord,
+            updated_attempt: AttemptRecord,
+            verification,
+        ) -> None:
             self._emit_audit(
-                event_type=f"attempt_reconciled_{action.state.value}",
-                task=task,
-                action_id=action.action_id,
-                attempt_id=attempt.attempt_id,
+                event_type=f"attempt_reconciled_{updated_action.state.value}",
+                task=latest_task,
+                action_id=updated_action.action_id,
+                attempt_id=updated_attempt.attempt_id,
                 payload={"verification_id": verification.verification_id},
             )
+
+        action, attempt, _ = self._recovery.reconcile_attempt(
+            action=action,
+            attempt=attempt,
+            on_commit=_on_commit,
+        )
         return action, attempt
 
     def cancel_task(self, task: TaskRecord) -> TaskRecord:

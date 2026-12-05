@@ -5,17 +5,25 @@ from jarvis_core.lifecycle.coordinator import (
     JarvisCoordinator,
     TargetResolutionError,
 )
-from jarvis_core.lifecycle.policy import ApprovalPolicyEngine, sign_decision
+from jarvis_core.lifecycle.policy import (
+    DEFAULT_RISK_LIMITS,
+    ApprovalPolicyEngine,
+    RiskApprovalLimits,
+    sign_decision,
+)
 from jarvis_core.lifecycle.predicates import TrustedPredicateRegistry
-from jarvis_core.lifecycle.recovery import RecoveryCoordinator
+from jarvis_core.lifecycle.recovery import RecoveryCoordinator, StaleReconciliationError
 from jarvis_core.lifecycle.state_machine import InvalidTransitionError
 
 __all__ = [
     "AdapterCrashOrTimeoutError",
     "ApprovalPolicyEngine",
+    "DEFAULT_RISK_LIMITS",
     "InvalidTransitionError",
     "JarvisCoordinator",
     "RecoveryCoordinator",
+    "RiskApprovalLimits",
+    "StaleReconciliationError",
     "TargetResolutionError",
     "TrustedPredicateRegistry",
     "sign_decision",

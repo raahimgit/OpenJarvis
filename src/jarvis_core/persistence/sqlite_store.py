@@ -55,8 +55,9 @@ from jarvis_core.contracts.verification import (
     VerificationRecord,
 )
 from jarvis_core.lifecycle.policy import sign_decision
+from jarvis_core.ports.executor import SigningKeyProviderPort
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 
 class StatePersistenceError(RuntimeError):
@@ -538,6 +539,7 @@ def _permission_decision_to_json(d: PermissionDecision) -> str:
             "one_time": d.one_time,
             "max_uses": d.max_uses,
             "reauth_verified": d.reauth_verified,
+            "key_id": d.key_id,
             "hmac_signature": d.hmac_signature,
         },
         sort_keys=True,
@@ -561,6 +563,7 @@ def _permission_decision_from_json(raw: str) -> PermissionDecision:
         one_time=bool(d.get("one_time", True)),
         max_uses=int(d.get("max_uses", 1)),
         reauth_verified=bool(d.get("reauth_verified", False)),
+        key_id=d.get("key_id", "legacy-default"),
         hmac_signature=d.get("hmac_signature", ""),
         version=d.get("version", "1.0"),
     )
@@ -687,6 +690,7 @@ CREATE TABLE IF NOT EXISTS permission_decisions (
     outcome TEXT NOT NULL,
     bound_plan_digest TEXT NOT NULL,
     expires_at_utc TEXT NOT NULL,
+    key_id TEXT NOT NULL DEFAULT 'legacy-default',
     hmac_signature TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
@@ -753,6 +757,14 @@ class SqliteJarvisStore:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(_DDL)
+            cols = {
+                r[1]
+                for r in self._conn.execute("PRAGMA table_info(permission_decisions)").fetchall()
+            }
+            if "key_id" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE permission_decisions ADD COLUMN key_id TEXT NOT NULL DEFAULT 'legacy-default'"
+                )
         with self.transaction():
             row = self._conn.execute(
                 "SELECT version FROM schema_migrations WHERE version = ?",
@@ -1111,9 +1123,9 @@ class SqliteJarvisStore:
                     """
                     INSERT INTO permission_decisions (
                         permission_decision_id, permission_request_id, task_id, action_id,
-                        outcome, bound_plan_digest, expires_at_utc, hmac_signature, payload_json
+                        outcome, bound_plan_digest, expires_at_utc, key_id, hmac_signature, payload_json
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         decision.permission_decision_id,
@@ -1123,6 +1135,7 @@ class SqliteJarvisStore:
                         decision.outcome.value,
                         decision.bound_plan_digest,
                         decision.expires_at_utc,
+                        decision.key_id,
                         decision.hmac_signature,
                         _permission_decision_to_json(decision),
                     ),
@@ -1309,17 +1322,23 @@ class SqliteApprovalProvider:
         self,
         store: SqliteJarvisStore,
         *,
-        signing_key: bytes,
+        signing_key: Optional[bytes] = None,
+        key_provider: Optional[SigningKeyProviderPort] = None,
         auto_outcome: ApprovalOutcome = ApprovalOutcome.APPROVED,
         principal: str = "user:local-owner",
         principal_authenticated: bool = True,
         method: ApprovalMethod = ApprovalMethod.INTERACTIVE_USER,
         reauth_verified: bool = False,
     ) -> None:
-        if len(signing_key) < 16:
-            raise ValueError("signing_key must be at least 16 bytes")
+        from jarvis_core.adapters.fake import InMemorySigningKeyProvider
+
         self._store = store
-        self._signing_key = signing_key
+        if key_provider is not None:
+            self._key_provider: SigningKeyProviderPort = key_provider
+        elif signing_key is not None:
+            self._key_provider = InMemorySigningKeyProvider(signing_key)
+        else:
+            raise ValueError("Either key_provider or signing_key must be provided")
         self.auto_outcome = auto_outcome
         self.principal = principal
         self.principal_authenticated = principal_authenticated
@@ -1327,6 +1346,7 @@ class SqliteApprovalProvider:
         self.reauth_verified = reauth_verified
 
     def request_approval(self, request: PermissionRequest) -> PermissionDecision:
+        active_key = self._key_provider.get_active_signing_key()
         raw = PermissionDecision(
             permission_decision_id=f"pdec-{uuid.uuid4().hex[:12]}",
             permission_request_id=request.permission_request_id,
@@ -1342,8 +1362,9 @@ class SqliteApprovalProvider:
             one_time=request.scope.one_time,
             max_uses=request.scope.max_uses,
             reauth_verified=self.reauth_verified,
+            key_id=active_key.key_id,
         )
-        signed = sign_decision(raw, self._signing_key)
+        signed = sign_decision(raw, active_key.secret, key_id=active_key.key_id)
         grant_state = PermissionGrantState(
             permission_decision_id=signed.permission_decision_id,
             uses_remaining=(

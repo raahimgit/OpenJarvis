@@ -2,11 +2,34 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Tuple
 
 from jarvis_core.contracts.common import SCHEMA_VERSION, RiskClass, sha256_canonical
+
+
+class KeyStatus(str, Enum):
+    ACTIVE = "active"
+    RETIRED = "retired"
+    REVOKED = "revoked"
+
+
+@dataclass(frozen=True, slots=True)
+class SigningKeyMaterial:
+    """HMAC key material with status; secret is excluded from repr to prevent log leaks."""
+
+    key_id: str
+    secret: bytes = field(repr=False)
+    status: KeyStatus = KeyStatus.ACTIVE
+    created_at_utc: str = ""
+    version: str = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if not self.key_id:
+            raise ValueError("key_id must be non-empty")
+        if len(self.secret) < 16:
+            raise ValueError("signing_key secret must be at least 16 bytes")
 
 
 class ApprovalOutcome(str, Enum):
@@ -75,6 +98,7 @@ class PermissionDecision:
     one_time: bool = True
     max_uses: int = 1
     reauth_verified: bool = False
+    key_id: str = "legacy-default"
     hmac_signature: str = ""
     version: str = SCHEMA_VERSION
 
@@ -97,6 +121,7 @@ class PermissionDecision:
                 "one_time": self.one_time,
                 "max_uses": self.max_uses,
                 "reauth_verified": self.reauth_verified,
+                "key_id": self.key_id,
             }
         )
 

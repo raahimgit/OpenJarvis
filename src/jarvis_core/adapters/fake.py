@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -28,9 +29,11 @@ from jarvis_core.contracts.observation import (
 from jarvis_core.contracts.permission import (
     ApprovalMethod,
     ApprovalOutcome,
+    KeyStatus,
     PermissionDecision,
     PermissionGrantState,
     PermissionRequest,
+    SigningKeyMaterial,
 )
 from jarvis_core.contracts.target import TargetIdentity
 from jarvis_core.contracts.task import TaskRecord
@@ -40,6 +43,7 @@ from jarvis_core.lifecycle.coordinator import (
     TargetResolutionError,
 )
 from jarvis_core.lifecycle.policy import sign_decision
+from jarvis_core.ports.executor import SigningKeyProviderPort
 
 
 class InMemoryEvidenceStore:
@@ -89,20 +93,84 @@ class InMemoryEvidenceStore:
         return data
 
 
+class InMemorySigningKeyProvider:
+    """Development/test-only in-memory SigningKeyProviderPort with rotation & revocation.
+
+    NOT for production key storage; production deployments must back
+    SigningKeyProviderPort with an OS keychain / HSM.
+    """
+
+    def __init__(self, initial_secret: bytes, *, key_id: str = "legacy-default") -> None:
+        self._lock = threading.Lock()
+        self._keys: Dict[str, SigningKeyMaterial] = {
+            key_id: SigningKeyMaterial(
+                key_id=key_id,
+                secret=initial_secret,
+                status=KeyStatus.ACTIVE,
+                created_at_utc=utc_now_iso(),
+            )
+        }
+        self._active_key_id = key_id
+
+    def get_active_signing_key(self) -> SigningKeyMaterial:
+        with self._lock:
+            mat = self._keys.get(self._active_key_id)
+            if mat is None or mat.status != KeyStatus.ACTIVE:
+                raise RuntimeError("No active signing key available")
+            return mat
+
+    def get_verification_key(self, key_id: str) -> Optional[SigningKeyMaterial]:
+        with self._lock:
+            return self._keys.get(key_id)
+
+    def rotate_key(self, new_secret: bytes, *, new_key_id: str) -> SigningKeyMaterial:
+        with self._lock:
+            if new_key_id in self._keys:
+                raise ValueError(f"Key '{new_key_id}' already exists")
+            old = self._keys.get(self._active_key_id)
+            if old is not None and old.status == KeyStatus.ACTIVE:
+                self._keys[self._active_key_id] = replace(old, status=KeyStatus.RETIRED)
+            new_mat = SigningKeyMaterial(
+                key_id=new_key_id,
+                secret=new_secret,
+                status=KeyStatus.ACTIVE,
+                created_at_utc=utc_now_iso(),
+            )
+            self._keys[new_key_id] = new_mat
+            self._active_key_id = new_key_id
+            return new_mat
+
+    def retire_key(self, key_id: str) -> None:
+        with self._lock:
+            mat = self._keys[key_id]
+            self._keys[key_id] = replace(mat, status=KeyStatus.RETIRED)
+
+    def revoke_key(self, key_id: str) -> None:
+        with self._lock:
+            mat = self._keys[key_id]
+            self._keys[key_id] = replace(mat, status=KeyStatus.REVOKED)
+
+
 class InMemoryApprovalProvider:
     """Protected approval store with HMAC signing and atomic one-time consumption."""
 
     def __init__(
         self,
         *,
-        signing_key: bytes,
+        signing_key: Optional[bytes] = None,
+        key_provider: Optional[SigningKeyProviderPort] = None,
         auto_outcome: ApprovalOutcome = ApprovalOutcome.APPROVED,
         principal: str = "user:local-owner",
         principal_authenticated: bool = True,
         method: ApprovalMethod = ApprovalMethod.INTERACTIVE_USER,
         reauth_verified: bool = False,
     ) -> None:
-        self._signing_key = signing_key
+        if key_provider is not None:
+            self._key_provider: SigningKeyProviderPort = key_provider
+        elif signing_key is not None:
+            self._key_provider = InMemorySigningKeyProvider(signing_key)
+        else:
+            raise ValueError("Either key_provider or signing_key must be provided")
         self.auto_outcome = auto_outcome
         self.principal = principal
         self.principal_authenticated = principal_authenticated
@@ -112,6 +180,7 @@ class InMemoryApprovalProvider:
         self._grants: Dict[str, PermissionGrantState] = {}
 
     def request_approval(self, request: PermissionRequest) -> PermissionDecision:
+        active_key = self._key_provider.get_active_signing_key()
         raw = PermissionDecision(
             permission_decision_id=f"pdec-{uuid.uuid4().hex[:12]}",
             permission_request_id=request.permission_request_id,
@@ -127,8 +196,9 @@ class InMemoryApprovalProvider:
             one_time=request.scope.one_time,
             max_uses=request.scope.max_uses,
             reauth_verified=self.reauth_verified,
+            key_id=active_key.key_id,
         )
-        signed = sign_decision(raw, self._signing_key)
+        signed = sign_decision(raw, active_key.secret, key_id=active_key.key_id)
         with self._lock:
             self._grants[signed.permission_decision_id] = PermissionGrantState(
                 permission_decision_id=signed.permission_decision_id,
@@ -296,6 +366,10 @@ class FakeDesktopAdapter:
         self.return_stale_timestamp: bool = False
         self.ambiguous_target: bool = False
         self.allow_cancel: bool = True
+        self.simulate_delay_seconds: float = 0.0
+        self.apply_before_delay: bool = False
+        self.execution_gate: Optional[threading.Event] = None
+        self.late_completion_event: Optional[threading.Event] = None
 
     def resolve_target(self, target: TargetIdentity) -> TargetIdentity:
         if self.stale_target:
@@ -321,8 +395,19 @@ class FakeDesktopAdapter:
         if self.crash_before_apply:
             raise AdapterCrashOrTimeoutError("Adapter crashed before applying effect")
 
-        if not self.fabricate_success:
+        if self.apply_before_delay and not self.fabricate_success:
             self._apply_effect(action)
+
+        if self.execution_gate is not None:
+            self.execution_gate.wait(timeout=5.0)
+        elif self.simulate_delay_seconds > 0:
+            time.sleep(self.simulate_delay_seconds)
+
+        if not self.apply_before_delay and not self.fabricate_success:
+            self._apply_effect(action)
+
+        if self.late_completion_event is not None:
+            self.late_completion_event.set()
 
         if self.crash_after_apply:
             raise AdapterCrashOrTimeoutError(

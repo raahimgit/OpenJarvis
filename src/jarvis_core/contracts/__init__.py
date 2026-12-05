@@ -27,9 +27,11 @@ from jarvis_core.contracts.permission import (
     ApprovalMethod,
     ApprovalOutcome,
     ApprovalScope,
+    KeyStatus,
     PermissionDecision,
     PermissionGrantState,
     PermissionRequest,
+    SigningKeyMaterial,
 )
 from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
 from jarvis_core.contracts.task import TaskAggregationPolicy, TaskRecord, TaskState
@@ -56,6 +58,7 @@ __all__ = [
     "FailureCategory",
     "FailureRecord",
     "IdempotencyClass",
+    "KeyStatus",
     "LocatorStrategy",
     "ObservationCompleteness",
     "ObservationMethod",
@@ -68,6 +71,7 @@ __all__ = [
     "ReportedEffect",
     "RiskClass",
     "SensitivityClass",
+    "SigningKeyMaterial",
     "TargetIdentity",
     "TaskAggregationPolicy",
     "TaskRecord",

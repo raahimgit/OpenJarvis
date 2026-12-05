@@ -5,6 +5,7 @@ from jarvis_core.ports.executor import (
     DesktopExecutorPort,
     DesktopObserverPort,
     EvidenceStorePort,
+    SigningKeyProviderPort,
     TaskStateStorePort,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "DesktopExecutorPort",
     "DesktopObserverPort",
     "EvidenceStorePort",
+    "SigningKeyProviderPort",
     "TaskStateStorePort",
 ]

@@ -381,7 +381,7 @@ class TestCoordinatorAndVerification(unittest.TestCase):
             actions=[act_crit],
         )
         act_crit, _, err2 = self.coordinator.authorize_action(
-            task=task2, action=act_crit, reason="Test", expires_at_utc=_future_iso()
+            task=task2, action=act_crit, reason="Test", expires_at_utc=_future_iso(60)
         )
         self.assertIsNotNone(err2)
         assert err2 is not None

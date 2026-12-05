@@ -1,11 +1,12 @@
-"""Fail-closed authorization policy, HMAC signing/verification, and scope checks."""
+"""Fail-closed authorization policy, HMAC signing/verification, and risk-specific limits."""
 
 from __future__ import annotations
 
-import hmac
 import hashlib
+import hmac
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Dict, Mapping, Optional
 
 from jarvis_core.contracts.action import ActionRecord
 from jarvis_core.contracts.common import (
@@ -18,9 +19,47 @@ from jarvis_core.contracts.permission import (
     ApprovalMethod,
     ApprovalOutcome,
     ApprovalScope,
+    KeyStatus,
     PermissionDecision,
     PermissionRequest,
+    SigningKeyMaterial,
 )
+from jarvis_core.ports.executor import SigningKeyProviderPort
+
+
+@dataclass(frozen=True, slots=True)
+class RiskApprovalLimits:
+    """Per-RiskClass ceiling for approval TTL, uses, and one-time enforcement."""
+
+    max_ttl_seconds: int
+    max_uses: int
+    require_one_time: bool
+
+
+DEFAULT_RISK_LIMITS: Dict[RiskClass, RiskApprovalLimits] = {
+    RiskClass.LOW: RiskApprovalLimits(max_ttl_seconds=900, max_uses=5, require_one_time=False),
+    RiskClass.MEDIUM: RiskApprovalLimits(max_ttl_seconds=300, max_uses=1, require_one_time=True),
+    RiskClass.HIGH: RiskApprovalLimits(max_ttl_seconds=120, max_uses=1, require_one_time=True),
+    RiskClass.CRITICAL: RiskApprovalLimits(max_ttl_seconds=60, max_uses=1, require_one_time=True),
+}
+
+
+class _LegacySingleKeyProvider:
+    """Backward-compatible wrapper for callers passing a raw signing_key."""
+
+    def __init__(self, secret: bytes, key_id: str = "legacy-default") -> None:
+        self._mat = SigningKeyMaterial(
+            key_id=key_id,
+            secret=secret,
+            status=KeyStatus.ACTIVE,
+            created_at_utc=utc_now_iso(),
+        )
+
+    def get_active_signing_key(self) -> SigningKeyMaterial:
+        return self._mat
+
+    def get_verification_key(self, key_id: str) -> Optional[SigningKeyMaterial]:
+        return self._mat if key_id == self._mat.key_id else None
 
 
 def compute_hmac_signature(decision: PermissionDecision, signing_key: bytes) -> str:
@@ -30,10 +69,15 @@ def compute_hmac_signature(decision: PermissionDecision, signing_key: bytes) -> 
     return f"hmac-sha256:{mac}"
 
 
-def sign_decision(decision: PermissionDecision, signing_key: bytes) -> PermissionDecision:
-    """Return a copy of *decision* with a valid HMAC-SHA256 signature."""
-    sig = compute_hmac_signature(decision, signing_key)
-    return PermissionDecision(
+def sign_decision(
+    decision: PermissionDecision,
+    signing_key: bytes,
+    *,
+    key_id: Optional[str] = None,
+) -> PermissionDecision:
+    """Return a copy of *decision* with a valid HMAC-SHA256 signature and key_id."""
+    effective_key_id = key_id or decision.key_id
+    with_key = PermissionDecision(
         permission_decision_id=decision.permission_decision_id,
         permission_request_id=decision.permission_request_id,
         task_id=decision.task_id,
@@ -48,8 +92,29 @@ def sign_decision(decision: PermissionDecision, signing_key: bytes) -> Permissio
         one_time=decision.one_time,
         max_uses=decision.max_uses,
         reauth_verified=decision.reauth_verified,
-        hmac_signature=sig,
+        key_id=effective_key_id,
+        hmac_signature="",
         version=decision.version,
+    )
+    sig = compute_hmac_signature(with_key, signing_key)
+    return PermissionDecision(
+        permission_decision_id=with_key.permission_decision_id,
+        permission_request_id=with_key.permission_request_id,
+        task_id=with_key.task_id,
+        action_id=with_key.action_id,
+        outcome=with_key.outcome,
+        bound_plan_digest=with_key.bound_plan_digest,
+        approving_principal=with_key.approving_principal,
+        principal_authenticated=with_key.principal_authenticated,
+        approval_method=with_key.approval_method,
+        decided_at_utc=with_key.decided_at_utc,
+        expires_at_utc=with_key.expires_at_utc,
+        one_time=with_key.one_time,
+        max_uses=with_key.max_uses,
+        reauth_verified=with_key.reauth_verified,
+        key_id=effective_key_id,
+        hmac_signature=sig,
+        version=with_key.version,
     )
 
 
@@ -61,12 +126,32 @@ def _parse_utc(ts: str) -> datetime:
 
 
 class ApprovalPolicyEngine:
-    """Enforces fail-closed risk, scope-binding, HMAC integrity, and expiry rules."""
+    """Enforces fail-closed risk limits, scope-binding, managed HMAC integrity, and expiry."""
 
-    def __init__(self, signing_key: bytes) -> None:
-        if len(signing_key) < 16:
-            raise ValueError("signing_key must be at least 16 bytes")
-        self._signing_key = signing_key
+    def __init__(
+        self,
+        signing_key: Optional[bytes] = None,
+        *,
+        key_provider: Optional[SigningKeyProviderPort] = None,
+        risk_limits: Optional[Mapping[RiskClass, RiskApprovalLimits]] = None,
+    ) -> None:
+        if key_provider is not None:
+            self._key_provider: SigningKeyProviderPort = key_provider
+        elif signing_key is not None:
+            if len(signing_key) < 16:
+                raise ValueError("signing_key must be at least 16 bytes")
+            self._key_provider = _LegacySingleKeyProvider(signing_key)
+        else:
+            raise ValueError("Either key_provider or signing_key must be provided")
+
+        self._risk_limits: Dict[RiskClass, RiskApprovalLimits] = (
+            dict(risk_limits) if risk_limits is not None else dict(DEFAULT_RISK_LIMITS)
+        )
+
+    def _get_limits(self, risk_class: RiskClass) -> Optional[RiskApprovalLimits]:
+        if risk_class == RiskClass.UNKNOWN:
+            return None
+        return self._risk_limits.get(risk_class)
 
     def build_request(
         self,
@@ -76,8 +161,30 @@ class ApprovalPolicyEngine:
         reason: str,
         expires_at_utc: str,
         untrusted_context_present: bool = False,
+        requested_max_uses: int = 1,
     ) -> PermissionRequest:
-        one_time = action.risk_class != RiskClass.LOW
+        limits = self._get_limits(action.risk_class)
+        if limits is not None:
+            now_dt = datetime.now(timezone.utc)
+            try:
+                exp_dt = _parse_utc(expires_at_utc)
+            except ValueError as exc:
+                raise ValueError(f"Invalid expires_at_utc: {exc}") from exc
+            ttl_seconds = (exp_dt - now_dt).total_seconds()
+            if ttl_seconds > limits.max_ttl_seconds:
+                raise ValueError(
+                    f"Requested approval TTL ({ttl_seconds:.1f}s) exceeds "
+                    f"{action.risk_class.value} limit ({limits.max_ttl_seconds}s)"
+                )
+            if requested_max_uses > limits.max_uses:
+                raise ValueError(
+                    f"Requested max_uses ({requested_max_uses}) exceeds "
+                    f"{action.risk_class.value} limit ({limits.max_uses})"
+                )
+            one_time = True if limits.require_one_time else (requested_max_uses == 1)
+        else:
+            one_time = True
+
         scope = ApprovalScope(
             task_id=action.task_id,
             action_id=action.action_id,
@@ -87,7 +194,7 @@ class ApprovalPolicyEngine:
             expected_effects_digest=action.expected_effects_digest(),
             plan_digest=action.compute_plan_digest(),
             one_time=one_time,
-            max_uses=1,
+            max_uses=requested_max_uses,
         )
         return PermissionRequest(
             permission_request_id=permission_request_id,
@@ -110,9 +217,37 @@ class ApprovalPolicyEngine:
         untrusted_context_present: bool = False,
         now_utc: Optional[str] = None,
     ) -> Optional[FailureRecord]:
-        """Validate cryptographic signature, authentication, risk rules, scope, and expiry."""
-        # 1. Verify HMAC signature (prevents tampered/forged decisions)
-        expected_sig = compute_hmac_signature(decision, self._signing_key)
+        """Validate managed HMAC signature, risk limits, authentication, scope, and expiry."""
+        # 1. Verify HMAC signature via managed key provider (fail closed; never leak key material)
+        try:
+            key_mat = self._key_provider.get_verification_key(decision.key_id)
+        except Exception:
+            return FailureRecord(
+                category=FailureCategory.APPROVAL_INVALID_SIGNATURE,
+                code="key_provider_unavailable",
+                message="Signing key provider unavailable or returned an invalid response.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+
+        if not isinstance(key_mat, SigningKeyMaterial) or not isinstance(key_mat.secret, bytes):
+            return FailureRecord(
+                category=FailureCategory.APPROVAL_INVALID_SIGNATURE,
+                code="missing_or_corrupted_verification_key",
+                message="Verification key is missing or corrupted.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+        if key_mat.status == KeyStatus.REVOKED:
+            return FailureRecord(
+                category=FailureCategory.APPROVAL_REVOKED,
+                code="signing_key_revoked",
+                message="Signing key has been revoked.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+
+        expected_sig = compute_hmac_signature(decision, key_mat.secret)
         if not hmac.compare_digest(decision.hmac_signature, expected_sig):
             return FailureRecord(
                 category=FailureCategory.APPROVAL_INVALID_SIGNATURE,
@@ -140,12 +275,37 @@ class ApprovalPolicyEngine:
                 requires_reconciliation=False,
             )
 
-        # 3. Risk-specific fail-closed checks
+        # 3. Risk-specific fail-closed checks & limits
         if action.risk_class == RiskClass.UNKNOWN:
             return FailureRecord(
                 category=FailureCategory.POLICY_DENIAL,
                 code="unknown_risk_fail_closed",
                 message="Actions with RiskClass.UNKNOWN fail closed.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+        limits = self._get_limits(action.risk_class)
+        if limits is None:
+            return FailureRecord(
+                category=FailureCategory.POLICY_DENIAL,
+                code="missing_risk_configuration",
+                message=f"No risk policy configured for '{action.risk_class.value}'; failing closed.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+        if decision.max_uses < 1 or decision.max_uses > limits.max_uses:
+            return FailureRecord(
+                category=FailureCategory.POLICY_DENIAL,
+                code="max_uses_exceeds_risk_limit",
+                message=f"Decision max_uses={decision.max_uses} exceeds limit {limits.max_uses}.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+        if limits.require_one_time and not decision.one_time:
+            return FailureRecord(
+                category=FailureCategory.POLICY_DENIAL,
+                code="one_time_required_for_risk",
+                message=f"RiskClass '{action.risk_class.value}' requires one_time approval.",
                 retryable=False,
                 requires_reconciliation=False,
             )
@@ -184,9 +344,31 @@ class ApprovalPolicyEngine:
                 requires_reconciliation=False,
             )
 
-        # 5. Expiry check
-        now_dt = _parse_utc(now_utc or utc_now_iso())
-        exp_dt = _parse_utc(decision.expires_at_utc)
+        # 5. Expiry & TTL ceiling check
+        try:
+            now_dt = _parse_utc(now_utc or utc_now_iso())
+            decided_dt = _parse_utc(decision.decided_at_utc)
+            exp_dt = _parse_utc(decision.expires_at_utc)
+        except ValueError:
+            return FailureRecord(
+                category=FailureCategory.POLICY_DENIAL,
+                code="invalid_expiry_timestamp",
+                message="PermissionDecision contains an invalid timestamp.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+
+        if (exp_dt - decided_dt).total_seconds() > limits.max_ttl_seconds:
+            return FailureRecord(
+                category=FailureCategory.POLICY_DENIAL,
+                code="ttl_exceeds_risk_limit",
+                message=(
+                    f"Decision TTL exceeds {action.risk_class.value} "
+                    f"limit ({limits.max_ttl_seconds}s)."
+                ),
+                retryable=False,
+                requires_reconciliation=False,
+            )
         if now_dt >= exp_dt:
             return FailureRecord(
                 category=FailureCategory.APPROVAL_EXPIRED,
