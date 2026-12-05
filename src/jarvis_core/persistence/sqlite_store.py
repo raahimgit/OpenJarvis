@@ -755,11 +755,18 @@ class SqliteJarvisStore:
         self.commit_error_override: Optional[BaseException] = None
         self.fail_on_rollback = False
 
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA busy_timeout = 30000")
-        self._conn.execute("PRAGMA synchronous = FULL")
-        self._init_schema()
+        try:
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 30000")
+            self._conn.execute("PRAGMA synchronous = FULL")
+            self._init_schema()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     def _init_schema(self) -> None:
         statements = [s.strip() for s in _DDL.split(";") if s.strip()]

@@ -308,6 +308,19 @@ class TestSqliteMigrationsAndMultiConnection(unittest.TestCase):
         finally:
             s_v2.close()
 
+    def test_failed_initialization_closes_connection_and_allows_immediate_delete(self) -> None:
+        fail_db = Path(self._tmpdir.name) / "init_fail.db"
+        with self.assertRaises(StatePersistenceError):
+            SqliteJarvisStore(fail_db, _fail_migration_for_test=True)
+        # On Windows, unlinking immediately after failed __init__ fails with WinError 32 if _conn leaked
+        if fail_db.exists():
+            fail_db.unlink()
+        self.assertFalse(fail_db.exists())
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{fail_db}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+
     def test_multi_connection_concurrent_approval_consumption(self) -> None:
         kp = InMemorySigningKeyProvider(KEY_1, key_id="k1")
         world = FakeWorldState()
