@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
@@ -35,6 +39,13 @@ from jarvis_core.contracts.observation import (
     ObservationMethod,
     ObservationRecord,
 )
+from jarvis_core.contracts.permission import (
+    ApprovalMethod,
+    ApprovalOutcome,
+    PermissionDecision,
+    PermissionGrantState,
+    PermissionRequest,
+)
 from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
 from jarvis_core.contracts.task import TaskAggregationPolicy, TaskRecord, TaskState
 from jarvis_core.contracts.verification import (
@@ -43,8 +54,9 @@ from jarvis_core.contracts.verification import (
     VerificationPhase,
     VerificationRecord,
 )
+from jarvis_core.lifecycle.policy import sign_decision
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 
 class StatePersistenceError(RuntimeError):
@@ -508,6 +520,81 @@ def _verification_from_json(raw: str) -> VerificationRecord:
     )
 
 
+def _permission_decision_to_json(d: PermissionDecision) -> str:
+    return json.dumps(
+        {
+            "version": d.version,
+            "permission_decision_id": d.permission_decision_id,
+            "permission_request_id": d.permission_request_id,
+            "task_id": d.task_id,
+            "action_id": d.action_id,
+            "outcome": d.outcome.value,
+            "bound_plan_digest": d.bound_plan_digest,
+            "approving_principal": d.approving_principal,
+            "principal_authenticated": d.principal_authenticated,
+            "approval_method": d.approval_method.value,
+            "decided_at_utc": d.decided_at_utc,
+            "expires_at_utc": d.expires_at_utc,
+            "one_time": d.one_time,
+            "max_uses": d.max_uses,
+            "reauth_verified": d.reauth_verified,
+            "hmac_signature": d.hmac_signature,
+        },
+        sort_keys=True,
+    )
+
+
+def _permission_decision_from_json(raw: str) -> PermissionDecision:
+    d = json.loads(raw)
+    return PermissionDecision(
+        permission_decision_id=d["permission_decision_id"],
+        permission_request_id=d["permission_request_id"],
+        task_id=d["task_id"],
+        action_id=d["action_id"],
+        outcome=ApprovalOutcome(d["outcome"]),
+        bound_plan_digest=d["bound_plan_digest"],
+        approving_principal=d["approving_principal"],
+        principal_authenticated=bool(d["principal_authenticated"]),
+        approval_method=ApprovalMethod(d["approval_method"]),
+        decided_at_utc=d["decided_at_utc"],
+        expires_at_utc=d["expires_at_utc"],
+        one_time=bool(d.get("one_time", True)),
+        max_uses=int(d.get("max_uses", 1)),
+        reauth_verified=bool(d.get("reauth_verified", False)),
+        hmac_signature=d.get("hmac_signature", ""),
+        version=d.get("version", "1.0"),
+    )
+
+
+def _grant_state_to_json(g: PermissionGrantState) -> str:
+    return json.dumps(
+        {
+            "version": g.version,
+            "permission_decision_id": g.permission_decision_id,
+            "uses_remaining": g.uses_remaining,
+            "consumed_attempt_ids": list(g.consumed_attempt_ids),
+            "revoked_at_utc": g.revoked_at_utc,
+            "revocation_reason": g.revocation_reason,
+        },
+        sort_keys=True,
+    )
+
+
+def _grant_state_from_json(raw: str) -> PermissionGrantState:
+    d = json.loads(raw)
+    uses = int(d["uses_remaining"])
+    if uses < 0:
+        raise ValueError("Corrupted grant state: negative uses_remaining")
+    return PermissionGrantState(
+        permission_decision_id=d["permission_decision_id"],
+        uses_remaining=uses,
+        consumed_attempt_ids=tuple(d.get("consumed_attempt_ids") or ()),
+        revoked_at_utc=d.get("revoked_at_utc"),
+        revocation_reason=d.get("revocation_reason"),
+        version=d.get("version", "1.0"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # SqliteJarvisStore
 # ---------------------------------------------------------------------------
@@ -591,6 +678,41 @@ CREATE TABLE IF NOT EXISTS audit_events (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_task_seq ON audit_events(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS permission_decisions (
+    permission_decision_id TEXT PRIMARY KEY,
+    permission_request_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    bound_plan_digest TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    hmac_signature TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pdec_task_action ON permission_decisions(task_id, action_id);
+
+CREATE TABLE IF NOT EXISTS permission_grants (
+    permission_decision_id TEXT PRIMARY KEY REFERENCES permission_decisions(permission_decision_id),
+    uses_remaining INTEGER NOT NULL,
+    revoked_at_utc TEXT,
+    revocation_reason TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS evidence_blobs (
+    evidence_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    byte_length INTEGER NOT NULL,
+    captured_at_utc TEXT NOT NULL,
+    source_identity TEXT NOT NULL,
+    source_trust TEXT NOT NULL,
+    sensitivity TEXT NOT NULL,
+    retention_ttl_seconds INTEGER,
+    payload_blob BLOB NOT NULL,
+    metadata_json TEXT NOT NULL
+);
 """
 
 
@@ -977,3 +1099,323 @@ class SqliteJarvisStore:
                 )
                 for r in rows
             ]
+
+    # -- Authorization persistence ------------------------------------------
+
+    def save_permission_decision(
+        self, decision: PermissionDecision, grant_state: PermissionGrantState
+    ) -> None:
+        with self.transaction():
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO permission_decisions (
+                        permission_decision_id, permission_request_id, task_id, action_id,
+                        outcome, bound_plan_digest, expires_at_utc, hmac_signature, payload_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        decision.permission_decision_id,
+                        decision.permission_request_id,
+                        decision.task_id,
+                        decision.action_id,
+                        decision.outcome.value,
+                        decision.bound_plan_digest,
+                        decision.expires_at_utc,
+                        decision.hmac_signature,
+                        _permission_decision_to_json(decision),
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO permission_grants (
+                        permission_decision_id, uses_remaining, revoked_at_utc,
+                        revocation_reason, payload_json
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        grant_state.permission_decision_id,
+                        grant_state.uses_remaining,
+                        grant_state.revoked_at_utc,
+                        grant_state.revocation_reason,
+                        _grant_state_to_json(grant_state),
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(
+                    f"Failed to persist PermissionDecision {decision.permission_decision_id}: {exc}"
+                ) from exc
+
+    def get_permission_decision(
+        self, permission_decision_id: str
+    ) -> Optional[PermissionDecision]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM permission_decisions WHERE permission_decision_id = ?",
+                (permission_decision_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                return _permission_decision_from_json(row[0])
+            except Exception as exc:
+                raise StatePersistenceError(
+                    f"Corrupted PermissionDecision {permission_decision_id}: {exc}"
+                ) from exc
+
+    def get_grant_state(
+        self, permission_decision_id: str
+    ) -> Optional[PermissionGrantState]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM permission_grants WHERE permission_decision_id = ?",
+                (permission_decision_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                return _grant_state_from_json(row[0])
+            except Exception as exc:
+                raise StatePersistenceError(
+                    f"Corrupted PermissionGrantState {permission_decision_id}: {exc}"
+                ) from exc
+
+    def save_grant_state(self, grant_state: PermissionGrantState) -> None:
+        with self.transaction():
+            try:
+                cur = self._conn.execute(
+                    """
+                    UPDATE permission_grants
+                    SET uses_remaining = ?,
+                        revoked_at_utc = ?,
+                        revocation_reason = ?,
+                        payload_json = ?
+                    WHERE permission_decision_id = ?
+                    """,
+                    (
+                        grant_state.uses_remaining,
+                        grant_state.revoked_at_utc,
+                        grant_state.revocation_reason,
+                        _grant_state_to_json(grant_state),
+                        grant_state.permission_decision_id,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise StatePersistenceError(
+                        f"Missing PermissionGrantState for {grant_state.permission_decision_id}"
+                    )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(
+                    f"Failed to update PermissionGrantState {grant_state.permission_decision_id}: {exc}"
+                ) from exc
+
+    # -- EvidenceStorePort ---------------------------------------------------
+
+    def put(
+        self,
+        data: bytes,
+        *,
+        media_type: str,
+        source_identity: str,
+        source_trust: EvidenceSourceTrust,
+        sensitivity: SensitivityClass = SensitivityClass.INTERNAL,
+        retention_ttl_seconds: Optional[int] = None,
+    ) -> EvidenceRef:
+        evidence_id = f"ev-{uuid.uuid4().hex[:12]}"
+        digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
+        captured_at = utc_now_iso()
+        ref = EvidenceRef(
+            evidence_id=evidence_id,
+            content_hash=digest,
+            media_type=media_type,
+            byte_length=len(data),
+            captured_at_utc=captured_at,
+            source_identity=source_identity,
+            source_trust=source_trust,
+            sensitivity=sensitivity,
+            retention_ttl_seconds=retention_ttl_seconds,
+        )
+        metadata_json = json.dumps(_evidence_to_dict(ref), sort_keys=True)
+        with self.transaction():
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO evidence_blobs (
+                        evidence_id, content_hash, media_type, byte_length,
+                        captured_at_utc, source_identity, source_trust,
+                        sensitivity, retention_ttl_seconds, payload_blob, metadata_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ref.evidence_id,
+                        ref.content_hash,
+                        ref.media_type,
+                        ref.byte_length,
+                        ref.captured_at_utc,
+                        ref.source_identity,
+                        ref.source_trust.value,
+                        ref.sensitivity.value,
+                        ref.retention_ttl_seconds,
+                        sqlite3.Binary(data),
+                        metadata_json,
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StatePersistenceError(
+                    f"Failed to store evidence {ref.evidence_id}: {exc}"
+                ) from exc
+        return ref
+
+    def get_evidence_ref(self, evidence_id: str) -> Optional[EvidenceRef]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT metadata_json FROM evidence_blobs WHERE evidence_id = ?",
+                (evidence_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return _evidence_from_dict(json.loads(row[0]))
+
+    def get(self, ref: EvidenceRef) -> bytes:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT content_hash, byte_length, payload_blob FROM evidence_blobs WHERE evidence_id = ?",
+                (ref.evidence_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Evidence '{ref.evidence_id}' not found")
+            stored_hash, stored_len, blob = row
+            data = bytes(blob)
+            if stored_hash != ref.content_hash or stored_len != len(data):
+                raise ValueError(
+                    f"Evidence metadata mismatch for '{ref.evidence_id}'"
+                )
+            actual_hash = f"sha256:{hashlib.sha256(data).hexdigest()}"
+            if actual_hash != ref.content_hash:
+                raise ValueError(
+                    f"Evidence integrity mismatch for '{ref.evidence_id}': "
+                    f"expected {ref.content_hash}, got {actual_hash}"
+                )
+            return data
+
+
+class SqliteApprovalProvider:
+    """Durable ApprovalProviderPort backed by SqliteJarvisStore."""
+
+    def __init__(
+        self,
+        store: SqliteJarvisStore,
+        *,
+        signing_key: bytes,
+        auto_outcome: ApprovalOutcome = ApprovalOutcome.APPROVED,
+        principal: str = "user:local-owner",
+        principal_authenticated: bool = True,
+        method: ApprovalMethod = ApprovalMethod.INTERACTIVE_USER,
+        reauth_verified: bool = False,
+    ) -> None:
+        if len(signing_key) < 16:
+            raise ValueError("signing_key must be at least 16 bytes")
+        self._store = store
+        self._signing_key = signing_key
+        self.auto_outcome = auto_outcome
+        self.principal = principal
+        self.principal_authenticated = principal_authenticated
+        self.method = method
+        self.reauth_verified = reauth_verified
+
+    def request_approval(self, request: PermissionRequest) -> PermissionDecision:
+        raw = PermissionDecision(
+            permission_decision_id=f"pdec-{uuid.uuid4().hex[:12]}",
+            permission_request_id=request.permission_request_id,
+            task_id=request.task_id,
+            action_id=request.action_id,
+            outcome=self.auto_outcome,
+            bound_plan_digest=request.scope.plan_digest,
+            approving_principal=self.principal,
+            principal_authenticated=self.principal_authenticated,
+            approval_method=self.method,
+            decided_at_utc=utc_now_iso(),
+            expires_at_utc=request.expires_at_utc,
+            one_time=request.scope.one_time,
+            max_uses=request.scope.max_uses,
+            reauth_verified=self.reauth_verified,
+        )
+        signed = sign_decision(raw, self._signing_key)
+        grant_state = PermissionGrantState(
+            permission_decision_id=signed.permission_decision_id,
+            uses_remaining=(
+                signed.max_uses if signed.outcome == ApprovalOutcome.APPROVED else 0
+            ),
+        )
+        self._store.save_permission_decision(signed, grant_state)
+        return signed
+
+    def get_grant_state(
+        self, permission_decision_id: str
+    ) -> Optional[PermissionGrantState]:
+        return self._store.get_grant_state(permission_decision_id)
+
+    def consume_atomically(
+        self,
+        decision: PermissionDecision,
+        *,
+        attempt_id: str,
+        now_utc: str,
+    ) -> PermissionGrantState:
+        with self._store.transaction():
+            stored_decision = self._store.get_permission_decision(
+                decision.permission_decision_id
+            )
+            if stored_decision is None:
+                raise KeyError(
+                    f"Unknown permission_decision_id: {decision.permission_decision_id}"
+                )
+            if stored_decision.hmac_signature != decision.hmac_signature:
+                raise RuntimeError("PermissionDecision signature mismatch against durable store")
+            state = self._store.get_grant_state(decision.permission_decision_id)
+            if state is None:
+                raise KeyError(
+                    f"Missing grant state for: {decision.permission_decision_id}"
+                )
+            if state.revoked_at_utc is not None:
+                raise RuntimeError("PermissionDecision has been revoked")
+            if state.uses_remaining <= 0:
+                raise RuntimeError("PermissionDecision has no remaining uses")
+            now_dt = datetime.fromisoformat(now_utc)
+            exp_dt = datetime.fromisoformat(stored_decision.expires_at_utc)
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if now_dt >= exp_dt:
+                raise RuntimeError("PermissionDecision has expired")
+
+            updated = replace(
+                state,
+                uses_remaining=state.uses_remaining - 1,
+                consumed_attempt_ids=state.consumed_attempt_ids + (attempt_id,),
+            )
+            self._store.save_grant_state(updated)
+            return updated
+
+    def revoke(
+        self, permission_decision_id: str, *, reason: str
+    ) -> PermissionGrantState:
+        with self._store.transaction():
+            state = self._store.get_grant_state(permission_decision_id)
+            if state is None:
+                raise KeyError(
+                    f"Unknown permission_decision_id: {permission_decision_id}"
+                )
+            if state.revoked_at_utc is not None:
+                return state
+            updated = replace(
+                state,
+                revoked_at_utc=utc_now_iso(),
+                revocation_reason=reason,
+            )
+            self._store.save_grant_state(updated)
+            return updated

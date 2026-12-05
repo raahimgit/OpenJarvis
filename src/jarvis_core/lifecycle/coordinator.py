@@ -350,12 +350,6 @@ class JarvisCoordinator:
         attempt = replace(attempt, state=target_attempt_state)
 
         clear_active = resolved_action_state != ActionState.AUTHORIZED
-        if clear_active and action.active_permission_decision_id:
-            self._revoke_if_supported(
-                action.active_permission_decision_id,
-                reason=f"action_{resolved_action_state.value}:{failure.code}",
-            )
-
         updated_action = replace(
             action,
             state=resolved_action_state,
@@ -373,6 +367,11 @@ class JarvisCoordinator:
         if verification_id is not None:
             payload["verification_id"] = verification_id
         with self._state_store.transaction():
+            if clear_active and action.active_permission_decision_id:
+                self._revoke_if_supported(
+                    action.active_permission_decision_id,
+                    reason=f"action_{resolved_action_state.value}:{failure.code}",
+                )
             self._state_store.save_attempt(attempt)
             self._state_store.save_action(updated_action)
             self._emit_audit(
@@ -512,7 +511,23 @@ class JarvisCoordinator:
                 event_type="action_execution_blocked",
             )
 
-        grant_state = self._approval_provider.get_grant_state(decision.permission_decision_id)
+        try:
+            grant_state = self._approval_provider.get_grant_state(decision.permission_decision_id)
+        except Exception as exc:
+            return self._fail_before_consume(
+                task=task,
+                action=action,
+                decision=decision,
+                failure=FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="corrupted_grant_state",
+                    message=f"Grant state failed integrity/deserialization check: {exc}",
+                    retryable=False,
+                    requires_reconciliation=False,
+                ),
+                target_action_state=ActionState.FAILED,
+                event_type="action_execution_blocked",
+            )
         if grant_state is None:
             return self._fail_before_consume(
                 task=task,
@@ -648,12 +663,41 @@ class JarvisCoordinator:
                     },
                 )
 
-        # 11. Atomically consume approval only after ALL pre-execution gates pass
+        # 11 & 12. Atomically consume approval AND persist & audit RUNNING attempt
+        # in one shared transaction before invoking the external adapter.
         attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        attempt = AttemptRecord(
+            attempt_id=attempt_id,
+            action_id=action.action_id,
+            task_id=task.task_id,
+            attempt_number=len(action.attempt_ids) + 1,
+            permission_decision_id=decision.permission_decision_id,
+            state=AttemptState.RUNNING,
+            started_at_utc=utc_now_iso(),
+            timeout_ms=action.timeout_ms,
+        )
+        validate_action_transition(action.state, ActionState.EXECUTING)
+        executing_action = replace(
+            action,
+            state=ActionState.EXECUTING,
+            attempt_ids=action.attempt_ids + (attempt_id,),
+        )
         try:
-            self._approval_provider.consume_atomically(
-                decision, attempt_id=attempt_id, now_utc=utc_now_iso()
-            )
+            with self._state_store.transaction():
+                self._approval_provider.consume_atomically(
+                    decision, attempt_id=attempt_id, now_utc=utc_now_iso()
+                )
+                if task.state != TaskState.EXECUTING:
+                    task = self._transition_task(task, TaskState.EXECUTING)
+                self._state_store.save_attempt(attempt)
+                self._state_store.save_action(executing_action)
+                self._emit_audit(
+                    event_type="attempt_started",
+                    task=task,
+                    action_id=action.action_id,
+                    attempt_id=attempt_id,
+                    payload={"permission_decision_id": decision.permission_decision_id},
+                )
         except Exception as exc:
             return self._fail_before_consume(
                 task=task,
@@ -669,36 +713,7 @@ class JarvisCoordinator:
                 target_action_state=ActionState.FAILED,
                 event_type="approval_consume_failed",
             )
-
-        # 12. Atomically persist & audit RUNNING attempt before invoking external adapter
-        attempt = AttemptRecord(
-            attempt_id=attempt_id,
-            action_id=action.action_id,
-            task_id=task.task_id,
-            attempt_number=len(action.attempt_ids) + 1,
-            permission_decision_id=decision.permission_decision_id,
-            state=AttemptState.RUNNING,
-            started_at_utc=utc_now_iso(),
-            timeout_ms=action.timeout_ms,
-        )
-        validate_action_transition(action.state, ActionState.EXECUTING)
-        action = replace(
-            action,
-            state=ActionState.EXECUTING,
-            attempt_ids=action.attempt_ids + (attempt_id,),
-        )
-        with self._state_store.transaction():
-            if task.state != TaskState.EXECUTING:
-                task = self._transition_task(task, TaskState.EXECUTING)
-            self._state_store.save_attempt(attempt)
-            self._state_store.save_action(action)
-            self._emit_audit(
-                event_type="attempt_started",
-                task=task,
-                action_id=action.action_id,
-                attempt_id=attempt_id,
-                payload={"permission_decision_id": decision.permission_decision_id},
-            )
+        action = executing_action
 
         # 13. Execute via platform adapter
         try:
@@ -824,6 +839,16 @@ class JarvisCoordinator:
         actions = list(self._state_store.list_actions(task.task_id))
         needs_reconciliation = False
 
+        # Invoke external executor.cancel() outside the SQLite write lock
+        cancel_results: Dict[str, bool] = {}
+        for action in actions:
+            if action.state == ActionState.EXECUTING and action.attempt_ids:
+                last_att = self._state_store.get_attempt(action.attempt_ids[-1])
+                if last_att and last_att.state == AttemptState.RUNNING:
+                    cancel_results[last_att.attempt_id] = self._executor.cancel(
+                        last_att.attempt_id
+                    )
+
         with self._state_store.transaction():
             for action in actions:
                 if action.state in {ActionState.PROPOSED, ActionState.AUTHORIZED}:
@@ -843,7 +868,7 @@ class JarvisCoordinator:
                 elif action.state == ActionState.EXECUTING and action.attempt_ids:
                     last_att = self._state_store.get_attempt(action.attempt_ids[-1])
                     if last_att and last_att.state == AttemptState.RUNNING:
-                        cancelled = self._executor.cancel(last_att.attempt_id)
+                        cancelled = cancel_results.get(last_att.attempt_id, False)
                         if cancelled:
                             validate_attempt_transition(last_att.state, AttemptState.CANCELLED)
                             self._state_store.save_attempt(
