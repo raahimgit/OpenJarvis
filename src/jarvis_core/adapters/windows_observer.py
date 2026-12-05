@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -23,6 +24,10 @@ from jarvis_core.contracts.observation import (
     ObservationCompleteness,
     ObservationMethod,
     ObservationRecord,
+)
+from jarvis_core.adapters.windows_uia_native import (
+    NativeUiaClientPort,
+    NativeWindowsUiaBackend,
 )
 from jarvis_core.ports.executor import EvidenceStorePort
 
@@ -114,20 +119,52 @@ class WindowsObserverAdapter:
         evidence_store: EvidenceStorePort,
         helper_exe_path: Optional[str | Path] = None,
         runner: Optional[CommandRunner] = None,
+        native_backend: Optional[NativeUiaClientPort] = None,
         default_timeout_ms: int = 4000,
     ) -> None:
         self._evidence_store = evidence_store
+        self._helper_exe_explicit = helper_exe_path is not None
         self._helper_exe = (
             Path(helper_exe_path)
             if helper_exe_path is not None
             else Path(__file__).resolve().parent / "windows_uia" / "JarvisWinObserver.exe"
         )
+        self._runner_explicit = runner is not None
         self._runner = runner or _default_runner
+        self._native_backend = native_backend
         self._default_timeout_ms = default_timeout_ms
+
+    def _get_native_backend(self) -> Optional[NativeUiaClientPort]:
+        if self._native_backend is not None:
+            return self._native_backend
+        if (
+            sys.platform == "win32"
+            and not self._runner_explicit
+            and not self._helper_exe_explicit
+            and not self._helper_exe.exists()
+        ):
+            self._native_backend = NativeWindowsUiaBackend()
+            return self._native_backend
+        return None
 
     def enumerate_windows(self, *, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
         """Enumerate accessible top-level desktop windows (read-only)."""
         eff_timeout = timeout_ms or self._default_timeout_ms
+        backend = self._get_native_backend()
+        if backend is not None:
+            try:
+                res = backend.enumerate_windows(timeout_ms=eff_timeout)
+                if not isinstance(res, dict):
+                    raise ValueError("Native UIA backend returned non-dict response")
+                return res
+            except Exception as exc:
+                return {
+                    "status": "error",
+                    "completeness": "unavailable",
+                    "observed_at_utc": utc_now_iso(),
+                    "error_code": "observer_error",
+                    "error_message": str(exc),
+                }
         args = [str(self._helper_exe), "--mode", "enumerate", "--timeout-ms", str(eff_timeout)]
         return self._invoke_helper(args, eff_timeout)
 
@@ -138,12 +175,37 @@ class WindowsObserverAdapter:
         process_id: Optional[int] = None,
         process_name: Optional[str] = None,
         title_contains: Optional[str] = None,
+        view: str = "control",
         max_depth: int = 4,
         max_nodes: int = 250,
         timeout_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Inspect a selected window's UIA tree (read-only)."""
         eff_timeout = timeout_ms or self._default_timeout_ms
+        backend = self._get_native_backend()
+        if backend is not None:
+            try:
+                res = backend.inspect_window(
+                    hwnd=hwnd,
+                    process_id=process_id,
+                    process_name=process_name,
+                    title_contains=title_contains,
+                    view=view,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                    timeout_ms=eff_timeout,
+                )
+                if not isinstance(res, dict):
+                    raise ValueError("Native UIA backend returned non-dict response")
+                return res
+            except Exception as exc:
+                return {
+                    "status": "error",
+                    "completeness": "unavailable",
+                    "observed_at_utc": utc_now_iso(),
+                    "error_code": "observer_error",
+                    "error_message": str(exc),
+                }
         args: List[str] = [
             str(self._helper_exe),
             "--mode",

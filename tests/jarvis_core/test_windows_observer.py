@@ -8,7 +8,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Dict, Sequence
+from typing import Any, Dict, Mapping, Sequence
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_ROOT) not in sys.path:
@@ -265,6 +265,192 @@ class TestWindowsNotepadIntegration(unittest.TestCase):
         if obs.completeness != ObservationCompleteness.UNAVAILABLE:
             self.assertTrue(obs.structured_state.get("window_exists"))
             self.assertEqual(len(obs.evidence_refs), 1)
+
+
+class TestNativeUiaBackendContractAndMocked(unittest.TestCase):
+    """Platform-independent tests for native_backend wiring, malformed data, and COM cleanup."""
+
+    def test_native_backend_read_only_boundary_and_malformed_data(self) -> None:
+        from jarvis_core.adapters.windows_uia_native import NativeWindowsUiaBackend
+
+        for forbidden in (
+            "execute",
+            "invoke",
+            "click",
+            "type_text",
+            "send_keys",
+            "set_value",
+            "close_window",
+            "kill_process",
+            "run_command",
+            "shell",
+        ):
+            self.assertFalse(hasattr(NativeWindowsUiaBackend, forbidden))
+
+        class _MalformedBackend:
+            def enumerate_windows(self, *, timeout_ms: int):
+                return "not-a-dict"
+
+            def inspect_window(self, **kwargs):
+                raise RuntimeError("COM failure")
+
+        store = InMemoryEvidenceStore()
+        adapter = WindowsObserverAdapter(
+            evidence_store=store, native_backend=_MalformedBackend()  # type: ignore[arg-type]
+        )
+        obs_enum = adapter.observe(
+            task_id="t1", action=_make_action({"mode": "enumerate"}), trace_id="tr1"
+        )
+        self.assertEqual(obs_enum.completeness, ObservationCompleteness.UNAVAILABLE)
+        assert obs_enum.failure is not None
+        self.assertEqual(obs_enum.failure.code, "observer_error")
+
+        obs_insp = adapter.observe(
+            task_id="t2", action=_make_action({"title_contains": "App"}), trace_id="tr2"
+        )
+        self.assertEqual(obs_insp.completeness, ObservationCompleteness.UNAVAILABLE)
+        assert obs_insp.failure is not None
+        self.assertEqual(obs_insp.failure.code, "observer_error")
+
+    def test_native_backend_enumeration_content_view_and_depth_limits(self) -> None:
+        calls: list[dict[str, Any]] = []
+
+        class _MockNativeBackend:
+            def enumerate_windows(self, *, timeout_ms: int):
+                return {
+                    "status": "ok",
+                    "completeness": "complete",
+                    "observed_at_utc": "2026-12-06T00:00:00+00:00",
+                    "observer_id": "windows.uia.com_native:1.0",
+                    "windows": [
+                        {
+                            "hwnd": "0x100",
+                            "process_id": 1234,
+                            "process_name": "notepad.exe",
+                            "title": "Untitled - Notepad",
+                            "class_name": "Notepad",
+                            "is_visible": True,
+                            "is_enabled": True,
+                        }
+                    ],
+                    "node_count": 1,
+                    "redacted_count": 0,
+                    "partial_reasons": [],
+                }
+
+            def inspect_window(self, **kwargs):
+                calls.append(kwargs)
+                return {
+                    "status": "ok",
+                    "completeness": "partial",
+                    "observed_at_utc": "2026-12-06T00:00:00+00:00",
+                    "observer_id": "windows.uia.com_native:1.0",
+                    "selected_window": {
+                        "hwnd": "0x100",
+                        "process_id": 1234,
+                        "process_name": "notepad.exe",
+                        "title": "Untitled - Notepad",
+                        "class_name": "Notepad",
+                        "is_visible": True,
+                        "is_enabled": True,
+                    },
+                    "tree": {
+                        "name": "Untitled - Notepad",
+                        "automation_id": "",
+                        "control_type": "Window",
+                        "patterns": ["WindowPattern"],
+                        "text": None,
+                        "children": [],
+                    },
+                    "node_count": 1,
+                    "redacted_count": 0,
+                    "partial_reasons": ["timeout_during_tree_walk"],
+                }
+
+        store = InMemoryEvidenceStore()
+        adapter = WindowsObserverAdapter(
+            evidence_store=store, native_backend=_MockNativeBackend()
+        )
+        enum_res = adapter.enumerate_windows(timeout_ms=1000)
+        self.assertEqual(enum_res["completeness"], "complete")
+        self.assertEqual(enum_res["windows"][0]["process_name"], "notepad.exe")
+
+        insp_res = adapter.inspect_window(
+            process_id=1234, view="content", max_depth=2, max_nodes=50, timeout_ms=1500
+        )
+        self.assertEqual(insp_res["completeness"], "partial")
+        self.assertEqual(calls[0]["view"], "content")
+        self.assertEqual(calls[0]["max_depth"], 2)
+        self.assertEqual(calls[0]["max_nodes"], 50)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Native Windows COM UIA desktop tests")
+class TestWindowsNativeComUiaIntegration(unittest.TestCase):
+    """Live Windows desktop enumeration and Notepad UIA inspection (strictly read-only)."""
+
+    def test_native_windows_enumerate_and_inspect_notepad(self) -> None:
+        import time
+
+        store = InMemoryEvidenceStore()
+        adapter = WindowsObserverAdapter(evidence_store=store)
+
+        # 1. Enumerate real desktop windows
+        enum_res = adapter.enumerate_windows(timeout_ms=5000)
+        self.assertEqual(enum_res.get("status"), "ok")
+        self.assertGreater(len(enum_res.get("windows") or []), 0)
+
+        # 2. Launch a temporary Notepad instance and inspect it read-only
+        proc = subprocess.Popen(["notepad.exe"], shell=False)
+        try:
+            selected = None
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                cur_enum = adapter.enumerate_windows(timeout_ms=3000)
+                for w in cur_enum.get("windows") or []:
+                    if w.get("process_id") == proc.pid or (
+                        "notepad" in str(w.get("process_name", "")).lower()
+                        and "notepad" in str(w.get("title", "")).lower()
+                    ):
+                        selected = w
+                        break
+                if selected is not None:
+                    break
+                time.sleep(0.2)
+
+            assert selected is not None, "Timed out waiting for Notepad window"
+            self.assertIn("notepad", str(selected["process_name"]).lower())
+
+            # 3. Inspect Notepad window and controls via observe()
+            action = _make_action(
+                {
+                    "hwnd": selected["hwnd"],
+                    "max_depth": 4,
+                    "max_nodes": 100,
+                }
+            )
+            obs = adapter.observe(
+                task_id="task-win-native-notepad",
+                action=action,
+                trace_id="trace-win-native-notepad",
+            )
+            self.assertIn(
+                obs.completeness,
+                {ObservationCompleteness.COMPLETE, ObservationCompleteness.PARTIAL},
+            )
+            self.assertTrue(obs.structured_state.get("window_exists"))
+            tree = obs.structured_state.get("tree")
+            self.assertIsInstance(tree, Mapping)
+            assert tree is not None
+            self.assertEqual(tree["control_type"], "Window")
+            self.assertGreaterEqual(obs.structured_state.get("node_count", 0), 1)
+            self.assertEqual(len(obs.evidence_refs), 1)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
 
 
 if __name__ == "__main__":
