@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
 import uuid
 from dataclasses import replace
-from typing import Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from jarvis_core.contracts.action import ActionRecord
 from jarvis_core.contracts.attempt import AttemptRecord
@@ -34,6 +35,83 @@ from jarvis_core.workers.protocol import (
 )
 
 
+def resolve_windows_ui_target(
+    target: TargetIdentity,
+    *,
+    interactor: Optional[Any] = None,
+) -> TargetIdentity:
+    """Strictly read-only preflight resolution of Windows UI window/control identity."""
+    from jarvis_core.adapters.windows_uia_interactor import (
+        UIInteractionError,
+        WindowsUIInteractor,
+    )
+    from jarvis_core.workers.windows_ui_worker import (
+        UIWorkerValidationError,
+        _parse_control_selector,
+        _parse_window_selector,
+    )
+
+    loc = target.semantic_locator
+    try:
+        ws = _parse_window_selector(loc.get("window_selector"))
+        cs_raw = loc.get("control_selector")
+        cs = _parse_control_selector(cs_raw) if cs_raw is not None else None
+    except UIWorkerValidationError as exc:
+        raise TargetResolutionError(FailureCategory.TARGET_NOT_FOUND, exc.message) from exc
+
+    active = interactor or WindowsUIInteractor()
+    try:
+        win_id = active.resolve_window(ws, timeout_ms=min(4000, target.freshness_ttl_ms))
+        ctrl_id = (
+            active.resolve_control(win_id, cs, timeout_ms=min(4000, target.freshness_ttl_ms))
+            if cs is not None
+            else None
+        )
+    except UIInteractionError as exc:
+        raise TargetResolutionError(exc.category, exc.message) from exc
+
+    token_payload = {
+        "version": "1.0",
+        "window": {
+            "hwnd": win_id.hwnd,
+            "process_id": win_id.process_id,
+            "process_created_at_utc": win_id.process_created_at_utc,
+            "executable_name": win_id.executable_name,
+            "executable_path": win_id.executable_path,
+            "class_name": win_id.class_name,
+            "title": win_id.title,
+            "resolved_at_utc": win_id.resolved_at_utc,
+        },
+        "control": (
+            {
+                "control_type": ctrl_id.control_type,
+                "automation_id": ctrl_id.automation_id,
+                "name": ctrl_id.name,
+                "class_name": ctrl_id.class_name,
+                "tree_path": list(ctrl_id.tree_path),
+                "ancestors": [
+                    {
+                        "control_type": a.control_type,
+                        "automation_id": a.automation_id,
+                        "name": a.name,
+                        "class_name": a.class_name,
+                    }
+                    for a in ctrl_id.ancestors
+                ],
+                "resolved_at_utc": ctrl_id.resolved_at_utc,
+            }
+            if ctrl_id is not None
+            else None
+        ),
+    }
+    return replace(
+        target,
+        native_handle_token=json.dumps(token_payload, sort_keys=True, separators=(",", ":")),
+        generation=target.generation + 1,
+        resolved_at_utc=utc_now_iso(),
+    )
+
+
 class SupervisedWorkerExecutor:
     """Executes actions in an isolated, killable worker subprocess."""
 
@@ -48,6 +126,8 @@ class SupervisedWorkerExecutor:
         require_tree_containment: bool = True,
         stale_target: bool = False,
         ambiguous_target: bool = False,
+        target_resolver: Optional[Callable[[TargetIdentity], TargetIdentity]] = None,
+        preflight_ui_resolution: Optional[bool] = None,
     ) -> None:
         self._worker_cmd = (
             list(worker_cmd)
@@ -66,6 +146,13 @@ class SupervisedWorkerExecutor:
         self._history: Dict[str, ProcessExitStatus] = {}
         self.stale_target = stale_target
         self.ambiguous_target = ambiguous_target
+        self._target_resolver = target_resolver
+        if preflight_ui_resolution is None:
+            self._preflight_ui_resolution = sys.platform == "win32" and any(
+                "windows_ui_worker" in str(part) for part in self._worker_cmd
+            )
+        else:
+            self._preflight_ui_resolution = preflight_ui_resolution
 
     def get_exit_status(self, attempt_id: str) -> Optional[ProcessExitStatus]:
         with self._lock:
@@ -84,6 +171,10 @@ class SupervisedWorkerExecutor:
             raise TargetResolutionError(
                 FailureCategory.TARGET_AMBIGUOUS, "Target matched multiple controls"
             )
+        if self._target_resolver is not None:
+            return self._target_resolver(target)
+        if self._preflight_ui_resolution and target.adapter_namespace == "windows.ui":
+            return resolve_windows_ui_target(target)
         return replace(
             target,
             generation=target.generation + 1,

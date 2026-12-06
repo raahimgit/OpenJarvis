@@ -55,6 +55,7 @@ class WorkerExecuteRequest:
     timeout_ms: int
     attempt_number: int
     trace_id: str
+    native_handle_token: Optional[str] = None
 
     @classmethod
     def from_action_and_attempt(
@@ -78,6 +79,7 @@ class WorkerExecuteRequest:
             timeout_ms=action.timeout_ms,
             attempt_number=attempt.attempt_number,
             trace_id=action.trace_id,
+            native_handle_token=action.target.native_handle_token,
         )
 
     def to_json_line(self) -> bytes:
@@ -95,6 +97,7 @@ class WorkerExecuteRequest:
             "timeout_ms": self.timeout_ms,
             "attempt_number": self.attempt_number,
             "trace_id": self.trace_id,
+            "native_handle_token": self.native_handle_token,
         }
         raw = (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
         if len(raw) > MAX_IPC_MESSAGE_BYTES:
@@ -119,6 +122,9 @@ class WorkerExecuteRequest:
             )
         for req_key in ("worker_id", "attempt_id", "task_id", "action_id", "operation"):
             _require_non_empty_str(d, req_key)
+        tok_raw = d.get("native_handle_token")
+        if tok_raw is not None and not isinstance(tok_raw, str):
+            raise WorkerProtocolError("native_handle_token must be a string or null")
         return cls(
             protocol_version=d["protocol_version"],
             worker_id=d["worker_id"],
@@ -133,6 +139,7 @@ class WorkerExecuteRequest:
             timeout_ms=int(d.get("timeout_ms", 10000)),
             attempt_number=int(d.get("attempt_number", 1)),
             trace_id=str(d.get("trace_id", "")),
+            native_handle_token=tok_raw,
         )
 
 

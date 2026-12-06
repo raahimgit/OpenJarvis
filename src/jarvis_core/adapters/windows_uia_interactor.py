@@ -869,6 +869,62 @@ class WindowsUIInteractor:
                 except Exception:
                     pass
 
+    def _verify_preflight_window(
+        self, expected: ResolvedWindowIdentity, actual: ResolvedWindowIdentity
+    ) -> None:
+        if expected.hwnd.lower() != actual.hwnd.lower():
+            raise UIInteractionError(
+                stage="preflight_revalidate",
+                code="window_identity_changed",
+                message=f"Window HWND changed since preflight ({expected.hwnd} != {actual.hwnd})",
+                category=FailureCategory.TARGET_STALE,
+            )
+        if expected.process_id != actual.process_id:
+            raise UIInteractionError(
+                stage="preflight_revalidate",
+                code="window_identity_changed",
+                message=f"Window PID changed since preflight ({expected.process_id} != {actual.process_id})",
+                category=FailureCategory.TARGET_STALE,
+            )
+        if expected.process_created_at_utc and expected.process_created_at_utc != actual.process_created_at_utc:
+            raise UIInteractionError(
+                stage="preflight_revalidate",
+                code="window_identity_changed",
+                message="Window process creation time changed since preflight (PID reuse or restart)",
+                category=FailureCategory.TARGET_STALE,
+            )
+        if expected.executable_name and expected.executable_name.lower() != actual.executable_name.lower():
+            raise UIInteractionError(
+                stage="preflight_revalidate",
+                code="window_identity_changed",
+                message="Window executable changed since preflight",
+                category=FailureCategory.TARGET_STALE,
+            )
+        if expected.class_name != actual.class_name:
+            raise UIInteractionError(
+                stage="preflight_revalidate",
+                code="window_identity_changed",
+                message="Window class_name changed since preflight",
+                category=FailureCategory.TARGET_STALE,
+            )
+
+    def _verify_preflight_control(
+        self, expected: ResolvedControlIdentity, actual: ResolvedControlIdentity
+    ) -> None:
+        if (
+            expected.control_type != actual.control_type
+            or expected.automation_id != actual.automation_id
+            or expected.class_name != actual.class_name
+            or expected.tree_path != actual.tree_path
+            or expected.ancestors != actual.ancestors
+        ):
+            raise UIInteractionError(
+                stage="preflight_revalidate",
+                code="control_identity_changed",
+                message="Control identity or tree position changed since preflight",
+                category=FailureCategory.TARGET_STALE,
+            )
+
     def execute_interaction(
         self, request: UIInteractionRequest
     ) -> UIInteractionResult:
@@ -884,6 +940,8 @@ class WindowsUIInteractor:
             bound_window = self.resolve_window(
                 request.window_selector, timeout_ms=request.timeout_ms
             )
+            if request.expected_window is not None:
+                self._verify_preflight_window(request.expected_window, bound_window)
             hwnd_int = self._revalidate_window(bound_window, stage="window_revalidate")
 
             if request.op == UIInteractionOp.WINDOW_ACTIVATE:
@@ -938,6 +996,8 @@ class WindowsUIInteractor:
                             category=FailureCategory.TARGET_AMBIGUOUS,
                         )
                     bound_control = self._build_resolved_control_identity(bound_window, matches[0])
+                    if request.expected_control is not None:
+                        self._verify_preflight_control(request.expected_control, bound_control)
                     elem_ptr = matches[0].ptr
                     pre_state = self._capture_control_state(elem_ptr, op=request.op)
                     enabled = pre_state.get("is_enabled")

@@ -47,11 +47,13 @@ from jarvis_core.contracts.observation import (
 )
 from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
 from jarvis_core.contracts.ui_interaction import (
+    ControlSelector,
     ResolvedControlIdentity,
     ResolvedWindowIdentity,
     UIInteractionOp,
     UIInteractionRequest,
     UIInteractionResult,
+    WindowSelector,
 )
 from jarvis_core.lifecycle.coordinator import JarvisCoordinator
 from jarvis_core.lifecycle.policy import ApprovalPolicyEngine, sign_decision
@@ -63,9 +65,13 @@ from jarvis_core.workers.protocol import (
     WorkerExecuteRequest,
     parse_worker_response,
 )
-from jarvis_core.workers.supervisor import SupervisedWorkerExecutor
+from jarvis_core.workers.supervisor import (
+    SupervisedWorkerExecutor,
+    resolve_windows_ui_target,
+)
 from jarvis_core.workers.windows_ui_worker import (
     WORKER_ADAPTER_ID,
+    build_ui_interaction_request,
     execute_worker_request,
 )
 
@@ -374,6 +380,86 @@ class TestWindowsUIWorkerUnit(unittest.TestCase):
             for pref in forbidden_prefixes:
                 self.assertFalse(mod.startswith(pref), msg=f"Forbidden import in worker: {mod}")
 
+    def test_preflight_resolution_preserves_digest_and_worker_revalidates_token(self) -> None:
+        win_id = ResolvedWindowIdentity(
+            hwnd="0x100",
+            process_id=4242,
+            process_created_at_utc="2026-01-01T00:00:00+00:00",
+            executable_name="app.exe",
+            executable_path="C:\\app.exe",
+            title="App",
+            class_name="Window",
+            is_visible=True,
+            is_enabled=True,
+            resolved_at_utc=utc_now_iso(),
+        )
+        ctrl_id = ResolvedControlIdentity(
+            window=win_id,
+            control_type="Edit",
+            automation_id="tb-1",
+            name="",
+            class_name="TextBox",
+            tree_path=(0, 1),
+            ancestors=(),
+            supported_patterns=("ValuePattern",),
+            bounding_rect=(10, 10, 110, 40),
+            resolved_at_utc=utc_now_iso(),
+        )
+
+        class _FakePreflightInteractor:
+            def resolve_window(self, ws, *, timeout_ms=4000):
+                return win_id
+
+            def resolve_control(self, w, cs, *, timeout_ms=4000):
+                return ctrl_id
+
+        base_target = TargetIdentity(
+            target_id="tgt-1",
+            adapter_namespace="windows.ui",
+            strategy=LocatorStrategy.WINDOW_IDENTITY,
+            semantic_locator={
+                "window_selector": {"title_exact": "App"},
+                "control_selector": {"automation_id": "tb-1"},
+            },
+        )
+        before_digest = base_target.canonical_digest()
+        resolved = resolve_windows_ui_target(base_target, interactor=_FakePreflightInteractor())
+        self.assertEqual(resolved.canonical_digest(), before_digest)
+        self.assertEqual(resolved.generation, 1)
+        self.assertIsNotNone(resolved.native_handle_token)
+
+        req = WorkerExecuteRequest(
+            protocol_version=IPC_PROTOCOL_VERSION,
+            worker_id="wrk-pf",
+            attempt_id="att-pf",
+            task_id="task-pf",
+            action_id="act-pf",
+            operation="ui.value_set",
+            target_id=resolved.target_id,
+            adapter_namespace=resolved.adapter_namespace,
+            semantic_locator=dict(resolved.semantic_locator),
+            arguments={
+                "window_selector": {"title_exact": "App"},
+                "control_selector": {"automation_id": "tb-1"},
+                "payload": {"value": "ok"},
+            },
+            timeout_ms=4000,
+            attempt_number=1,
+            trace_id="tr-pf",
+            native_handle_token=resolved.native_handle_token,
+        )
+        ui_req = build_ui_interaction_request(req)
+        assert ui_req.expected_window is not None
+        assert ui_req.expected_control is not None
+        self.assertEqual(ui_req.expected_window.hwnd, "0x100")
+        self.assertEqual(ui_req.expected_control.tree_path, (0, 1))
+
+        # Malformed preflight token is rejected
+        bad_req = replace(req, native_handle_token="{not-valid-json")
+        r_bad = execute_worker_request(bad_req, interactor=_RecordingInteractor())
+        self.assertFalse(r_bad["adapter_reported_success"])
+        self.assertEqual(r_bad["failure"]["code"], "invalid_preflight_token")
+
 
 class TestWindowsUIWorkerCoordinatorIntegration(unittest.TestCase):
     def _build_coord(self, *, worker_cmd: list[str], observed_value: Optional[str]):
@@ -383,7 +469,10 @@ class TestWindowsUIWorkerCoordinatorIntegration(unittest.TestCase):
         au = InMemoryAuditOutbox()
         ap = InMemoryApprovalProvider(key_provider=kp)
         pol = ApprovalPolicyEngine(key_provider=kp)
-        exec_ = SupervisedWorkerExecutor(worker_cmd=worker_cmd)
+        exec_ = SupervisedWorkerExecutor(
+            worker_cmd=worker_cmd,
+            preflight_ui_resolution=False,
+        )
         obs = _IndependentMockObserver(ev, observed_value=observed_value)
         coord = JarvisCoordinator(
             executor=exec_,
@@ -773,6 +862,364 @@ $null = $win.ShowDialog()
                 assert exit_st is not None
                 self.assertTrue(exit_st.tree_contained)
                 self.assertTrue(exit_st.tree_terminated)
+            finally:
+                store.close()
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+
+    def test_native_preflight_missing_ambiguous_identity_changes_and_reconcile_restart(self) -> None:
+        token = uuid.uuid4().hex[:8]
+        win_title = f"OpenJarvis P4.5 Preflight {token}"
+        ps_script = f"""
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="{win_title}" Width="400" Height="180" WindowStartupLocation="CenterScreen">
+  <StackPanel Margin="10">
+    <TextBox x:Name="TestTextBox" AutomationProperties.AutomationId="TestTextBox" Height="28"/>
+    <Button x:Name="DupBtn1" Content="DupBtn" Height="26"/>
+    <Button x:Name="DupBtn2" Content="DupBtn" Height="26"/>
+  </StackPanel>
+</Window>
+"@
+$reader = New-Object System.Xml.XmlNodeReader $xaml
+$win = [Windows.Markup.XamlReader]::Load($reader)
+$null = $win.ShowDialog()
+"""
+
+        class _StaticObserver:
+            observer_id = "windows.uia.observer:1.0"
+            observer_trust = EvidenceSourceTrust.INDEPENDENT_TRUSTED
+
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+            def observe(self, *, task_id, action, attempt_id=None, preflight_check_id=None, trace_id):
+                return ObservationRecord(
+                    observation_id=f"obs-{action.action_id}-{attempt_id or preflight_check_id}",
+                    attempt_id=attempt_id,
+                    action_id=action.action_id,
+                    task_id=task_id,
+                    target_id=action.target.target_id,
+                    observer_id=self.observer_id,
+                    observer_trust=self.observer_trust,
+                    method=ObservationMethod.DIRECT_STATE_QUERY,
+                    is_direct=True,
+                    completeness=ObservationCompleteness.COMPLETE,
+                    observed_at_utc=utc_now_iso(),
+                    freshness_ms=1,
+                    structured_state={"control_value": self.value},
+                    evidence_refs=(),
+                    preflight_check_id=preflight_check_id,
+                    trace_id=trace_id,
+                )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ps_path = tmp / "wpf_p45.ps1"
+            ps_path.write_text(ps_script, encoding="utf-8")
+            proc = subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", str(ps_path)],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+            )
+            db_path = tmp / "jarvis_p45.db"
+            store = SqliteJarvisStore(db_path)
+            try:
+                ev = InMemoryEvidenceStore()
+                obs_probe = WindowsObserverAdapter(evidence_store=ev)
+                target_hwnd: Optional[str] = None
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    enum = obs_probe.enumerate_windows(timeout_ms=2000)
+                    for w in enum.get("windows") or []:
+                        if w.get("process_id") == proc.pid and w.get("title") == win_title:
+                            target_hwnd = str(w["hwnd"])
+                            break
+                    if target_hwnd is not None:
+                        break
+                    time.sleep(0.15)
+                assert target_hwnd is not None
+
+                kp = WindowsDpapiSigningKeyProvider(keyring_path=tmp / "dpapi_p45.json")
+                ap = SqliteApprovalProvider(store, key_provider=kp)
+                pol = ApprovalPolicyEngine(key_provider=kp)
+                au = InMemoryAuditOutbox()
+                exec_ = SupervisedWorkerExecutor(
+                    worker_cmd=[sys.executable, "-m", "jarvis_core.workers.windows_ui_worker"],
+                    require_tree_containment=True,
+                    preflight_ui_resolution=True,
+                )
+                coord = JarvisCoordinator(
+                    executor=exec_,
+                    observer=_StaticObserver("P45OK"),
+                    approval_provider=ap,
+                    evidence_store=ev,
+                    state_store=store,
+                    audit_outbox=au,
+                    policy_engine=pol,
+                )
+
+                # 2. Missing window -> fails at preflight BEFORE consuming approval
+                a_mw = ActionRecord(
+                    action_id="a-mw",
+                    task_id="t-mw",
+                    sequence_index=0,
+                    operation="ui.window_activate",
+                    target=TargetIdentity(
+                        target_id="t-mw",
+                        adapter_namespace="windows.ui",
+                        strategy=LocatorStrategy.WINDOW_IDENTITY,
+                        semantic_locator={"window_selector": {"title_exact": f"Missing-{token}"}},
+                    ),
+                    risk_class=RiskClass.MEDIUM,
+                    idempotency=IdempotencyClass.IDEMPOTENT,
+                    arguments={"window_selector": {"title_exact": f"Missing-{token}"}, "payload": {}},
+                    expected_effects=(),
+                    timeout_ms=4000,
+                    max_attempts=1,
+                )
+                t_mw = coord.propose_task(task_id="t-mw", correlation_id="cmw", trace_id="trmw", goal_summary="mw", initiated_by="u", actions=[a_mw])
+                a_mw, dec_mw, _ = coord.authorize_action(task=t_mw, action=a_mw, reason="r", expires_at_utc=_future_iso())
+                assert dec_mw is not None
+                res_mw, _ = coord.execute_action(task=t_mw, action=a_mw, decision=dec_mw)
+                self.assertEqual(res_mw.state, ActionState.FAILED)
+                gs_mw = ap.get_grant_state(dec_mw.permission_decision_id)
+                assert gs_mw is not None
+                self.assertEqual(gs_mw.uses_remaining, 1)
+
+                # 3. Missing control -> fails at preflight BEFORE consuming approval
+                a_mc = ActionRecord(
+                    action_id="a-mc",
+                    task_id="t-mc",
+                    sequence_index=0,
+                    operation="ui.value_set",
+                    target=TargetIdentity(
+                        target_id="t-mc",
+                        adapter_namespace="windows.ui",
+                        strategy=LocatorStrategy.WINDOW_IDENTITY,
+                        semantic_locator={
+                            "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                            "control_selector": {"automation_id": "NoSuchCtrl"},
+                        },
+                    ),
+                    risk_class=RiskClass.HIGH,
+                    idempotency=IdempotencyClass.NON_IDEMPOTENT,
+                    arguments={
+                        "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                        "control_selector": {"automation_id": "NoSuchCtrl"},
+                        "payload": {"value": "x"},
+                    },
+                    expected_effects=(),
+                    timeout_ms=4000,
+                    max_attempts=1,
+                )
+                t_mc = coord.propose_task(task_id="t-mc", correlation_id="cmc", trace_id="trmc", goal_summary="mc", initiated_by="u", actions=[a_mc])
+                a_mc, dec_mc, _ = coord.authorize_action(task=t_mc, action=a_mc, reason="r", expires_at_utc=_future_iso())
+                assert dec_mc is not None
+                res_mc, _ = coord.execute_action(task=t_mc, action=a_mc, decision=dec_mc)
+                self.assertEqual(res_mc.state, ActionState.FAILED)
+                gs_mc = ap.get_grant_state(dec_mc.permission_decision_id)
+                assert gs_mc is not None
+                self.assertEqual(gs_mc.uses_remaining, 1)
+
+                # 4. Ambiguous control -> fails at preflight BEFORE consuming approval
+                a_ac = ActionRecord(
+                    action_id="a-ac",
+                    task_id="t-ac",
+                    sequence_index=0,
+                    operation="ui.button_invoke",
+                    target=TargetIdentity(
+                        target_id="t-ac",
+                        adapter_namespace="windows.ui",
+                        strategy=LocatorStrategy.WINDOW_IDENTITY,
+                        semantic_locator={
+                            "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                            "control_selector": {"name": "DupBtn"},
+                        },
+                    ),
+                    risk_class=RiskClass.HIGH,
+                    idempotency=IdempotencyClass.NON_IDEMPOTENT,
+                    arguments={
+                        "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                        "control_selector": {"name": "DupBtn"},
+                        "payload": {},
+                    },
+                    expected_effects=(),
+                    timeout_ms=4000,
+                    max_attempts=1,
+                )
+                t_ac = coord.propose_task(task_id="t-ac", correlation_id="cac", trace_id="trac", goal_summary="ac", initiated_by="u", actions=[a_ac])
+                a_ac, dec_ac, _ = coord.authorize_action(task=t_ac, action=a_ac, reason="r", expires_at_utc=_future_iso())
+                assert dec_ac is not None
+                res_ac, _ = coord.execute_action(task=t_ac, action=a_ac, decision=dec_ac)
+                self.assertEqual(res_ac.state, ActionState.FAILED)
+                gs_ac = ap.get_grant_state(dec_ac.permission_decision_id)
+                assert gs_ac is not None
+                self.assertEqual(gs_ac.uses_remaining, 1)
+
+                # 5, 6, 7. Post-approval revalidation rejects changed window/PID/control in live worker
+                from jarvis_core.adapters.windows_uia_interactor import WindowsUIInteractor
+                live_win = WindowsUIInteractor().resolve_window(WindowSelector(hwnd=target_hwnd, process_id=proc.pid))
+                live_ctrl = WindowsUIInteractor().resolve_control(live_win, ControlSelector(automation_id="TestTextBox"))
+                changed_win_token = json.dumps({
+                    "version": "1.0",
+                    "window": {
+                        "hwnd": "0xDEAD",
+                        "process_id": proc.pid + 9999,
+                        "process_created_at_utc": "1999-01-01T00:00:00+00:00",
+                        "executable_name": live_win.executable_name,
+                        "class_name": live_win.class_name,
+                    },
+                    "control": None,
+                })
+                r_wchg = execute_worker_request(
+                    WorkerExecuteRequest(
+                        protocol_version=IPC_PROTOCOL_VERSION,
+                        worker_id="w-chg",
+                        attempt_id="a-chg",
+                        task_id="t-chg",
+                        action_id="act-chg",
+                        operation="ui.value_set",
+                        target_id="tg",
+                        adapter_namespace="windows.ui",
+                        semantic_locator={"window_selector": {"hwnd": target_hwnd, "process_id": proc.pid}},
+                        arguments={
+                            "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                            "control_selector": {"automation_id": "TestTextBox"},
+                            "payload": {"value": "nope"},
+                        },
+                        timeout_ms=4000,
+                        attempt_number=1,
+                        trace_id="tr",
+                        native_handle_token=changed_win_token,
+                    )
+                )
+                self.assertFalse(r_wchg["adapter_reported_success"])
+                self.assertEqual(r_wchg["failure"]["code"], "preflight_revalidate:window_identity_changed")
+
+                changed_ctrl_token = json.dumps({
+                    "version": "1.0",
+                    "window": {
+                        "hwnd": live_win.hwnd,
+                        "process_id": live_win.process_id,
+                        "process_created_at_utc": live_win.process_created_at_utc,
+                        "executable_name": live_win.executable_name,
+                        "class_name": live_win.class_name,
+                    },
+                    "control": {
+                        "control_type": live_ctrl.control_type,
+                        "automation_id": live_ctrl.automation_id,
+                        "class_name": live_ctrl.class_name,
+                        "tree_path": [99, 99],
+                        "ancestors": [],
+                    },
+                })
+                r_cchg = execute_worker_request(
+                    WorkerExecuteRequest(
+                        protocol_version=IPC_PROTOCOL_VERSION,
+                        worker_id="w-cchg",
+                        attempt_id="a-cchg",
+                        task_id="t-cchg",
+                        action_id="act-cchg",
+                        operation="ui.value_set",
+                        target_id="tg",
+                        adapter_namespace="windows.ui",
+                        semantic_locator={"window_selector": {"hwnd": target_hwnd, "process_id": proc.pid}},
+                        arguments={
+                            "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                            "control_selector": {"automation_id": "TestTextBox"},
+                            "payload": {"value": "nope"},
+                        },
+                        timeout_ms=4000,
+                        attempt_number=1,
+                        trace_id="tr",
+                        native_handle_token=changed_ctrl_token,
+                    )
+                )
+                self.assertFalse(r_cchg["adapter_reported_success"])
+                self.assertEqual(r_cchg["failure"]["code"], "preflight_revalidate:control_identity_changed")
+
+                # 9 & 10. Worker crash after approval consumption -> coordinator restart -> reconciliation
+                crash_exec = SupervisedWorkerExecutor(
+                    worker_cmd=[sys.executable, "-c", "import sys; sys.exit(7)"],
+                    target_resolver=lambda t: resolve_windows_ui_target(t),
+                )
+                coord_crash = JarvisCoordinator(
+                    executor=crash_exec,
+                    observer=_StaticObserver("P45OK"),
+                    approval_provider=ap,
+                    evidence_store=ev,
+                    state_store=store,
+                    audit_outbox=au,
+                    policy_engine=pol,
+                )
+                a_rec = ActionRecord(
+                    action_id="a-rec",
+                    task_id="t-rec",
+                    sequence_index=0,
+                    operation="ui.value_set",
+                    target=TargetIdentity(
+                        target_id="t-rec-tb",
+                        adapter_namespace="windows.ui",
+                        strategy=LocatorStrategy.WINDOW_IDENTITY,
+                        semantic_locator={
+                            "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                            "control_selector": {"automation_id": "TestTextBox"},
+                        },
+                    ),
+                    risk_class=RiskClass.HIGH,
+                    idempotency=IdempotencyClass.NON_IDEMPOTENT,
+                    arguments={
+                        "window_selector": {"hwnd": target_hwnd, "process_id": proc.pid},
+                        "control_selector": {"automation_id": "TestTextBox"},
+                        "payload": {"value": "P45OK"},
+                    },
+                    expected_effects=(
+                        ExpectedEffect(
+                            effect_id="eff-rec",
+                            predicate_id="ui.control_value_equals",
+                            predicate_version="1.0",
+                            target_id="t-rec-tb",
+                            parameters={"expected_value": "P45OK"},
+                        ),
+                    ),
+                    timeout_ms=4000,
+                    max_attempts=1,
+                )
+                t_rec = coord_crash.propose_task(task_id="t-rec", correlation_id="crec", trace_id="trrec", goal_summary="rec", initiated_by="u", actions=[a_rec])
+                a_rec, dec_rec, _ = coord_crash.authorize_action(task=t_rec, action=a_rec, reason="r", expires_at_utc=_future_iso())
+                assert dec_rec is not None
+                res_crash, att_crash = coord_crash.execute_action(task=t_rec, action=a_rec, decision=dec_rec)
+                self.assertEqual(res_crash.state, ActionState.RECONCILIATION_REQUIRED)
+
+                # Simulate coordinator restart over the same SqliteJarvisStore
+                store.close()
+                store2 = SqliteJarvisStore(db_path)
+                try:
+                    ap2 = SqliteApprovalProvider(store2, key_provider=kp)
+                    coord2 = JarvisCoordinator(
+                        executor=exec_,
+                        observer=_StaticObserver("P45OK"),
+                        approval_provider=ap2,
+                        evidence_store=ev,
+                        state_store=store2,
+                        audit_outbox=au,
+                        policy_engine=pol,
+                    )
+                    reconciled_act, _ = coord2.reconcile_attempt(
+                        task=t_rec, action=res_crash, attempt=att_crash
+                    )
+                    self.assertEqual(reconciled_act.state, ActionState.VERIFIED)
+                finally:
+                    store2.close()
+                    store = SqliteJarvisStore(db_path)
             finally:
                 store.close()
                 if proc.poll() is None:

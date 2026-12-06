@@ -20,6 +20,8 @@ from jarvis_core.contracts.ui_interaction import (
     KeyboardFallbackPayload,
     MouseButton,
     MouseFallbackPayload,
+    ResolvedControlIdentity,
+    ResolvedWindowIdentity,
     ScrollAmount,
     ScrollPayload,
     SelectionMode,
@@ -356,6 +358,88 @@ def _parse_payload(op: UIInteractionOp, raw: Any) -> Any:
     )
 
 
+def _parse_preflight_token(
+    token: Optional[str],
+) -> Tuple[Optional[ResolvedWindowIdentity], Optional[ResolvedControlIdentity]]:
+    if token is None:
+        return None, None
+    try:
+        data = json.loads(token)
+    except Exception as exc:
+        raise UIWorkerValidationError(
+            "invalid_preflight_token",
+            f"Malformed native_handle_token JSON: {exc}",
+            category=FailureCategory.TARGET_STALE,
+        ) from exc
+    if not isinstance(data, Mapping) or "window" not in data or not isinstance(data["window"], Mapping):
+        raise UIWorkerValidationError(
+            "invalid_preflight_token",
+            "native_handle_token must contain a 'window' object",
+            category=FailureCategory.TARGET_STALE,
+        )
+    w = data["window"]
+    try:
+        expected_win = ResolvedWindowIdentity(
+            hwnd=str(w["hwnd"]),
+            process_id=int(w["process_id"]),
+            process_created_at_utc=w.get("process_created_at_utc"),
+            executable_name=str(w.get("executable_name", "")),
+            executable_path=w.get("executable_path"),
+            title=str(w.get("title", "")),
+            class_name=str(w.get("class_name", "")),
+            is_visible=bool(w.get("is_visible", True)),
+            is_enabled=bool(w.get("is_enabled", True)),
+            resolved_at_utc=str(w.get("resolved_at_utc") or utc_now_iso()),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UIWorkerValidationError(
+            "invalid_preflight_token",
+            f"Invalid preflight window identity: {exc}",
+            category=FailureCategory.TARGET_STALE,
+        ) from exc
+
+    expected_ctrl: Optional[ResolvedControlIdentity] = None
+    c = data.get("control")
+    if c is not None:
+        if not isinstance(c, Mapping):
+            raise UIWorkerValidationError(
+                "invalid_preflight_token",
+                "native_handle_token 'control' must be an object or null",
+                category=FailureCategory.TARGET_STALE,
+            )
+        try:
+            ancs = tuple(
+                ControlAncestor(
+                    control_type=str(a["control_type"]),
+                    automation_id=str(a.get("automation_id", "")),
+                    name=str(a.get("name", "")),
+                    class_name=str(a.get("class_name", "")),
+                )
+                for a in (c.get("ancestors") or ())
+            )
+            tp = tuple(int(i) for i in (c.get("tree_path") or ()))
+            expected_ctrl = ResolvedControlIdentity(
+                window=expected_win,
+                control_type=str(c["control_type"]),
+                automation_id=str(c.get("automation_id", "")),
+                name=str(c.get("name", "")),
+                class_name=str(c.get("class_name", "")),
+                tree_path=tp,
+                ancestors=ancs,
+                supported_patterns=(),
+                bounding_rect=None,
+                resolved_at_utc=str(c.get("resolved_at_utc") or expected_win.resolved_at_utc),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise UIWorkerValidationError(
+                "invalid_preflight_token",
+                f"Invalid preflight control identity: {exc}",
+                category=FailureCategory.TARGET_STALE,
+            ) from exc
+
+    return expected_win, expected_ctrl
+
+
 def build_ui_interaction_request(req: WorkerExecuteRequest) -> UIInteractionRequest:
     """Validate *req* strictly and construct an immutable ``UIInteractionRequest``."""
     op = REGISTERED_UI_OPERATIONS.get(req.operation)
@@ -424,6 +508,8 @@ def build_ui_interaction_request(req: WorkerExecuteRequest) -> UIInteractionRequ
     else:
         risk_class = minimum_risk_for_interaction(op, fallback_policy)
 
+    expected_window, expected_control = _parse_preflight_token(req.native_handle_token)
+
     try:
         return UIInteractionRequest(
             op=op,
@@ -433,6 +519,8 @@ def build_ui_interaction_request(req: WorkerExecuteRequest) -> UIInteractionRequ
             fallback_policy=fallback_policy,
             risk_class=risk_class,
             timeout_ms=req.timeout_ms,
+            expected_window=expected_window,
+            expected_control=expected_control,
         )
     except ValueError as exc:
         code = "policy_denied" if "fallback" in str(exc).lower() or "risk" in str(exc).lower() else "invalid_request"

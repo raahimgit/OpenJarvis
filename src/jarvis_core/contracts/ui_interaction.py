@@ -410,6 +410,8 @@ class UIInteractionRequest:
     control_selector: Optional[ControlSelector] = None
     fallback_policy: FallbackPolicy = field(default_factory=FallbackPolicy)
     timeout_ms: int = 4000
+    expected_window: Optional[ResolvedWindowIdentity] = None
+    expected_control: Optional[ResolvedControlIdentity] = None
     version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
