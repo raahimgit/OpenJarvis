@@ -204,6 +204,8 @@ class NativeWindowsUiaBackend:
         ]
         self._ole32.CoCreateInstance.restype = ctypes.c_int32
 
+        self._oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+        self._oleaut32.SysAllocString.restype = ctypes.c_void_p
         self._oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
         self._oleaut32.SysFreeString.restype = None
 

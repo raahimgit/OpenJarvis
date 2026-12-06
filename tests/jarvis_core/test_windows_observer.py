@@ -389,35 +389,48 @@ class TestWindowsNativeComUiaIntegration(unittest.TestCase):
     """Live Windows desktop enumeration and Notepad UIA inspection (strictly read-only)."""
 
     def test_native_windows_enumerate_and_inspect_notepad(self) -> None:
+        import ctypes
         import time
 
         store = InMemoryEvidenceStore()
         adapter = WindowsObserverAdapter(evidence_store=store)
 
-        # 1. Enumerate real desktop windows
+        # 1. Enumerate real desktop windows & snapshot pre-existing Notepad HWNDs
         enum_res = adapter.enumerate_windows(timeout_ms=5000)
         self.assertEqual(enum_res.get("status"), "ok")
         self.assertGreater(len(enum_res.get("windows") or []), 0)
+        before_hwnds = {
+            str(w.get("hwnd"))
+            for w in (enum_res.get("windows") or [])
+            if "notepad" in str(w.get("process_name", "")).lower()
+            or "notepad" in str(w.get("title", "")).lower()
+        }
 
-        # 2. Launch a temporary Notepad instance and inspect it read-only
+        # 2. Launch a temporary Notepad instance and inspect only the newly created HWND
         proc = subprocess.Popen(["notepad.exe"], shell=False)
+        selected = None
         try:
-            selected = None
             deadline = time.monotonic() + 8.0
             while time.monotonic() < deadline:
                 cur_enum = adapter.enumerate_windows(timeout_ms=3000)
-                for w in cur_enum.get("windows") or []:
-                    if w.get("process_id") == proc.pid or (
-                        "notepad" in str(w.get("process_name", "")).lower()
-                        and "notepad" in str(w.get("title", "")).lower()
-                    ):
-                        selected = w
-                        break
-                if selected is not None:
+                new_matches = [
+                    w
+                    for w in (cur_enum.get("windows") or [])
+                    if str(w.get("hwnd")) not in before_hwnds
+                    and (
+                        w.get("process_id") == proc.pid
+                        or (
+                            "notepad" in str(w.get("process_name", "")).lower()
+                            and "notepad" in str(w.get("title", "")).lower()
+                        )
+                    )
+                ]
+                if len(new_matches) == 1:
+                    selected = new_matches[0]
                     break
                 time.sleep(0.2)
 
-            assert selected is not None, "Timed out waiting for Notepad window"
+            assert selected is not None, "Timed out waiting for unique new Notepad window"
             self.assertIn("notepad", str(selected["process_name"]).lower())
 
             # 3. Inspect Notepad window and controls via observe()
@@ -445,12 +458,28 @@ class TestWindowsNativeComUiaIntegration(unittest.TestCase):
             self.assertGreaterEqual(obs.structured_state.get("node_count", 0), 1)
             self.assertEqual(len(obs.evidence_refs), 1)
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2.0)
+            # Close ONLY the test-created HWND via WM_CLOSE (never TerminateProcess on shared Win11 host)
+            if selected is not None and selected.get("hwnd"):
+                hwnd_int = int(str(selected["hwnd"]), 0)
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.PostMessageW.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_size_t,
+                    ctypes.c_ssize_t,
+                ]
+                user32.PostMessageW.restype = ctypes.c_int32
+                user32.IsWindow.argtypes = [ctypes.c_void_p]
+                user32.IsWindow.restype = ctypes.c_int32
+                user32.PostMessageW(hwnd_int, 0x0010, 0, 0)  # WM_CLOSE
+                close_deadline = time.monotonic() + 3.0
+                while time.monotonic() < close_deadline and user32.IsWindow(hwnd_int):
+                    time.sleep(0.1)
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 if __name__ == "__main__":
