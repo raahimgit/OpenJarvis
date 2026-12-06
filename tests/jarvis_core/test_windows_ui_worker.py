@@ -253,6 +253,26 @@ class TestWindowsUIWorkerUnit(unittest.TestCase):
         self.assertEqual(r_unk["failure"]["category"], FailureCategory.POLICY_DENIAL.value)
         self.assertEqual(r_unk["failure"]["code"], "unsupported_operation")
 
+        # Bare non-canonical operation rejected (only ui.* allowed)
+        r_bare = execute_worker_request(
+            _make_req("value_set", {"window_selector": {"title_exact": "App"}, "control_selector": {"automation_id": "c"}, "payload": {"value": "x"}}),
+            interactor=interactor,
+        )
+        self.assertFalse(r_bare["adapter_reported_success"])
+        self.assertEqual(r_bare["failure"]["code"], "unsupported_operation")
+
+        # Conflicting window_selector between arguments and semantic_locator rejected
+        r_conf = execute_worker_request(
+            _make_req(
+                "ui.window_activate",
+                {"window_selector": {"title_exact": "OtherApp"}, "payload": {}},
+            ),
+            interactor=interactor,
+        )
+        self.assertFalse(r_conf["adapter_reported_success"])
+        self.assertEqual(r_conf["failure"]["category"], FailureCategory.POLICY_DENIAL.value)
+        self.assertEqual(r_conf["failure"]["code"], "selector_conflict")
+
         # Invalid payload (missing required 'value')
         r_bad = execute_worker_request(
             _make_req(
@@ -558,6 +578,7 @@ class TestWindowsUIWorkerCoordinatorIntegration(unittest.TestCase):
         self.assertEqual(res_to.state, ActionState.RECONCILIATION_REQUIRED)
         st = exec_t.get_exit_status(att_to.attempt_id)
         assert st is not None
+        self.assertTrue(st.timed_out)
         self.assertTrue(st.terminated)
         self.assertTrue(st.tree_terminated)
 
@@ -713,7 +734,7 @@ $null = $win.ShowDialog()
                         target_id="tgt-wpf-tb",
                         adapter_namespace="windows.ui",
                         strategy=LocatorStrategy.WINDOW_IDENTITY,
-                        semantic_locator={"window_selector": {"hwnd": target_hwnd}},
+                        semantic_locator={"window_selector": {"hwnd": target_hwnd, "process_id": proc.pid}},
                     ),
                     risk_class=RiskClass.HIGH,
                     idempotency=IdempotencyClass.NON_IDEMPOTENT,

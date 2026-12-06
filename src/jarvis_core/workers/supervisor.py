@@ -182,15 +182,17 @@ class SupervisedWorkerExecutor:
                 f"Invalid IPC response from worker {worker_id}: {exc}"
             ) from exc
 
-    def cancel(self, attempt_id: str) -> bool:
+    def cancel(self, attempt_id: str, *, timed_out: bool = False) -> bool:
         """Terminate the worker process tree; returns False so outcome is reconciled."""
         with self._lock:
             handle = self._active.pop(attempt_id, None)
-        if handle is None:
-            return False
+            if handle is None:
+                if timed_out and attempt_id in self._history and not self._history[attempt_id].timed_out:
+                    self._history[attempt_id] = replace(self._history[attempt_id], timed_out=True)
+                return False
         status = handle.terminate_tree()
         with self._lock:
-            self._history[attempt_id] = status
+            self._history[attempt_id] = replace(status, timed_out=True) if timed_out else status
         # Terminating a worker does not prove no external side effect already happened.
         return False
 

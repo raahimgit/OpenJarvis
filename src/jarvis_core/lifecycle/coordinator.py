@@ -748,7 +748,12 @@ class JarvisCoordinator:
             cancel_req_ts = utc_now_iso()
             cancellation_confirmed = False
             try:
-                cancellation_confirmed = bool(self._executor.cancel(attempt_id))
+                try:
+                    cancellation_confirmed = bool(
+                        self._executor.cancel(attempt_id, timed_out=True)
+                    )
+                except TypeError:
+                    cancellation_confirmed = bool(self._executor.cancel(attempt_id))
             except Exception:
                 cancellation_confirmed = False
 

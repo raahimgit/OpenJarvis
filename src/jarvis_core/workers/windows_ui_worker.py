@@ -44,8 +44,7 @@ from jarvis_core.workers.protocol import (
 WORKER_ADAPTER_ID = "windows.uia.interactor:1.0"
 
 REGISTERED_UI_OPERATIONS: Dict[str, UIInteractionOp] = {
-    **{f"ui.{op.value}": op for op in UIInteractionOp},
-    **{op.value: op for op in UIInteractionOp},
+    f"ui.{op.value}": op for op in UIInteractionOp
 }
 
 _ALLOWED_ARG_KEYS: Set[str] = {
@@ -374,17 +373,38 @@ def build_ui_interaction_request(req: WorkerExecuteRequest) -> UIInteractionRequ
         )
     _reject_unknown_keys(args, _ALLOWED_ARG_KEYS, context="arguments")
 
-    ws_raw = args.get("window_selector")
-    if ws_raw is None:
-        ws_raw = req.semantic_locator.get("window_selector")
-    window_selector = _parse_window_selector(ws_raw)
+    ws_arg = args.get("window_selector")
+    ws_loc = req.semantic_locator.get("window_selector")
+    if ws_arg is not None and ws_loc is not None:
+        ws_parsed_arg = _parse_window_selector(ws_arg)
+        ws_parsed_loc = _parse_window_selector(ws_loc)
+        if ws_parsed_arg != ws_parsed_loc:
+            raise UIWorkerValidationError(
+                "selector_conflict",
+                "Conflicting window_selector between arguments and semantic_locator",
+                category=FailureCategory.POLICY_DENIAL,
+            )
+        window_selector = ws_parsed_arg
+    else:
+        window_selector = _parse_window_selector(ws_arg if ws_arg is not None else ws_loc)
 
-    cs_raw = args.get("control_selector")
-    if cs_raw is None:
-        cs_raw = req.semantic_locator.get("control_selector")
-    control_selector = (
-        _parse_control_selector(cs_raw) if cs_raw is not None else None
-    )
+    cs_arg = args.get("control_selector")
+    cs_loc = req.semantic_locator.get("control_selector")
+    if cs_arg is not None and cs_loc is not None:
+        cs_parsed_arg = _parse_control_selector(cs_arg)
+        cs_parsed_loc = _parse_control_selector(cs_loc)
+        if cs_parsed_arg != cs_parsed_loc:
+            raise UIWorkerValidationError(
+                "selector_conflict",
+                "Conflicting control_selector between arguments and semantic_locator",
+                category=FailureCategory.POLICY_DENIAL,
+            )
+        control_selector = cs_parsed_arg
+    else:
+        cs_raw = cs_arg if cs_arg is not None else cs_loc
+        control_selector = (
+            _parse_control_selector(cs_raw) if cs_raw is not None else None
+        )
 
     fallback_policy = _parse_fallback_policy(args.get("fallback_policy"))
     payload = _parse_payload(op, args.get("payload"))

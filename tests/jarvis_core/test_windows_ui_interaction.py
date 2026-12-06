@@ -94,6 +94,10 @@ class _MockComHarness:
         self.fail_send_input = False
         self.drop_fg_after_send = False
         self.stale_element = False
+        self.set_focus_hr = 0
+        self.element_from_handle_calls = 0
+        self.virtual_screen: tuple[int, int, int, int] | None = None
+        self.primary_screen: tuple[int, int] = (1920, 1080)
         self.value_read_only = False
         self.value_text = "initial"
         self.is_selected = False
@@ -146,7 +150,21 @@ class _MockComHarness:
             GetWindowTextW = lambda self, hwnd, buf, n: 0
             GetClassNameW = lambda self, hwnd, buf, n: 0
             EnumWindows = lambda self, cb, lp: 1
-            GetSystemMetrics = lambda self, idx: 1920 if idx == 0 else 1080
+            def GetSystemMetrics(self, idx):
+                if idx == 0:
+                    return h.primary_screen[0]
+                if idx == 1:
+                    return h.primary_screen[1]
+                if h.virtual_screen is not None:
+                    if idx == 76:
+                        return h.virtual_screen[0]
+                    if idx == 77:
+                        return h.virtual_screen[1]
+                    if idx == 78:
+                        return h.virtual_screen[2]
+                    if idx == 79:
+                        return h.virtual_screen[3]
+                return 0
 
             def IsWindow(self, hwnd):
                 return 1 if h.is_window else 0
@@ -185,6 +203,7 @@ class _MockComHarness:
             return 0
         if ptr == 0x9000:  # IUIAutomation
             if idx == 6:  # ElementFromHandle
+                self.element_from_handle_calls += 1
                 if self.stale_element:
                     return UIA_E_ELEMENTNOTAVAILABLE
                 ctypes.cast(args[1], ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x1001
@@ -200,7 +219,7 @@ class _MockComHarness:
                 return 0
         if ptr in (0x1001, 0x2001):  # Elements
             if idx == 3:  # SetFocus
-                return 0
+                return self.set_focus_hr
             if idx == 21:  # ControlType (Window=50032, Button=50000)
                 ctypes.cast(args[0], ctypes.POINTER(ctypes.c_int32)).contents.value = (
                     50032 if ptr == 0x1001 else 50000
@@ -340,15 +359,19 @@ class TestWindowsUIInteractorUnit(unittest.TestCase):
             self.assertEqual(res_amb.failure.category, FailureCategory.TARGET_AMBIGUOUS)
 
             # Ambiguous control (two controls match class_name="Cls")
-            res_ctrl_amb = interactor.execute_interaction(
-                UIInteractionRequest(
-                    op=UIInteractionOp.BUTTON_INVOKE,
-                    window_selector=WindowSelector(title_exact="App"),
-                    control_selector=ControlSelector(class_name="Cls"),
-                    payload=ButtonInvokePayload(),
-                    risk_class=RiskClass.HIGH,
+            with patch(
+                "jarvis_core.adapters.windows_uia_interactor._read_process_metadata",
+                return_value=("app.exe", None, None),
+            ):
+                res_ctrl_amb = interactor.execute_interaction(
+                    UIInteractionRequest(
+                        op=UIInteractionOp.BUTTON_INVOKE,
+                        window_selector=WindowSelector(title_exact="App"),
+                        control_selector=ControlSelector(class_name="Cls"),
+                        payload=ButtonInvokePayload(),
+                        risk_class=RiskClass.HIGH,
+                    )
                 )
-            )
             self.assertFalse(res_ctrl_amb.worker_reported_success)
             assert res_ctrl_amb.failure is not None
             self.assertEqual(res_ctrl_amb.failure.category, FailureCategory.TARGET_AMBIGUOUS)
@@ -561,6 +584,109 @@ class TestWindowsUIInteractorUnit(unittest.TestCase):
                 self.assertFalse(r_oob.worker_reported_success)
                 assert r_oob.failure is not None
                 self.assertEqual(r_oob.failure.category, FailureCategory.POLICY_DENIAL)
+
+    def test_revalidation_fail_closed_single_walk_set_focus_hr_and_virtual_desktop(self) -> None:
+        h = _MockComHarness()
+        core, interactor = self._make_interactor(h)
+        w1 = WindowMeta(
+            0x100,
+            4242,
+            "app.exe",
+            "App",
+            "Cls",
+            True,
+            True,
+            process_created_at_utc="2026-01-01T00:00:00+00:00",
+        )
+        ws = WindowSelector(title_exact="App")
+        cs = ControlSelector(automation_id="ctrl-1")
+
+        with patch.object(core, "enum_win32_windows", return_value=([w1], [])):
+            # 1. Process metadata unreadable on revalidation -> fail closed TARGET_STALE
+            with patch(
+                "jarvis_core.adapters.windows_uia_interactor._read_process_metadata",
+                return_value=("", None, None),
+            ):
+                r_meta = interactor.execute_interaction(
+                    UIInteractionRequest(
+                        op=UIInteractionOp.CONTROL_FOCUS,
+                        window_selector=ws,
+                        control_selector=cs,
+                        payload=ControlFocusPayload(),
+                        risk_class=RiskClass.MEDIUM,
+                    )
+                )
+                self.assertFalse(r_meta.worker_reported_success)
+                assert r_meta.failure is not None
+                self.assertEqual(r_meta.failure.category, FailureCategory.TARGET_STALE)
+                self.assertEqual(r_meta.failure.code, "window_revalidate:process_metadata_unavailable")
+
+            # 2. Single UIA tree walk in execute_interaction (1 ElementFromHandle call)
+            with patch(
+                "jarvis_core.adapters.windows_uia_interactor._read_process_metadata",
+                return_value=("app.exe", "2026-01-01T00:00:00+00:00", None),
+            ):
+                h.element_from_handle_calls = 0
+                r_one = interactor.execute_interaction(
+                    UIInteractionRequest(
+                        op=UIInteractionOp.BUTTON_INVOKE,
+                        window_selector=ws,
+                        control_selector=cs,
+                        payload=ButtonInvokePayload(),
+                        risk_class=RiskClass.HIGH,
+                    )
+                )
+                self.assertTrue(r_one.worker_reported_success)
+                self.assertEqual(h.element_from_handle_calls, 1)
+
+                # 3. SetFocus failure aborts KEYBOARD_FALLBACK before SendInput
+                h.set_focus_hr = -1
+                h.send_input_count = 0
+                r_foc_err = interactor.execute_interaction(
+                    UIInteractionRequest(
+                        op=UIInteractionOp.KEYBOARD_FALLBACK,
+                        window_selector=ws,
+                        control_selector=cs,
+                        payload=KeyboardFallbackPayload(text="abc"),
+                        fallback_policy=FallbackPolicy(allow_keyboard_fallback=True),
+                        risk_class=RiskClass.CRITICAL,
+                    )
+                )
+                self.assertFalse(r_foc_err.worker_reported_success)
+                assert r_foc_err.failure is not None
+                self.assertEqual(r_foc_err.failure.code, "keyboard_fallback:set_focus_failed")
+                self.assertEqual(h.send_input_count, 0)
+                h.set_focus_hr = 0
+
+                # 4. Virtual desktop coordinate mapping & unavailable display metrics rejection
+                h.virtual_screen = (-1920, 0, 3840, 1080)
+                r_vd = interactor.execute_interaction(
+                    UIInteractionRequest(
+                        op=UIInteractionOp.MOUSE_FALLBACK,
+                        window_selector=ws,
+                        control_selector=cs,
+                        payload=MouseFallbackPayload(button=MouseButton.LEFT, click_count=1),
+                        fallback_policy=FallbackPolicy(allow_mouse_fallback=True),
+                        risk_class=RiskClass.CRITICAL,
+                    )
+                )
+                self.assertTrue(r_vd.worker_reported_success)
+
+                h.virtual_screen = None
+                h.primary_screen = (0, 0)
+                r_nodisp = interactor.execute_interaction(
+                    UIInteractionRequest(
+                        op=UIInteractionOp.MOUSE_FALLBACK,
+                        window_selector=ws,
+                        control_selector=cs,
+                        payload=MouseFallbackPayload(button=MouseButton.LEFT, click_count=1),
+                        fallback_policy=FallbackPolicy(allow_mouse_fallback=True),
+                        risk_class=RiskClass.CRITICAL,
+                    )
+                )
+                self.assertFalse(r_nodisp.worker_reported_success)
+                assert r_nodisp.failure is not None
+                self.assertEqual(r_nodisp.failure.code, "mouse_fallback:display_metrics_unavailable")
 
 
 @unittest.skipUnless(sys.platform == "win32", "Native Windows UIA interactor integration tests")

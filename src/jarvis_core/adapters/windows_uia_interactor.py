@@ -10,8 +10,9 @@ from __future__ import annotations
 import ctypes
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from jarvis_core.adapters.windows_uia_core import (
     CONTROL_TYPE_NAMES,
@@ -66,6 +67,12 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 
 _VK_MAP: Dict[str, int] = {
     "CTRL": 0x11,
@@ -219,6 +226,7 @@ class WindowsUIInteractor:
             "SetForegroundWindow": ([ctypes.c_void_p], ctypes.c_int32),
             "GetSystemMetrics": ([ctypes.c_int32], ctypes.c_int32),
             "SendInput": ([ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int32], ctypes.c_uint32),
+            "SetThreadDpiAwarenessContext": ([ctypes.c_void_p], ctypes.c_void_p),
         }
         for name, (argtypes, restype) in specs.items():
             fn = getattr(self._user32, name, None)
@@ -307,24 +315,36 @@ class WindowsUIInteractor:
             )
         if window.process_created_at_utc or window.executable_name:
             pname, ctime, _ = _read_process_metadata(window.process_id)
-            if window.executable_name and pname and pname.lower() != window.executable_name.lower():
-                raise UIInteractionError(
-                    stage=stage,
-                    code="executable_identity_mismatch",
-                    message="Owning process executable changed",
-                    category=FailureCategory.TARGET_STALE,
-                )
-            if (
-                window.process_created_at_utc
-                and ctime
-                and ctime != window.process_created_at_utc
-            ):
-                raise UIInteractionError(
-                    stage=stage,
-                    code="process_reused_mismatch",
-                    message="Owning PID creation timestamp changed",
-                    category=FailureCategory.TARGET_STALE,
-                )
+            if window.executable_name:
+                if not pname:
+                    raise UIInteractionError(
+                        stage=stage,
+                        code="process_metadata_unavailable",
+                        message="Owning process executable could not be revalidated",
+                        category=FailureCategory.TARGET_STALE,
+                    )
+                if pname.lower() != window.executable_name.lower():
+                    raise UIInteractionError(
+                        stage=stage,
+                        code="executable_identity_mismatch",
+                        message="Owning process executable changed",
+                        category=FailureCategory.TARGET_STALE,
+                    )
+            if window.process_created_at_utc:
+                if not ctime:
+                    raise UIInteractionError(
+                        stage=stage,
+                        code="process_metadata_unavailable",
+                        message="Owning PID creation timestamp could not be revalidated",
+                        category=FailureCategory.TARGET_STALE,
+                    )
+                if ctime != window.process_created_at_utc:
+                    raise UIInteractionError(
+                        stage=stage,
+                        code="process_reused_mismatch",
+                        message="Owning PID creation timestamp changed",
+                        category=FailureCategory.TARGET_STALE,
+                    )
         return hwnd_int
 
     def _collect_matching_controls(
@@ -511,6 +531,27 @@ class WindowsUIInteractor:
             return None
         return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
 
+    def _build_resolved_control_identity(
+        self,
+        window: ResolvedWindowIdentity,
+        el: _DiscoveredElement,
+    ) -> ResolvedControlIdentity:
+        is_pw = bool(self._core.read_bool_prop(el.ptr, 35) or False)
+        pats, _ = self._core.read_patterns_and_text(el.ptr, is_password=is_pw)
+        bbox = self._read_bounding_rect(el.ptr)
+        return ResolvedControlIdentity(
+            window=window,
+            control_type=el.control_type or "Unknown",
+            automation_id=el.automation_id,
+            name=el.name,
+            class_name=el.class_name,
+            tree_path=el.tree_path,
+            ancestors=el.ancestors,
+            supported_patterns=tuple(pats),
+            bounding_rect=bbox,
+            resolved_at_utc=utc_now_iso(),
+        )
+
     def resolve_control(
         self,
         window: ResolvedWindowIdentity,
@@ -542,22 +583,7 @@ class WindowsUIInteractor:
                         message=f"ControlSelector matched {len(matches)} controls (expected 1)",
                         category=FailureCategory.TARGET_AMBIGUOUS,
                     )
-                el = matches[0]
-                is_pw = bool(self._core.read_bool_prop(el.ptr, 35) or False)
-                pats, _ = self._core.read_patterns_and_text(el.ptr, is_password=is_pw)
-                bbox = self._read_bounding_rect(el.ptr)
-                return ResolvedControlIdentity(
-                    window=window,
-                    control_type=el.control_type or "Unknown",
-                    automation_id=el.automation_id,
-                    name=el.name,
-                    class_name=el.class_name,
-                    tree_path=el.tree_path,
-                    ancestors=el.ancestors,
-                    supported_patterns=tuple(pats),
-                    bounding_rect=bbox,
-                    resolved_at_utc=utc_now_iso(),
-                )
+                return self._build_resolved_control_identity(window, matches[0])
             finally:
                 for m in matches:
                     com_release(m.ptr, vtable_caller=self._vtable_call)
@@ -762,17 +788,45 @@ class WindowsUIInteractor:
                 message="Mouse offset falls outside target control bounding rectangle",
                 category=FailureCategory.POLICY_DENIAL,
             )
-        sw = max(1, int(self._user32.GetSystemMetrics(0)))
-        sh = max(1, int(self._user32.GetSystemMetrics(1)))
-        nx = int(cx * 65535 / max(1, sw - 1))
-        ny = int(cy * 65535 / max(1, sh - 1))
+        vw = int(self._user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = int(self._user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if vw > 0 and vh > 0:
+            vx = int(self._user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+            vy = int(self._user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+            if not (vx <= cx < vx + vw and vy <= cy < vy + vh):
+                raise UIInteractionError(
+                    stage="mouse_fallback",
+                    code="coordinates_out_of_virtual_screen",
+                    message="Target control click coordinates fall outside virtual desktop bounds",
+                )
+            nx = int((cx - vx) * 65535 / max(1, vw - 1))
+            ny = int((cy - vy) * 65535 / max(1, vh - 1))
+            move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        else:
+            sw = int(self._user32.GetSystemMetrics(0))
+            sh = int(self._user32.GetSystemMetrics(1))
+            if sw <= 0 or sh <= 0:
+                raise UIInteractionError(
+                    stage="mouse_fallback",
+                    code="display_metrics_unavailable",
+                    message="Display screen metrics unavailable for mouse fallback",
+                )
+            if not (0 <= cx < sw and 0 <= cy < sh):
+                raise UIInteractionError(
+                    stage="mouse_fallback",
+                    code="coordinates_out_of_screen",
+                    message="Target control click coordinates fall outside primary screen bounds",
+                )
+            nx = int(cx * 65535 / max(1, sw - 1))
+            ny = int(cy * 65535 / max(1, sh - 1))
+            move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
 
         down_flag = MOUSEEVENTF_LEFTDOWN if payload.button == MouseButton.LEFT else MOUSEEVENTF_RIGHTDOWN
         up_flag = MOUSEEVENTF_LEFTUP if payload.button == MouseButton.LEFT else MOUSEEVENTF_RIGHTUP
 
         events: List[_INPUT] = []
         mv = _INPUT(type=INPUT_MOUSE)
-        mv.union.mi = _MOUSEINPUT(dx=nx, dy=ny, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0)
+        mv.union.mi = _MOUSEINPUT(dx=nx, dy=ny, mouseData=0, dwFlags=move_flags, time=0, dwExtraInfo=0)
         events.append(mv)
         for _ in range(payload.click_count):
             dn = _INPUT(type=INPUT_MOUSE)
@@ -794,6 +848,26 @@ class WindowsUIInteractor:
     # ------------------------------------------------------------------
     # Public execution entrypoint
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def _dpi_aware_scope(self) -> Iterator[None]:
+        setter = getattr(self._user32, "SetThreadDpiAwarenessContext", None)
+        if setter is None:
+            yield
+            return
+        prev = None
+        try:
+            prev = setter(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        except Exception:
+            prev = None
+        try:
+            yield
+        finally:
+            if prev:
+                try:
+                    setter(prev)
+                except Exception:
+                    pass
 
     def execute_interaction(
         self, request: UIInteractionRequest
@@ -840,12 +914,8 @@ class WindowsUIInteractor:
                 )
 
             assert request.control_selector is not None
-            bound_control = self.resolve_control(
-                bound_window, request.control_selector, timeout_ms=request.timeout_ms
-            )
-
             with self._core.com_session() as uia_ptr:
-                self._revalidate_window(bound_window, stage="pre_mutate_revalidate")
+                self._revalidate_window(bound_window, stage="control_resolve")
                 matches = self._collect_matching_controls(
                     uia_ptr=uia_ptr,
                     hwnd_int=hwnd_int,
@@ -855,18 +925,19 @@ class WindowsUIInteractor:
                 try:
                     if not matches:
                         raise UIInteractionError(
-                            stage="pre_mutate_revalidate",
-                            code="target_stale",
-                            message="Control disappeared before execution",
-                            category=FailureCategory.TARGET_STALE,
+                            stage="control_resolve",
+                            code="target_not_found",
+                            message="No control matched ControlSelector",
+                            category=FailureCategory.TARGET_NOT_FOUND,
                         )
                     if len(matches) > 1:
                         raise UIInteractionError(
-                            stage="pre_mutate_revalidate",
+                            stage="control_resolve",
                             code="target_ambiguous",
-                            message="Control selector became ambiguous before execution",
+                            message=f"ControlSelector matched {len(matches)} controls (expected 1)",
                             category=FailureCategory.TARGET_AMBIGUOUS,
                         )
+                    bound_control = self._build_resolved_control_identity(bound_window, matches[0])
                     elem_ptr = matches[0].ptr
                     pre_state = self._capture_control_state(elem_ptr, op=request.op)
                     enabled = pre_state.get("is_enabled")
@@ -1069,7 +1140,13 @@ class WindowsUIInteractor:
                         self._activate_hwnd(
                             hwnd_int, bound_window.process_id, deadline=deadline, stage="keyboard_fallback"
                         )
-                        self._vtable_call(elem_ptr, 3, ctypes.c_int32, ())
+                        hr_focus = int(self._vtable_call(elem_ptr, 3, ctypes.c_int32, ()))
+                        if hr_focus < 0:
+                            raise UIInteractionError(
+                                stage="keyboard_fallback",
+                                code="set_focus_failed",
+                                message=f"IUIAutomationElement::SetFocus failed (hr={hr_focus:#x})",
+                            )
                         self._send_keyboard_fallback(
                             hwnd_int, bound_window.process_id, request.payload
                         )
@@ -1087,10 +1164,11 @@ class WindowsUIInteractor:
                         self._activate_hwnd(
                             hwnd_int, bound_window.process_id, deadline=deadline, stage="mouse_fallback"
                         )
-                        fresh_bbox = self._read_bounding_rect(elem_ptr) or bound_control.bounding_rect
-                        self._send_mouse_fallback(
-                            hwnd_int, bound_window.process_id, fresh_bbox, request.payload
-                        )
+                        with self._dpi_aware_scope():
+                            fresh_bbox = self._read_bounding_rect(elem_ptr) or bound_control.bounding_rect
+                            self._send_mouse_fallback(
+                                hwnd_int, bound_window.process_id, fresh_bbox, request.payload
+                            )
 
                     # Post-state capture & state-transition verification
                     post_state = self._capture_control_state(elem_ptr, op=request.op)
