@@ -5,13 +5,16 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import IO, Any, Callable, Optional, Protocol, Sequence
+from pathlib import Path
+from typing import IO, Any, Callable, Dict, Mapping, Optional, Protocol, Sequence
 
 from jarvis_core.workers.protocol import MAX_IPC_MESSAGE_BYTES
 
@@ -20,16 +23,54 @@ PIPE_READ_CHUNK_BYTES = 8_192
 
 # Win32 constants
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
-JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 CREATE_SUSPENDED = 0x00000004
+DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
 CREATE_NO_WINDOW = 0x08000000
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 STARTF_USESTDHANDLES = 0x00000100
 HANDLE_FLAG_INHERIT = 0x00000001
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY = 0x0002000E
+PROCESS_CREATION_CHILD_PROCESS_RESTRICTED = 0x01
 INFINITE = 0xFFFFFFFF
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
 STILL_ACTIVE = 259
+
+ALLOWED_WINDOWS_WORKER_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "APPDATA",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMSPEC",
+        "LOCALAPPDATA",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+        "PATH",
+        "PROCESSOR_ARCHITECTURE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PYTHONHOME",
+        "PYTHONIOENCODING",
+        "PYTHONNOUSERSITE",
+        "PYTHONPATH",
+        "PYTHONUTF8",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "VIRTUAL_ENV",
+        "WINDIR",
+    }
+)
+
+_WINDOWS_SPAWN_LOCK = threading.Lock()
 
 
 class IpcLimitExceededError(RuntimeError):
@@ -112,6 +153,13 @@ class _STARTUPINFOW(ctypes.Structure):
     ]
 
 
+class _STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("StartupInfo", _STARTUPINFOW),
+        ("lpAttributeList", ctypes.c_void_p),
+    ]
+
+
 class _PROCESS_INFORMATION(ctypes.Structure):
     _fields_ = [
         ("hProcess", ctypes.c_void_p),
@@ -165,6 +213,23 @@ def _configure_kernel32(kernel32: Any) -> Any:
             c_bool,
         ),
         "SetHandleInformation": ([c_handle, c_dword, c_dword], c_bool),
+        "InitializeProcThreadAttributeList": (
+            [ctypes.c_void_p, c_dword, c_dword, ctypes.POINTER(ctypes.c_size_t)],
+            c_bool,
+        ),
+        "UpdateProcThreadAttribute": (
+            [
+                ctypes.c_void_p,
+                c_dword,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ],
+            c_bool,
+        ),
+        "DeleteProcThreadAttributeList": ([ctypes.c_void_p], None),
     }
     for name, (argtypes, restype) in specs.items():
         fn = getattr(kernel32, name, None)
@@ -513,13 +578,182 @@ class PosixProcessSupervisor:
 # ---------------------------------------------------------------------------
 
 
-def _create_configured_job_object(kernel32: Any) -> Optional[int]:
-    """Create a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE configured."""
+def build_deterministic_windows_path(
+    source: Mapping[str, str],
+    *,
+    extra_dirs: Sequence[str] = (),
+) -> str:
+    """Build a deterministic, minimal Windows PATH without arbitrary user PATH entries."""
+    upper = {k.upper(): v for k, v in source.items() if isinstance(v, str)}
+    sys_root = upper.get("SYSTEMROOT") or upper.get("WINDIR") or ""
+    candidates: list[str] = []
+    if sys_root:
+        candidates.extend(
+            [
+                str(Path(sys_root) / "System32"),
+                sys_root,
+                str(Path(sys_root) / "System32" / "Wbem"),
+            ]
+        )
+    if sys.platform == "win32":
+        for rt_dir in (
+            str(Path(sys.executable).parent),
+            str(Path(getattr(sys, "_base_executable", sys.executable)).parent),
+            str(Path(sys.base_prefix)),
+            str(Path(sys.base_prefix) / "DLLs"),
+        ):
+            if rt_dir and Path(rt_dir).is_dir():
+                candidates.append(rt_dir)
+    for d in extra_dirs:
+        if d and Path(d).is_dir():
+            candidates.append(d)
+
+    seen: set[str] = set()
+    result: list[str] = []
+    for entry in candidates:
+        norm = entry.rstrip("\\/").lower()
+        if norm and norm not in seen:
+            seen.add(norm)
+            result.append(entry)
+    return ";".join(result)
+
+
+def validate_pythonpath_entries(
+    raw_pythonpath: str,
+    *,
+    allowed_roots: Sequence[Path] = (),
+) -> str:
+    """Validate PYTHONPATH entries: absolute existing directories, no traversal."""
+    if not raw_pythonpath:
+        return ""
+    if allowed_roots:
+        roots_resolved = [r.resolve() for r in allowed_roots if r.exists()]
+        if not roots_resolved:
+            raise WorkerContainmentError(
+                "No allowed PYTHONPATH roots exist (fail-closed)"
+            )
+    else:
+        roots_resolved = []
+    valid: list[str] = []
+    seen: set[str] = set()
+    for raw_entry in raw_pythonpath.split(os.pathsep):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        p = Path(entry)
+        if ".." in p.parts or not p.is_absolute() or not p.is_dir():
+            raise WorkerContainmentError(
+                f"Unsafe or non-existent PYTHONPATH entry rejected: {entry!r}"
+            )
+        if roots_resolved:
+            p_res = p.resolve()
+            if not any(p_res == r or r in p_res.parents for r in roots_resolved):
+                raise WorkerContainmentError(
+                    f"PYTHONPATH entry outside allowed runtime roots rejected: {entry!r}"
+                )
+        norm = str(p).lower()
+        if norm not in seen:
+            seen.add(norm)
+            valid.append(str(p))
+    return os.pathsep.join(valid)
+
+
+def build_restricted_windows_env(
+    base_env: Optional[Mapping[str, str]] = None,
+    *,
+    require_core_vars: bool = True,
+    allowed_pythonpath_roots: Sequence[Path] = (),
+) -> Dict[str, str]:
+    """Filter environment variables to only those required by Python, COM/UIA, and worker IPC."""
+    source = os.environ if base_env is None else base_env
+    filtered: Dict[str, str] = {}
+    for k, v in source.items():
+        if k.upper() in ALLOWED_WINDOWS_WORKER_ENV_VARS and isinstance(v, str):
+            filtered[k] = v
+    if require_core_vars:
+        upper_keys = {k.upper(): v for k, v in filtered.items()}
+        if not (upper_keys.get("SYSTEMROOT") or upper_keys.get("WINDIR")):
+            raise WorkerContainmentError(
+                "Restricted worker environment missing required SYSTEMROOT/WINDIR"
+            )
+        if not upper_keys.get("PATH"):
+            raise WorkerContainmentError(
+                "Restricted worker environment missing required PATH"
+            )
+
+    # Replace arbitrary inherited PATH with deterministic system + Python runtime PATH
+    if any(k.upper() == "PATH" for k in filtered):
+        for k in [k for k in filtered if k.upper() == "PATH"]:
+            del filtered[k]
+        det_path = build_deterministic_windows_path(source)
+        if det_path:
+            filtered["PATH"] = det_path
+
+    # Validate PYTHONPATH if present
+    for k in [k for k in filtered if k.upper() == "PYTHONPATH"]:
+        validated_pp = validate_pythonpath_entries(
+            filtered[k], allowed_roots=allowed_pythonpath_roots
+        )
+        if validated_pp:
+            filtered[k] = validated_pp
+        else:
+            del filtered[k]
+    return filtered
+
+
+def _encode_windows_env_block(env: Mapping[str, str]) -> ctypes.Array:
+    entries = [f"{k}={v}" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())]
+    block = "\0".join(entries) + "\0\0"
+    return ctypes.create_unicode_buffer(block)
+
+
+def resolve_neutral_working_dir(
+    preferred: Optional[Path | str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    require_system_root: Optional[bool] = None,
+) -> str:
+    """Resolve and validate an existing neutral working directory (fail-closed on Windows)."""
+    if preferred is not None:
+        p = Path(preferred)
+        if not p.exists() or not p.is_dir():
+            raise WorkerContainmentError(
+                f"Configured worker working directory does not exist: {preferred}"
+            )
+        return str(p)
+    source = os.environ if env is None else env
+    upper = {k.upper(): v for k, v in source.items() if isinstance(v, str)}
+    sys_root = upper.get("SYSTEMROOT") or upper.get("WINDIR")
+    if sys_root:
+        p = Path(sys_root)
+        if p.exists() and p.is_dir():
+            return str(p)
+    must_fail = sys.platform == "win32" if require_system_root is None else require_system_root
+    if must_fail:
+        raise WorkerContainmentError(
+            "SystemRoot/WINDIR unavailable for neutral worker working directory (fail-closed)"
+        )
+    return str(Path(tempfile.gettempdir()))
+
+
+def _create_configured_job_object(
+    kernel32: Any,
+    *,
+    active_process_limit: Optional[int] = None,
+) -> Optional[int]:
+    """Create a Win32 Job Object with KILL_ON_JOB_CLOSE and optional ActiveProcessLimit."""
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
         return None
     info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if active_process_limit is not None:
+        if active_process_limit < 1:
+            kernel32.CloseHandle(job)
+            raise WorkerContainmentError("active_process_limit must be >= 1")
+        limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        info.BasicLimitInformation.ActiveProcessLimit = int(active_process_limit)
+    info.BasicLimitInformation.LimitFlags = limit_flags
     ok = kernel32.SetInformationJobObject(
         job,
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
@@ -695,15 +929,24 @@ class _WindowsProcessHandle:
 
 
 class WindowsProcessSupervisor:
-    """Windows process supervisor using CREATE_SUSPENDED + Job Object containment."""
+    """Windows process supervisor using CREATE_SUSPENDED, STARTUPINFOEXW, and Job Object containment."""
 
     def __init__(
         self,
         *,
         require_tree_containment: bool = True,
         kernel32: Any = None,
+        active_process_limit: Optional[int] = None,
+        restrict_child_processes: bool = False,
+        neutral_cwd: Optional[Path | str] = None,
+        base_env: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.require_tree_containment = require_tree_containment
+        self.active_process_limit = active_process_limit
+        self.restrict_child_processes = restrict_child_processes
+        self.neutral_cwd = neutral_cwd
+        self._base_env = base_env
+        self._is_real_kernel32 = kernel32 is None and sys.platform == "win32"
         if kernel32 is None and sys.platform == "win32":
             kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
         self._kernel32 = _configure_kernel32(kernel32) if kernel32 is not None else None
@@ -711,14 +954,13 @@ class WindowsProcessSupervisor:
     def _create_inheritable_pipe(
         self, *, child_reads: bool
     ) -> tuple[int, int, IO[bytes]]:
-        """Create a Win32 pipe where only the child endpoint is inheritable."""
+        """Create a Win32 pipe with non-inheritable handles, then mark ONLY child_h inheritable."""
         assert self._kernel32 is not None
-        import msvcrt  # type: ignore[import-not-found]
 
         sa = _SECURITY_ATTRIBUTES()
         sa.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
         sa.lpSecurityDescriptor = None
-        sa.bInheritHandle = 1
+        sa.bInheritHandle = 0  # Non-inheritable by default to prevent parent-side leak races
 
         read_h = ctypes.c_void_p()
         write_h = ctypes.c_void_p()
@@ -736,11 +978,33 @@ class WindowsProcessSupervisor:
                 self._kernel32.CloseHandle(write_h.value)
             raise WorkerContainmentError("Win32 CreatePipe returned null handle")
 
-        # Parent side must NOT be inherited by child
-        self._kernel32.SetHandleInformation(parent_h, HANDLE_FLAG_INHERIT, 0)
+        # Enable inheritance ONLY on child_h and fail closed if SetHandleInformation fails
+        if not self._kernel32.SetHandleInformation(
+            child_h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT
+        ):
+            self._kernel32.CloseHandle(read_h.value)
+            self._kernel32.CloseHandle(write_h.value)
+            raise WorkerContainmentError(
+                "SetHandleInformation(HANDLE_FLAG_INHERIT) failed on child pipe handle"
+            )
+
+        import msvcrt  # type: ignore[import-not-found]
+
         flags = os.O_WRONLY if child_reads else os.O_RDONLY
-        fd = msvcrt.open_osfhandle(parent_h, flags)
-        stream = os.fdopen(fd, "wb" if child_reads else "rb", buffering=0)
+        fd: Optional[int] = None
+        try:
+            fd = msvcrt.open_osfhandle(parent_h, flags)
+            stream = os.fdopen(fd, "wb" if child_reads else "rb", buffering=0)
+        except Exception as exc:
+            self._kernel32.CloseHandle(child_h)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            else:
+                self._kernel32.CloseHandle(parent_h)
+            raise WorkerContainmentError(f"Failed to wrap parent pipe handle: {exc}") from exc
         return int(parent_h), int(child_h), stream
 
     def spawn(
@@ -755,8 +1019,58 @@ class WindowsProcessSupervisor:
                 "WindowsProcessSupervisor requires Win32 kernel32"
             )
 
-        # 1. Create and configure Job Object with KILL_ON_JOB_CLOSE first
-        job_handle = _create_configured_job_object(self._kernel32)
+        # 1. Validate restricted environment, neutral CWD, and create Job Object
+        require_core = sys.platform == "win32" or self._base_env is not None
+        pkg_root = Path(__file__).resolve().parents[2]
+        venv_site = Path(sys.prefix) / "Lib" / "site-packages"
+        allowed_pp_roots = [p for p in (pkg_root, venv_site) if p.exists()]
+        filtered_env = build_restricted_windows_env(
+            self._base_env,
+            require_core_vars=require_core,
+            allowed_pythonpath_roots=allowed_pp_roots if self._is_real_kernel32 else (),
+        )
+        effective_cmd = list(cmd)
+        if (
+            sys.platform == "win32"
+            and self.restrict_child_processes
+            and effective_cmd
+            and effective_cmd[0] == sys.executable
+        ):
+            base_exe = getattr(sys, "_base_executable", None)
+            if base_exe and base_exe != sys.executable and Path(base_exe).exists():
+                effective_cmd[0] = base_exe
+                extra_pp = [str(p) for p in (pkg_root, venv_site) if p.is_dir()]
+                if extra_pp:
+                    cur_pp = filtered_env.get("PYTHONPATH", "")
+                    merged_pp = os.pathsep.join([*extra_pp, *([cur_pp] if cur_pp else [])])
+                    filtered_env["PYTHONPATH"] = validate_pythonpath_entries(
+                        merged_pp, allowed_roots=allowed_pp_roots
+                    )
+
+        app_name: Optional[str] = None
+        if effective_cmd:
+            exe0 = effective_cmd[0]
+            if Path(exe0).is_absolute():
+                app_name = exe0
+            elif self._is_real_kernel32:
+                resolved_exe = shutil.which(exe0, path=filtered_env.get("PATH"))
+                if not resolved_exe:
+                    raise WorkerContainmentError(
+                        f"Could not resolve absolute executable path for worker: {exe0!r}"
+                    )
+                app_name = resolved_exe
+
+        env_block = _encode_windows_env_block(filtered_env) if filtered_env else None
+        worker_cwd = resolve_neutral_working_dir(
+            self.neutral_cwd,
+            env=self._base_env,
+            require_system_root=self._is_real_kernel32 or (self._base_env is not None and sys.platform == "win32"),
+        )
+
+        job_handle = _create_configured_job_object(
+            self._kernel32,
+            active_process_limit=self.active_process_limit,
+        )
         if job_handle is None and self.require_tree_containment:
             raise WorkerContainmentError(
                 "Failed to create/configure Win32 Job Object (fail-closed)"
@@ -768,41 +1082,120 @@ class WindowsProcessSupervisor:
         stderr_stream: Optional[IO[bytes]] = None
         proc_handle: Optional[int] = None
         thread_handle: Optional[int] = None
+        attr_buf: Optional[ctypes.Array] = None
+        attr_initialized = False
 
         try:
-            _, child_in, stdin_stream = self._create_inheritable_pipe(child_reads=True)
-            child_handles.append(child_in)
-            _, child_out, stdout_stream = self._create_inheritable_pipe(child_reads=False)
-            child_handles.append(child_out)
-            _, child_err, stderr_stream = self._create_inheritable_pipe(child_reads=False)
-            child_handles.append(child_err)
+            with _WINDOWS_SPAWN_LOCK:
+                _, child_in, stdin_stream = self._create_inheritable_pipe(child_reads=True)
+                child_handles.append(child_in)
+                _, child_out, stdout_stream = self._create_inheritable_pipe(child_reads=False)
+                child_handles.append(child_out)
+                _, child_err, stderr_stream = self._create_inheritable_pipe(child_reads=False)
+                child_handles.append(child_err)
 
-            si = _STARTUPINFOW()
-            si.cb = ctypes.sizeof(_STARTUPINFOW)
-            si.dwFlags = STARTF_USESTDHANDLES
-            si.hStdInput = child_in
-            si.hStdOutput = child_out
-            si.hStdError = child_err
+                has_attr_api = (
+                    getattr(self._kernel32, "InitializeProcThreadAttributeList", None) is not None
+                    and getattr(self._kernel32, "UpdateProcThreadAttribute", None) is not None
+                    and getattr(self._kernel32, "DeleteProcThreadAttributeList", None) is not None
+                )
+                if self._is_real_kernel32 and not has_attr_api:
+                    raise WorkerContainmentError(
+                        "ProcThreadAttributeList APIs unavailable on Windows (fail-closed)"
+                    )
 
-            pi = _PROCESS_INFORMATION()
-            cmdline = subprocess.list2cmdline(list(cmd))
-            flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-            ok = self._kernel32.CreateProcessW(
-                None,
-                cmdline,
-                None,
-                None,
-                1,  # bInheritHandles=True
-                flags,
-                None,
-                None,
-                ctypes.byref(si),
-                ctypes.byref(pi),
-            )
-            # Parent closes child pipe endpoints immediately after CreateProcessW
-            for ch in child_handles:
-                self._kernel32.CloseHandle(ch)
-            child_handles.clear()
+                pi = _PROCESS_INFORMATION()
+                cmdline = subprocess.list2cmdline(effective_cmd)
+                cmdline_buf = ctypes.create_unicode_buffer(cmdline)
+                console_flag = DETACHED_PROCESS if self.restrict_child_processes else CREATE_NO_WINDOW
+                flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | console_flag
+                if env_block is not None:
+                    flags |= CREATE_UNICODE_ENVIRONMENT
+
+                if has_attr_api:
+                    attr_count = 2 if self.restrict_child_processes else 1
+                    attr_size = ctypes.c_size_t(0)
+                    self._kernel32.InitializeProcThreadAttributeList(
+                        None, attr_count, 0, ctypes.byref(attr_size)
+                    )
+                    if attr_size.value == 0:
+                        raise WorkerContainmentError("InitializeProcThreadAttributeList returned 0 size")
+                    attr_buf = ctypes.create_string_buffer(attr_size.value)
+                    if not self._kernel32.InitializeProcThreadAttributeList(
+                        attr_buf, attr_count, 0, ctypes.byref(attr_size)
+                    ):
+                        raise WorkerContainmentError("InitializeProcThreadAttributeList failed")
+                    attr_initialized = True
+
+                    handle_arr = (ctypes.c_void_p * 3)(child_in, child_out, child_err)
+                    if not self._kernel32.UpdateProcThreadAttribute(
+                        attr_buf,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                        ctypes.byref(handle_arr),
+                        ctypes.sizeof(handle_arr),
+                        None,
+                        None,
+                    ):
+                        raise WorkerContainmentError(
+                            "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_HANDLE_LIST) failed"
+                        )
+
+                    child_policy_val = ctypes.c_uint32(PROCESS_CREATION_CHILD_PROCESS_RESTRICTED)
+                    if self.restrict_child_processes:
+                        if not self._kernel32.UpdateProcThreadAttribute(
+                            attr_buf,
+                            0,
+                            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                            ctypes.byref(child_policy_val),
+                            ctypes.sizeof(child_policy_val),
+                            None,
+                            None,
+                        ):
+                            raise WorkerContainmentError(
+                                "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY) failed"
+                            )
+
+                    si_ex = _STARTUPINFOEXW()
+                    si_ex.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
+                    si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+                    si_ex.StartupInfo.hStdInput = child_in
+                    si_ex.StartupInfo.hStdOutput = child_out
+                    si_ex.StartupInfo.hStdError = child_err
+                    si_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+                    flags |= EXTENDED_STARTUPINFO_PRESENT
+                    si_ref = ctypes.byref(si_ex)
+                else:
+                    si = _STARTUPINFOW()
+                    si.cb = ctypes.sizeof(_STARTUPINFOW)
+                    si.dwFlags = STARTF_USESTDHANDLES
+                    si.hStdInput = child_in
+                    si.hStdOutput = child_out
+                    si.hStdError = child_err
+                    si_ref = ctypes.byref(si)
+
+                try:
+                    ok = self._kernel32.CreateProcessW(
+                        app_name,
+                        cmdline_buf,
+                        None,
+                        None,
+                        1,  # bInheritHandles=True (filtered by PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+                        flags,
+                        env_block,
+                        worker_cwd,
+                        si_ref,
+                        ctypes.byref(pi),
+                    )
+                finally:
+                    if attr_initialized and attr_buf is not None:
+                        self._kernel32.DeleteProcThreadAttributeList(attr_buf)
+                        attr_initialized = False
+
+                # Parent closes child pipe endpoints immediately after CreateProcessW
+                for ch in child_handles:
+                    self._kernel32.CloseHandle(ch)
+                child_handles.clear()
 
             if not ok:
                 raise WorkerContainmentError("Win32 CreateProcessW failed")
@@ -864,10 +1257,15 @@ class WindowsProcessSupervisor:
 
 
 def get_default_process_supervisor(
-    *, require_tree_containment: bool = True
+    *,
+    require_tree_containment: bool = True,
+    active_process_limit: Optional[int] = None,
+    restrict_child_processes: bool = False,
 ) -> ProcessSupervisorPort:
     if sys.platform == "win32":
         return WindowsProcessSupervisor(
-            require_tree_containment=require_tree_containment
+            require_tree_containment=require_tree_containment,
+            active_process_limit=active_process_limit,
+            restrict_child_processes=restrict_child_processes,
         )
     return PosixProcessSupervisor()

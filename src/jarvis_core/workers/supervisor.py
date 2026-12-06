@@ -128,17 +128,28 @@ class SupervisedWorkerExecutor:
         ambiguous_target: bool = False,
         target_resolver: Optional[Callable[[TargetIdentity], TargetIdentity]] = None,
         preflight_ui_resolution: Optional[bool] = None,
+        restrict_child_processes: Optional[bool] = None,
+        active_process_limit: Optional[int] = None,
     ) -> None:
         self._worker_cmd = (
             list(worker_cmd)
             if worker_cmd is not None
             else [sys.executable, "-m", "jarvis_core.workers.fake_worker"]
         )
+        is_ui_worker = any("windows_ui_worker" in str(part) for part in self._worker_cmd)
+        eff_restrict_child = (
+            is_ui_worker if restrict_child_processes is None else restrict_child_processes
+        )
+        eff_active_limit = (
+            1 if (active_process_limit is None and eff_restrict_child) else active_process_limit
+        )
         self._require_tree_containment = require_tree_containment
         self._supervisor: ProcessSupervisorPort = (
             supervisor
             or get_default_process_supervisor(
-                require_tree_containment=require_tree_containment
+                require_tree_containment=require_tree_containment,
+                active_process_limit=eff_active_limit,
+                restrict_child_processes=eff_restrict_child,
             )
         )
         self._lock = threading.Lock()
