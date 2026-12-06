@@ -34,6 +34,12 @@ INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_CONTROL = 0x11
+VK_SHIFT = 0x10
+VK_BACK = 0x08
+VK_RETURN = 0x0D
+VK_SPACE = 0x20
+VK_END = 0x23
+VK_A = 0x41
 VK_S = 0x53
 
 UIA_INVOKE_PATTERN_ID = 10000
@@ -316,17 +322,12 @@ class _Win32NotepadDriver:
             )
         self._verify_foreground(hwnd, stage=stage)
 
-    def _send_ctrl_s(self, hwnd: int, *, stage: str) -> None:
+    def _send_ctrl_a(self, hwnd: int, *, stage: str) -> None:
         self._verify_foreground(hwnd, stage=stage)
-        seq = [
-            _INPUT(type=INPUT_KEYBOARD),
-            _INPUT(type=INPUT_KEYBOARD),
-            _INPUT(type=INPUT_KEYBOARD),
-            _INPUT(type=INPUT_KEYBOARD),
-        ]
+        seq = [_INPUT(type=INPUT_KEYBOARD) for _ in range(4)]
         seq[0].union.ki = _KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
-        seq[1].union.ki = _KEYBDINPUT(wVk=VK_S, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
-        seq[2].union.ki = _KEYBDINPUT(wVk=VK_S, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        seq[1].union.ki = _KEYBDINPUT(wVk=VK_A, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        seq[2].union.ki = _KEYBDINPUT(wVk=VK_A, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
         seq[3].union.ki = _KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
         arr = (_INPUT * 4)(*seq)
         sent = int(self._user32.SendInput(4, arr, ctypes.sizeof(_INPUT)))
@@ -334,7 +335,25 @@ class _Win32NotepadDriver:
             raise NotepadMutationError(
                 stage=stage,
                 code="send_input_incomplete",
-                message=f"SendInput(Ctrl+S) sent {sent}/4 events",
+                message=f"SendInput(Ctrl+A) sent {sent}/4 events",
+            )
+
+    def _send_ctrl_shift_s(self, hwnd: int, *, stage: str) -> None:
+        self._verify_foreground(hwnd, stage=stage)
+        seq = [_INPUT(type=INPUT_KEYBOARD) for _ in range(6)]
+        seq[0].union.ki = _KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        seq[1].union.ki = _KEYBDINPUT(wVk=VK_SHIFT, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        seq[2].union.ki = _KEYBDINPUT(wVk=VK_S, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        seq[3].union.ki = _KEYBDINPUT(wVk=VK_S, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        seq[4].union.ki = _KEYBDINPUT(wVk=VK_SHIFT, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        seq[5].union.ki = _KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        arr = (_INPUT * 6)(*seq)
+        sent = int(self._user32.SendInput(6, arr, ctypes.sizeof(_INPUT)))
+        if sent != 6:
+            raise NotepadMutationError(
+                stage=stage,
+                code="send_input_incomplete",
+                message=f"SendInput(Ctrl+Shift+S) sent {sent}/6 events",
             )
 
     def _find_elements_bfs(
@@ -575,7 +594,7 @@ class _Win32NotepadDriver:
         self, hwnd: int, output_path: Path, *, timeout_s: float
     ) -> None:
         self._focus_hwnd(hwnd, stage="save_dialog")
-        self._send_ctrl_s(hwnd, stage="save_dialog")
+        self._send_ctrl_shift_s(hwnd, stage="save_dialog")
 
         with self._uia._com_session() as uia_ptr:
             deadline = time.monotonic() + max(0.5, timeout_s)
@@ -599,7 +618,6 @@ class _Win32NotepadDriver:
                     try:
                         elems = self._find_elements_bfs(uia_ptr, root_val, max_nodes=600)
                         try:
-                            # If inspecting owner hwnd, look for child Save dialog; if dlg_hwnd, search it directly
                             if dlg_hwnd is not None:
                                 dlg_root = root_val
                             else:
@@ -625,27 +643,36 @@ class _Win32NotepadDriver:
                                         if e[1] == UIA_EDIT_CONTROL_TYPE
                                         and (
                                             "file name" in e[2].lower()
-                                            or e[3] in ("1001", "FileNameControlHost")
+                                            or e[3] == "1001"
                                         )
                                     ]
-                                    if not edit_boxes:
-                                        edit_boxes = [
-                                            e for e in dlg_elems if e[1] == UIA_EDIT_CONTROL_TYPE
-                                        ]
                                     save_btns = [
                                         e
                                         for e in dlg_elems
                                         if e[1] == UIA_BUTTON_CONTROL_TYPE
-                                        and e[2].strip().lower() == "save"
+                                        and (e[3] == "1" or e[2].strip().lower() == "save")
                                     ]
-                                    if edit_boxes and save_btns:
+                                    if len(edit_boxes) == 1 and len(save_btns) >= 1:
+                                        edit_ptr = edit_boxes[0][0]
                                         if not self._try_set_value_pattern(
-                                            edit_boxes[0][0], str(output_path)
+                                            edit_ptr, str(output_path)
                                         ):
                                             raise NotepadMutationError(
                                                 stage="save_dialog",
                                                 code="filename_pattern_unsupported",
                                                 message="Save dialog filename Edit does not support ValuePattern",
+                                            )
+                                        _, cur_val = self._uia._read_patterns_and_text(
+                                            edit_ptr, is_password=False
+                                        )
+                                        if cur_val != str(output_path):
+                                            raise NotepadMutationError(
+                                                stage="save_dialog",
+                                                code="filename_verification_failed",
+                                                message=(
+                                                    f"Filename field mismatch: expected {str(output_path)!r}, "
+                                                    f"got {cur_val!r}"
+                                                ),
                                             )
                                         if os.path.lexists(output_path):
                                             raise NotepadMutationError(
@@ -654,12 +681,41 @@ class _Win32NotepadDriver:
                                                 message="Destination path appeared before Save invocation",
                                                 category=FailureCategory.POLICY_DENIAL,
                                             )
-                                        if not self._try_invoke_pattern(save_btns[0][0]):
-                                            raise NotepadMutationError(
-                                                stage="save_commit",
-                                                code="save_invoke_failed",
-                                                message="Failed to invoke Save button pattern",
+                                        input_hwnd = dlg_hwnd if dlg_hwnd is not None else hwnd
+                                        self._focus_hwnd(input_hwnd, stage="save_commit")
+                                        self._com_vtable_call(edit_ptr, 3, ctypes.c_int32, ())  # SetFocus
+                                        # Trigger EN_CHANGE/CBN_EDITCHANGE on #32770 Edit 1001 without SHAutoComplete splitting '\'
+                                        nudge_vks = (VK_END, VK_SPACE, VK_BACK)
+                                        nudge_seq = [_INPUT(type=INPUT_KEYBOARD) for _ in range(len(nudge_vks) * 2)]
+                                        for i, vk in enumerate(nudge_vks):
+                                            nudge_seq[i * 2].union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+                                            nudge_seq[i * 2 + 1].union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+                                        nudge_arr = (_INPUT * len(nudge_seq))(*nudge_seq)
+                                        self._user32.SendInput(len(nudge_seq), nudge_arr, ctypes.sizeof(_INPUT))
+                                        nudge_deadline = time.monotonic() + 0.5
+                                        cur_after = None
+                                        while time.monotonic() < nudge_deadline:
+                                            _, cur_after = self._uia._read_patterns_and_text(
+                                                edit_ptr, is_password=False
                                             )
+                                            if cur_after == str(output_path):
+                                                break
+                                            time.sleep(0.02)
+                                        if cur_after != str(output_path):
+                                            raise NotepadMutationError(
+                                                stage="save_dialog",
+                                                code="filename_verification_failed",
+                                                message=(
+                                                    f"Filename field changed after EN_CHANGE nudge: "
+                                                    f"expected {str(output_path)!r}, got {cur_after!r}"
+                                                ),
+                                            )
+                                        # Send Return on the focused filename Edit so #32770 commits the verified path
+                                        ret_seq = [_INPUT(type=INPUT_KEYBOARD) for _ in range(2)]
+                                        ret_seq[0].union.ki = _KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+                                        ret_seq[1].union.ki = _KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+                                        arr = (_INPUT * 2)(*ret_seq)
+                                        self._user32.SendInput(2, arr, ctypes.sizeof(_INPUT))
                                         saved_invoked = True
                                         break
                                 finally:
@@ -675,33 +731,110 @@ class _Win32NotepadDriver:
                         self._com_release(root_val)
                 time.sleep(0.05)
 
-        if not saved_invoked:
-            raise NotepadMutationError(
-                stage="save_dialog",
-                code="save_dialog_timeout",
-                message="Timed out waiting for Notepad Save dialog",
-            )
+            if not saved_invoked:
+                raise NotepadMutationError(
+                    stage="save_dialog",
+                    code="save_dialog_timeout",
+                    message="Timed out waiting for Notepad Save dialog",
+                )
 
-        # Wait boundedly for output_path to exist and stabilize
-        file_deadline = time.monotonic() + min(3.0, timeout_s)
-        while time.monotonic() < file_deadline:
-            if output_path.exists() and output_path.stat().st_size > 0:
-                return
-            time.sleep(0.05)
+            # Wait boundedly for output_path; reject any overwrite confirmation dialog (never click Yes)
+            file_deadline = time.monotonic() + min(4.0, timeout_s)
+            while time.monotonic() < file_deadline:
+                conf_hwnd = self._find_save_dialog_hwnd(hwnd)
+                if conf_hwnd is not None:
+                    c_ptr = ctypes.c_void_p()
+                    hr_c = int(
+                        self._com_vtable_call(
+                            uia_ptr,
+                            6,
+                            ctypes.c_int32,
+                            (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)),
+                            conf_hwnd,
+                            ctypes.byref(c_ptr),
+                        )
+                    )
+                    if hr_c >= 0 and c_ptr.value:
+                        c_elems = self._find_elements_bfs(uia_ptr, int(c_ptr.value), max_nodes=80)
+                        try:
+                            title = c_elems[0][2].lower() if c_elems else ""
+                            if "confirm save as" in title or "already exists" in " ".join(
+                                e[2].lower() for e in c_elems
+                            ):
+                                no_btns = [
+                                    e
+                                    for e in c_elems
+                                    if e[1] == UIA_BUTTON_CONTROL_TYPE
+                                    and e[2].strip().lower() in ("no", "cancel")
+                                ]
+                                if no_btns:
+                                    self._try_invoke_pattern(no_btns[0][0])
+                                raise NotepadMutationError(
+                                    stage="save_commit",
+                                    code="overwrite_confirmation_rejected",
+                                    message="Save triggered overwrite confirmation; cancelled without overwriting",
+                                    category=FailureCategory.POLICY_DENIAL,
+                                )
+                        finally:
+                            for ce in c_elems:
+                                self._com_release(ce[0])
+                if output_path.exists() and output_path.stat().st_size > 0:
+                    return
+                time.sleep(0.05)
         raise NotepadMutationError(
             stage="save_commit",
             code="output_file_not_created",
             message=f"Save completed without creating non-empty file at {output_path}",
         )
 
+    def _dismiss_unsaved_prompt(self, hwnd: int) -> None:
+        """Click 'Don't save' only on the test-created HWND's close prompt on failure paths."""
+        with self._uia._com_session() as uia_ptr:
+            for target_h in (self._find_save_dialog_hwnd(hwnd), hwnd):
+                if target_h is None:
+                    continue
+                wp = ctypes.c_void_p()
+                hr = int(
+                    self._com_vtable_call(
+                        uia_ptr,
+                        6,
+                        ctypes.c_int32,
+                        (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)),
+                        target_h,
+                        ctypes.byref(wp),
+                    )
+                )
+                if hr >= 0 and wp.value:
+                    elems = self._find_elements_bfs(uia_ptr, int(wp.value), max_nodes=120)
+                    try:
+                        dont_save = [
+                            e
+                            for e in elems
+                            if e[1] == UIA_BUTTON_CONTROL_TYPE
+                            and e[2].strip().lower() in ("don't save", "dont save", "cancel")
+                        ]
+                        if dont_save:
+                            self._try_invoke_pattern(dont_save[0][0])
+                            return
+                    finally:
+                        for e in elems:
+                            self._com_release(e[0])
+
     def close_window(self, hwnd: int, *, timeout_s: float) -> bool:
         if not self._user32.IsWindow(hwnd):
             return True
         self._user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         deadline = time.monotonic() + max(0.2, timeout_s)
+        dismissed = False
         while time.monotonic() < deadline:
             if not self._user32.IsWindow(hwnd):
                 return True
+            if not dismissed and time.monotonic() + (timeout_s - 0.35) < deadline:
+                dismissed = True
+                try:
+                    self._dismiss_unsaved_prompt(hwnd)
+                except Exception:
+                    pass
             time.sleep(0.05)
         return not bool(self._user32.IsWindow(hwnd))
 

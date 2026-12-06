@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -436,7 +437,7 @@ class TestWindowsNotepadMutationNative(unittest.TestCase):
             preexisting.write_text("DO_NOT_TOUCH", encoding="utf-8")
             pre_mtime = preexisting.stat().st_mtime_ns
 
-            target_file = out_dir / "jarvis_p3_proof.txt"
+            target_file = out_dir / f"jarvis_p3_{uuid.uuid4().hex[:12]}.txt"
             payload_text = "Jarvis Core P3 controlled Notepad proof"
             expected_sha = f"sha256:{hashlib.sha256(payload_text.encode('utf-8')).hexdigest()}"
 
@@ -512,7 +513,11 @@ class TestWindowsNotepadMutationNative(unittest.TestCase):
                 )
                 assert dec is not None
                 act_res, att_res = coord.execute_action(task=t, action=act, decision=dec)
-                self.assertEqual(act_res.state, ActionState.VERIFIED)
+                self.assertEqual(
+                    act_res.state,
+                    ActionState.VERIFIED,
+                    msg=f"failure={att_res.failure}",
+                )
                 self.assertEqual(att_res.state, AttemptState.REPORTED_SUCCESS)
 
                 # Independent verification on disk
