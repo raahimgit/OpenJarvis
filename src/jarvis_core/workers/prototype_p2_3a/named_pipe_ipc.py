@@ -10,7 +10,7 @@ import struct
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 PIPE_PROTOCOL_VERSION = "1.0"
 MAX_PIPE_MESSAGE_BYTES = 1_048_576  # 1 MiB hard bound
@@ -45,9 +45,33 @@ TOKEN_USER_CLASS = 1
 TOKEN_INTEGRITY_LEVEL_CLASS = 25
 SE_KERNEL_OBJECT = 6
 OWNER_SECURITY_INFORMATION = 0x00000001
+DACL_SECURITY_INFORMATION = 0x00000004
+STILL_ACTIVE = 259
 
 _SID_RE = re.compile(r"^S-1-\d+(?:-\d+)+$")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+# C5: principals that must never receive access through a broker pipe DACL.
+# These are the canonical SID strings; the SDDL aliases are checked separately.
+_BROAD_PRINCIPAL_SIDS = frozenset(
+    {
+        "S-1-1-0",        # Everyone
+        "S-1-5-11",       # Authenticated Users
+        "S-1-5-32-545",   # BUILTIN\Users
+        "S-1-5-32-546",   # BUILTIN\Guests
+        "S-1-5-7",        # Anonymous
+        "S-1-5-4",        # INTERACTIVE
+    }
+)
+_BROAD_PRINCIPAL_SDDL_ALIASES = ("WD", "AU", "BU", "BG", "AN", "AC")
+
+
+def _last_error() -> int:
+    """Return the last Win32 error, tolerating non-Windows hosts for unit tests."""
+    getter = getattr(ctypes, "get_last_error", None)
+    if getter is None:
+        return 0
+    return int(getter())
 
 
 class NamedPipeSecurityError(RuntimeError):
@@ -114,6 +138,11 @@ def build_session_pipe_name(session_id: int, suffix: str = "default") -> str:
 def build_pipe_sddl(server_sid: str, allowed_client_sid: str) -> str:
     if not _SID_RE.match(server_sid) or not _SID_RE.match(allowed_client_sid):
         raise NamedPipeSecurityError("Invalid SID format for pipe SDDL")
+    for sid in (server_sid, allowed_client_sid):
+        if sid in _BROAD_PRINCIPAL_SIDS:
+            raise NamedPipeSecurityError(
+                f"Refusing broad principal SID in pipe DACL: {sid}"
+            )
     if server_sid == allowed_client_sid:
         return f"D:P(A;;GA;;;{server_sid})"
     return f"D:P(A;;GA;;;{server_sid})(A;;GRGW;;;{allowed_client_sid})"
@@ -224,6 +253,10 @@ def _win32_apis() -> Tuple[Any, Any]:
     k32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
     k32.GetNamedPipeClientSessionId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)]
     k32.GetNamedPipeClientSessionId.restype = wintypes.BOOL
+    k32.GetNamedPipeServerProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)]
+    k32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = ctypes.c_void_p
     k32.QueryFullProcessImageNameW.argtypes = [
@@ -257,6 +290,14 @@ def _win32_apis() -> Tuple[Any, Any]:
     a32.GetTokenInformation.restype = wintypes.BOOL
     a32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     a32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    a32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    a32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
     a32.GetSecurityInfo.argtypes = [
         ctypes.c_void_p,
         wintypes.DWORD,
@@ -274,7 +315,7 @@ def _win32_apis() -> Tuple[Any, Any]:
 def _sid_ptr_to_str(k32: Any, a32: Any, sid_ptr: int) -> str:
     str_ptr = ctypes.c_void_p()
     if not a32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_ptr)):
-        raise NamedPipeSecurityError("ConvertSidToStringSidW failed", winerr=ctypes.get_last_error())
+        raise NamedPipeSecurityError("ConvertSidToStringSidW failed", winerr=_last_error())
     try:
         return ctypes.wstring_at(str_ptr.value)
     finally:
@@ -282,11 +323,19 @@ def _sid_ptr_to_str(k32: Any, a32: Any, sid_ptr: int) -> str:
             k32.LocalFree(str_ptr.value)
 
 
-def _inspect_process_identity(k32: Any, a32: Any, proc_handle: int, pid: int, session_id: int) -> PipeClientIdentity:
+def _inspect_process_identity(
+    k32: Any,
+    a32: Any,
+    proc_handle: int,
+    pid: int,
+    session_id: int,
+    *,
+    require_integrity: bool = True,
+) -> PipeClientIdentity:
     tok = ctypes.c_void_p()
     if not a32.OpenProcessToken(proc_handle, TOKEN_QUERY, ctypes.byref(tok)):
         raise NamedPipeSecurityError(
-            f"OpenProcessToken failed for pid={pid}", winerr=ctypes.get_last_error()
+            f"OpenProcessToken failed for pid={pid}", winerr=_last_error()
         )
     try:
         # 1. TokenUser
@@ -294,27 +343,29 @@ def _inspect_process_identity(k32: Any, a32: Any, proc_handle: int, pid: int, se
         a32.GetTokenInformation(tok.value, TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
         buf_u = ctypes.create_string_buffer(needed.value)
         if not a32.GetTokenInformation(tok.value, TOKEN_USER_CLASS, buf_u, needed.value, ctypes.byref(needed)):
-            raise NamedPipeSecurityError("GetTokenInformation(TokenUser) failed", winerr=ctypes.get_last_error())
+            raise NamedPipeSecurityError("GetTokenInformation(TokenUser) failed", winerr=_last_error())
         sa_u = _SID_AND_ATTRIBUTES.from_buffer(buf_u, 0)
         user_sid = _sid_ptr_to_str(k32, a32, sa_u.Sid)
 
-        # 2. TokenIntegrityLevel
-        needed_il = wintypes.DWORD(0)
-        a32.GetTokenInformation(tok.value, TOKEN_INTEGRITY_LEVEL_CLASS, None, 0, ctypes.byref(needed_il))
-        buf_il = ctypes.create_string_buffer(needed_il.value)
-        if not a32.GetTokenInformation(
-            tok.value, TOKEN_INTEGRITY_LEVEL_CLASS, buf_il, needed_il.value, ctypes.byref(needed_il)
-        ):
-            raise NamedPipeSecurityError("GetTokenInformation(IL) failed", winerr=ctypes.get_last_error())
-        sa_il = _SID_AND_ATTRIBUTES.from_buffer(buf_il, 0)
-        il_str = _sid_ptr_to_str(k32, a32, sa_il.Sid)
-        il_rid = int(il_str.rsplit("-", 1)[-1])
+        # 2. TokenIntegrityLevel (optional for server-identity verification)
+        il_rid = 0
+        if require_integrity:
+            needed_il = wintypes.DWORD(0)
+            a32.GetTokenInformation(tok.value, TOKEN_INTEGRITY_LEVEL_CLASS, None, 0, ctypes.byref(needed_il))
+            buf_il = ctypes.create_string_buffer(needed_il.value)
+            if not a32.GetTokenInformation(
+                tok.value, TOKEN_INTEGRITY_LEVEL_CLASS, buf_il, needed_il.value, ctypes.byref(needed_il)
+            ):
+                raise NamedPipeSecurityError("GetTokenInformation(IL) failed", winerr=_last_error())
+            sa_il = _SID_AND_ATTRIBUTES.from_buffer(buf_il, 0)
+            il_str = _sid_ptr_to_str(k32, a32, sa_il.Sid)
+            il_rid = int(il_str.rsplit("-", 1)[-1])
 
         # 3. Process image path
         img_len = wintypes.DWORD(1024)
         img_buf = ctypes.create_unicode_buffer(1024)
         if not k32.QueryFullProcessImageNameW(proc_handle, 0, img_buf, ctypes.byref(img_len)):
-            raise NamedPipeSecurityError("QueryFullProcessImageNameW failed", winerr=ctypes.get_last_error())
+            raise NamedPipeSecurityError("QueryFullProcessImageNameW failed", winerr=_last_error())
 
         return PipeClientIdentity(
             pid=pid,
@@ -335,12 +386,131 @@ def current_process_identity() -> PipeClientIdentity:
     return _inspect_process_identity(k32, a32, int(k32.GetCurrentProcess()), pid, int(sid.value))
 
 
+class _Missing:
+    """Sentinel used to make client identity arguments genuinely mandatory."""
+
+    __slots__ = ()
+
+
+_MISSING = _Missing()
+
+
+def _validate_expected_server_sid(sid: Any) -> str:
+    if sid is _MISSING or sid is None:
+        raise NamedPipeSecurityError(
+            "expected_server_sid is required; refusing to connect without server identity verification"
+        )
+    if not isinstance(sid, str) or not sid.strip():
+        raise NamedPipeSecurityError("expected_server_sid must be a non-empty SID string")
+    if not _SID_RE.match(sid):
+        raise NamedPipeSecurityError(f"Malformed expected_server_sid: {sid!r}")
+    if sid in _BROAD_PRINCIPAL_SIDS:
+        raise NamedPipeSecurityError(
+            f"Refusing broad principal as expected_server_sid: {sid}"
+        )
+    return sid
+
+
+def _security_descriptor_to_sddl(k32: Any, a32: Any, sd_ptr: int) -> str:
+    sddl_ptr = ctypes.c_void_p()
+    sddl_len = wintypes.DWORD(0)
+    if not a32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd_ptr,
+        1,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        ctypes.byref(sddl_ptr),
+        ctypes.byref(sddl_len),
+    ):
+        raise NamedPipeSecurityError(
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW failed",
+            winerr=_last_error(),
+        )
+    try:
+        return ctypes.wstring_at(sddl_ptr.value)
+    finally:
+        if sddl_ptr.value:
+            k32.LocalFree(sddl_ptr.value)
+
+
+def _sddl_broad_principal(sddl: str) -> Optional[str]:
+    """Return the first broad trustee found in an SDDL DACL, else ``None``."""
+    for alias in _BROAD_PRINCIPAL_SDDL_ALIASES:
+        if f";;;{alias})" in sddl:
+            return alias
+    for sid in _BROAD_PRINCIPAL_SIDS:
+        if f";;;{sid})" in sddl:
+            return sid
+    return None
+
+
+def _verify_server_process_identity(
+    k32: Any,
+    a32: Any,
+    pipe_handle: int,
+    expected_sid: str,
+    expected_exe: Optional[str],
+) -> PipeClientIdentity:
+    """Verify the pipe server's live process token and image, failing closed."""
+    pid = wintypes.ULONG(0)
+    if not k32.GetNamedPipeServerProcessId(pipe_handle, ctypes.byref(pid)):
+        raise NamedPipeSecurityError(
+            "GetNamedPipeServerProcessId failed", winerr=_last_error()
+        )
+    if int(pid.value) == 0:
+        raise NamedPipeSecurityError("GetNamedPipeServerProcessId returned pid=0")
+
+    proc_h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid.value))
+    if not proc_h:
+        raise NamedPipeSecurityError(
+            f"OpenProcess failed for server pid={pid.value}",
+            winerr=_last_error(),
+        )
+    try:
+        exit_code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(proc_h, ctypes.byref(exit_code)):
+            raise NamedPipeSecurityError(
+                "GetExitCodeProcess(server) failed", winerr=_last_error()
+            )
+        if exit_code.value != STILL_ACTIVE:
+            raise NamedPipeSecurityError("Server process terminated during verification")
+        ident = _inspect_process_identity(
+            k32, a32, int(proc_h), int(pid.value), 0, require_integrity=False
+        )
+        if ident.user_sid != expected_sid:
+            raise NamedPipeSecurityError(
+                f"Server process SID mismatch: {ident.user_sid} != {expected_sid}"
+            )
+        if expected_exe is not None:
+            if os.path.normcase(os.path.abspath(ident.image_path)) != os.path.normcase(
+                os.path.abspath(expected_exe)
+            ):
+                raise NamedPipeSecurityError(
+                    f"Server process image mismatch: {ident.image_path!r} != {expected_exe!r}"
+                )
+        # Re-check the pipe's server PID to narrow the PID-reuse TOCTOU window:
+        # if the original server exited and its PID was recycled during the
+        # token/image inspection above, fail closed rather than trust a
+        # different process that happens to satisfy the expected identity.
+        pid_again = wintypes.ULONG(0)
+        if not k32.GetNamedPipeServerProcessId(pipe_handle, ctypes.byref(pid_again)):
+            raise NamedPipeSecurityError(
+                "GetNamedPipeServerProcessId re-check failed", winerr=_last_error()
+            )
+        if int(pid_again.value) != int(pid.value):
+            raise NamedPipeSecurityError(
+                "Server process changed during identity verification"
+            )
+        return ident
+    finally:
+        k32.CloseHandle(proc_h)
+
+
 def _overlapped_read_exact(k32: Any, pipe_h: int, nbytes: int, timeout_ms: int) -> bytes:
     out = bytearray()
     while len(out) < nbytes:
         ev = k32.CreateEventW(None, True, False, None)
         if not ev:
-            raise NamedPipeSecurityError("CreateEventW failed", winerr=ctypes.get_last_error())
+            raise NamedPipeSecurityError("CreateEventW failed", winerr=_last_error())
         try:
             ov = _OVERLAPPED(hEvent=ev)
             chunk_len = nbytes - len(out)
@@ -348,7 +518,7 @@ def _overlapped_read_exact(k32: Any, pipe_h: int, nbytes: int, timeout_ms: int) 
             got = wintypes.DWORD(0)
             ctypes.set_last_error(0)
             ok = k32.ReadFile(pipe_h, buf, chunk_len, ctypes.byref(got), ctypes.byref(ov))
-            err = ctypes.get_last_error()
+            err = _last_error()
             if not ok:
                 if err != ERROR_IO_PENDING:
                     raise NamedPipeSecurityError(f"ReadFile failed (winerr={err})", winerr=err)
@@ -357,7 +527,7 @@ def _overlapped_read_exact(k32: Any, pipe_h: int, nbytes: int, timeout_ms: int) 
                     k32.CancelIoEx(pipe_h, ctypes.byref(ov))
                     raise NamedPipeSecurityError("Pipe read timed out", winerr=WAIT_TIMEOUT)
                 if not k32.GetOverlappedResult(pipe_h, ctypes.byref(ov), ctypes.byref(got), False):
-                    err2 = ctypes.get_last_error()
+                    err2 = _last_error()
                     raise NamedPipeSecurityError(f"GetOverlappedResult(read) failed (winerr={err2})", winerr=err2)
             if got.value == 0:
                 raise NamedPipeSecurityError("Pipe EOF before frame completed", winerr=ERROR_BROKEN_PIPE)
@@ -370,14 +540,14 @@ def _overlapped_read_exact(k32: Any, pipe_h: int, nbytes: int, timeout_ms: int) 
 def _overlapped_write_all(k32: Any, pipe_h: int, data: bytes, timeout_ms: int) -> None:
     ev = k32.CreateEventW(None, True, False, None)
     if not ev:
-        raise NamedPipeSecurityError("CreateEventW failed", winerr=ctypes.get_last_error())
+        raise NamedPipeSecurityError("CreateEventW failed", winerr=_last_error())
     try:
         ov = _OVERLAPPED(hEvent=ev)
         written = wintypes.DWORD(0)
         buf = ctypes.create_string_buffer(data, len(data))
         ctypes.set_last_error(0)
         ok = k32.WriteFile(pipe_h, buf, len(data), ctypes.byref(written), ctypes.byref(ov))
-        err = ctypes.get_last_error()
+        err = _last_error()
         if not ok:
             if err != ERROR_IO_PENDING:
                 raise NamedPipeSecurityError(f"WriteFile failed (winerr={err})", winerr=err)
@@ -386,7 +556,7 @@ def _overlapped_write_all(k32: Any, pipe_h: int, data: bytes, timeout_ms: int) -
                 k32.CancelIoEx(pipe_h, ctypes.byref(ov))
                 raise NamedPipeSecurityError("Pipe write timed out", winerr=WAIT_TIMEOUT)
             if not k32.GetOverlappedResult(pipe_h, ctypes.byref(ov), ctypes.byref(written), False):
-                err2 = ctypes.get_last_error()
+                err2 = _last_error()
                 raise NamedPipeSecurityError(f"GetOverlappedResult(write) failed (winerr={err2})", winerr=err2)
         if written.value != len(data):
             raise NamedPipeSecurityError("Incomplete pipe write")
@@ -426,7 +596,7 @@ class NamedPipeServer:
         if not self._a32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, 1, ctypes.byref(sd_ptr), ctypes.byref(sd_sz)
         ):
-            raise NamedPipeSecurityError("SDDL conversion failed", winerr=ctypes.get_last_error())
+            raise NamedPipeSecurityError("SDDL conversion failed", winerr=_last_error())
         try:
             sa = _SECURITY_ATTRIBUTES(
                 nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
@@ -448,7 +618,7 @@ class NamedPipeServer:
                 ctypes.byref(sa),
             )
             if not h or h == INVALID_HANDLE_VALUE:
-                err = ctypes.get_last_error()
+                err = _last_error()
                 raise NamedPipeSecurityError(f"CreateNamedPipeW failed (winerr={err})", winerr=err)
             self._handle = int(h)
         finally:
@@ -460,12 +630,12 @@ class NamedPipeServer:
         to = self.cfg.io_timeout_ms if timeout_ms is None else timeout_ms
         ev = self._k32.CreateEventW(None, True, False, None)
         if not ev:
-            raise NamedPipeSecurityError("CreateEventW failed", winerr=ctypes.get_last_error())
+            raise NamedPipeSecurityError("CreateEventW failed", winerr=_last_error())
         try:
             ov = _OVERLAPPED(hEvent=ev)
             ctypes.set_last_error(0)
             ok = self._k32.ConnectNamedPipe(self._handle, ctypes.byref(ov))
-            err = ctypes.get_last_error()
+            err = _last_error()
             if not ok and err != ERROR_PIPE_CONNECTED:
                 if err != ERROR_IO_PENDING:
                     raise NamedPipeSecurityError(f"ConnectNamedPipe failed (winerr={err})", winerr=err)
@@ -483,18 +653,18 @@ class NamedPipeServer:
         pid = wintypes.ULONG(0)
         if not self._k32.GetNamedPipeClientProcessId(self._handle, ctypes.byref(pid)):
             raise NamedPipeSecurityError(
-                "GetNamedPipeClientProcessId failed", winerr=ctypes.get_last_error()
+                "GetNamedPipeClientProcessId failed", winerr=_last_error()
             )
         sess = wintypes.ULONG(0)
         if not self._k32.GetNamedPipeClientSessionId(self._handle, ctypes.byref(sess)):
             raise NamedPipeSecurityError(
-                "GetNamedPipeClientSessionId failed", winerr=ctypes.get_last_error()
+                "GetNamedPipeClientSessionId failed", winerr=_last_error()
             )
         # Open handle to client PID while pipe is connected, then verify token & session
         proc_h = self._k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid.value))
         if not proc_h:
             raise NamedPipeSecurityError(
-                f"OpenProcess failed for client pid={pid.value}", winerr=ctypes.get_last_error()
+                f"OpenProcess failed for client pid={pid.value}", winerr=_last_error()
             )
         try:
             ident = _inspect_process_identity(self._k32, self._a32, int(proc_h), int(pid.value), int(sess.value))
@@ -550,16 +720,27 @@ class NamedPipeServer:
 
 
 class NamedPipeClient:
-    """Client for the disposable Broker Named Pipe with server-owner verification."""
+    """Client for the disposable Broker Named Pipe with mandatory server identity verification."""
 
     def __init__(
         self,
         pipe_name: str,
         *,
-        expected_server_sid: Optional[str] = None,
+        expected_server_sid: Union[str, _Missing] = _MISSING,
+        expected_server_exe: Union[str, _Missing] = _MISSING,
         max_message_bytes: int = MAX_PIPE_MESSAGE_BYTES,
         io_timeout_ms: int = 5000,
     ) -> None:
+        # Validate identity requirements before touching any Win32 API so that
+        # missing or malformed identity fails closed deterministically.
+        validated_sid = _validate_expected_server_sid(expected_server_sid)
+        if expected_server_exe is _MISSING or expected_server_exe is None:
+            raise NamedPipeSecurityError(
+                "expected_server_exe is required; refusing to connect without server image verification"
+            )
+        if not isinstance(expected_server_exe, str) or not expected_server_exe.strip():
+            raise NamedPipeSecurityError("expected_server_exe must be a non-empty path")
+
         self._k32, self._a32 = _win32_apis()
         self._max_bytes = max_message_bytes
         self._timeout_ms = io_timeout_ms
@@ -581,20 +762,25 @@ class NamedPipeClient:
             None,
         )
         if not h or h == INVALID_HANDLE_VALUE:
-            err = ctypes.get_last_error()
+            err = _last_error()
             raise NamedPipeSecurityError(f"CreateFileW(pipe) failed (winerr={err})", winerr=err)
         self._handle = int(h)
-        if expected_server_sid is not None:
-            self._verify_server_owner(expected_server_sid)
+        try:
+            self._verify_server_identity(validated_sid, expected_server_exe)
+        except Exception:
+            self.close()
+            raise
 
-    def _verify_server_owner(self, expected_server_sid: str) -> None:
+    def _verify_server_identity(
+        self, expected_server_sid: str, expected_server_exe: str
+    ) -> None:
         assert self._handle is not None
         owner_ptr = ctypes.c_void_p()
         sd_ptr = ctypes.c_void_p()
         rc = self._a32.GetSecurityInfo(
             self._handle,
             SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             ctypes.byref(owner_ptr),
             None,
             None,
@@ -602,18 +788,37 @@ class NamedPipeClient:
             ctypes.byref(sd_ptr),
         )
         if rc != 0:
-            self.close()
-            raise NamedPipeSecurityError(f"GetSecurityInfo(pipe) failed (winerr={rc})", winerr=rc)
+            raise NamedPipeSecurityError(
+                f"GetSecurityInfo(pipe) failed (winerr={rc})", winerr=rc
+            )
         try:
+            if not owner_ptr.value or not sd_ptr.value:
+                raise NamedPipeSecurityError("Pipe security descriptor is missing owner/DACL")
             owner_sid = _sid_ptr_to_str(self._k32, self._a32, owner_ptr.value)
             if owner_sid != expected_server_sid:
-                self.close()
                 raise NamedPipeSecurityError(
                     f"Pipe server owner mismatch: {owner_sid} != {expected_server_sid}"
+                )
+            sddl = _security_descriptor_to_sddl(self._k32, self._a32, sd_ptr.value)
+            if "D:" not in sddl or "NO_ACCESS_CONTROL" in sddl:
+                raise NamedPipeSecurityError(
+                    f"Pipe has a missing or NULL DACL: {sddl!r}"
+                )
+            broad = _sddl_broad_principal(sddl)
+            if broad is not None:
+                raise NamedPipeSecurityError(
+                    f"Pipe DACL grants broad principal {broad!r}"
                 )
         finally:
             if sd_ptr.value:
                 self._k32.LocalFree(sd_ptr.value)
+        _verify_server_process_identity(
+            self._k32,
+            self._a32,
+            self._handle,
+            expected_server_sid,
+            expected_server_exe,
+        )
 
     def request(self, payload: Dict[str, Any], *, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
         assert self._handle is not None
