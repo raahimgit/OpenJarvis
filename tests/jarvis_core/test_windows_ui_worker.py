@@ -525,6 +525,99 @@ class TestWindowsUIWorkerCoordinatorIntegration(unittest.TestCase):
             timeout_ms=timeout_ms,
         )
 
+    @unittest.skipUnless(sys.platform == "win32", "Native Windows coordinator/UIA integration test")
+    def test_authorized_window_activation_of_current_foreground_is_independently_verified(self) -> None:
+        from jarvis_core.adapters.windows_uia_core import WindowsUiaCore
+
+        core = WindowsUiaCore()
+        foreground_hwnd = core.user32.GetForegroundWindow()
+        self.assertTrue(foreground_hwnd, "No Windows foreground HWND is available")
+        foreground_hwnd = int(foreground_hwnd)
+        windows, _ = core.enum_win32_windows(deadline=time.monotonic() + 4)
+        target_window = next((w for w in windows if w.hwnd == foreground_hwnd), None)
+        self.assertIsNotNone(target_window, "Foreground HWND did not resolve to a visible window")
+        assert target_window is not None
+
+        signing_key = InMemorySigningKeyProvider(KEY_1, key_id="k1")
+        evidence = InMemoryEvidenceStore()
+        state = InMemoryTaskStateStore()
+        approvals = InMemoryApprovalProvider(key_provider=signing_key)
+        executor = SupervisedWorkerExecutor(
+            worker_cmd=[sys.executable, "-m", "jarvis_core.workers.windows_ui_worker"],
+            require_tree_containment=True,
+        )
+        observer = WindowsObserverAdapter(evidence_store=evidence)
+        coordinator = JarvisCoordinator(
+            executor=executor,
+            observer=observer,
+            approval_provider=approvals,
+            evidence_store=evidence,
+            state_store=state,
+            audit_outbox=InMemoryAuditOutbox(),
+            policy_engine=ApprovalPolicyEngine(key_provider=signing_key),
+        )
+        target = TargetIdentity(
+            target_id="foreground-window",
+            adapter_namespace="windows.ui",
+            strategy=LocatorStrategy.WINDOW_IDENTITY,
+            semantic_locator={
+                "hwnd": hex(foreground_hwnd),
+                "process_id": target_window.process_id,
+                "window_selector": {"hwnd": hex(foreground_hwnd)},
+            },
+        )
+        effect = ExpectedEffect(
+            effect_id="foreground-effect",
+            predicate_id="ui.window_foreground",
+            predicate_version="1.0",
+            target_id=target.target_id,
+            parameters={"expected": True},
+        )
+        action = ActionRecord(
+            action_id="activate-current-foreground",
+            task_id="activate-current-foreground-task",
+            sequence_index=0,
+            operation="ui.window_activate",
+            target=target,
+            risk_class=RiskClass.MEDIUM,
+            idempotency=IdempotencyClass.IDEMPOTENT,
+            arguments={
+                "window_selector": {"hwnd": hex(foreground_hwnd)},
+                "payload": {},
+            },
+            expected_effects=(effect,),
+            timeout_ms=6000,
+        )
+        task = coordinator.propose_task(
+            task_id=action.task_id,
+            correlation_id="foreground-activation-correlation",
+            trace_id="foreground-activation-trace",
+            goal_summary="Activate the currently foreground window",
+            initiated_by="native-test",
+            actions=[action],
+        )
+        action, decision, _ = coordinator.authorize_action(
+            task=task,
+            action=action,
+            reason="Native window activation regression",
+            expires_at_utc=_future_iso(),
+        )
+        self.assertIsNotNone(decision, "Coordinator did not authorize the medium-risk action")
+        assert decision is not None
+        result, attempt = coordinator.execute_action(task=task, action=action, decision=decision)
+        self.assertEqual(result.state, ActionState.VERIFIED, msg=f"action={result}")
+        self.assertIsNotNone(attempt.verification_id)
+        verification = state.get_verification(attempt.verification_id)
+        self.assertIsNotNone(verification)
+        assert verification is not None
+        self.assertTrue(verification.independent_observer_verified)
+        self.assertEqual(verification.outcome.value, "verified")
+        exit_status = executor.get_exit_status(attempt.attempt_id)
+        self.assertIsNotNone(exit_status)
+        assert exit_status is not None
+        self.assertTrue(exit_status.tree_contained)
+        self.assertTrue(exit_status.tree_terminated)
+
     def test_independent_verification_worker_success_not_trusted_when_effect_absent(self) -> None:
         # Worker script reports adapter_reported_success=True, but observer sees wrong value
         script = (

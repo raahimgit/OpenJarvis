@@ -12,7 +12,7 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from jarvis_core.adapters.windows_uia_core import (
     CONTROL_TYPE_NAMES,
@@ -132,12 +132,16 @@ class UIInteractionError(RuntimeError):
         code: str,
         message: str,
         category: FailureCategory = FailureCategory.EXECUTION_FAILURE,
+        details: Optional[Mapping[str, JsonValue]] = None,
+        requires_reconciliation: bool = True,
     ) -> None:
         super().__init__(f"[{stage}:{code}] {message}")
         self.stage = stage
         self.code = code
         self.message = message
         self.category = category
+        self.details = dict(details or {})
+        self.requires_reconciliation = requires_reconciliation
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -637,14 +641,53 @@ class WindowsUIInteractor:
             )
 
     def _activate_hwnd(self, hwnd_int: int, expected_pid: int, *, deadline: float, stage: str) -> None:
+        fg = self._user32.GetForegroundWindow()
+        if fg and int(fg) == hwnd_int:
+            self._verify_foreground(hwnd_int, expected_pid, stage=stage)
+            return
+
+        _check_deadline(deadline, stage=stage)
+        api_return = int(self._user32.SetForegroundWindow(hwnd_int))
+        fg = self._user32.GetForegroundWindow()
+        if fg and int(fg) == hwnd_int:
+            self._verify_foreground(hwnd_int, expected_pid, stage=stage)
+            return
+
+        details: Dict[str, JsonValue] = {
+            "target_hwnd": hex(hwnd_int),
+            "target_process_id": expected_pid,
+            "set_foreground_window_return": api_return,
+            "observed_foreground_hwnd": hex(int(fg)) if fg else None,
+        }
+        if api_return == 0:
+            raise UIInteractionError(
+                stage=stage,
+                code="foreground_activation_denied",
+                message=(
+                    "SetForegroundWindow returned FALSE and observed foreground state "
+                    "still identifies a different window"
+                ),
+                details=details,
+                requires_reconciliation=False,
+            )
+
         while time.monotonic() < deadline:
-            self._user32.SetForegroundWindow(hwnd_int)
             fg = self._user32.GetForegroundWindow()
             if fg and int(fg) == hwnd_int:
                 self._verify_foreground(hwnd_int, expected_pid, stage=stage)
                 return
             time.sleep(0.03)
-        self._verify_foreground(hwnd_int, expected_pid, stage=stage)
+
+        details["observed_foreground_hwnd"] = hex(int(fg)) if fg else None
+        raise UIInteractionError(
+            stage=stage,
+            code="focus_verification_failed",
+            message=(
+                "SetForegroundWindow returned TRUE, but observed foreground HWND "
+                f"({fg}) did not match target ({hwnd_int}) before the deadline"
+            ),
+            details=details,
+        )
 
     def _capture_control_state(self, elem_ptr: int, *, op: UIInteractionOp) -> Dict[str, JsonValue]:
         is_enabled = self._core.read_bool_prop(elem_ptr, 28)
@@ -1264,7 +1307,8 @@ class WindowsUIInteractor:
                     code=f"{exc.stage}:{exc.code}",
                     message=exc.message,
                     retryable=False,
-                    requires_reconciliation=True,
+                    requires_reconciliation=exc.requires_reconciliation,
+                    details=exc.details,
                 ),
             )
 

@@ -238,6 +238,10 @@ class WindowsUiaCore:
         self.user32.IsWindowVisible.restype = ctypes.c_int32
         self.user32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
         self.user32.IsWindowEnabled.restype = ctypes.c_int32
+        get_foreground_window = getattr(self.user32, "GetForegroundWindow", None)
+        if get_foreground_window is not None:
+            get_foreground_window.argtypes = []
+            get_foreground_window.restype = ctypes.c_void_p
         self.user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
         self.user32.GetWindowTextLengthW.restype = ctypes.c_int32
         self.user32.GetWindowTextW.argtypes = [

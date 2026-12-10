@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import re
 import subprocess
@@ -32,6 +33,19 @@ from jarvis_core.adapters.windows_uia_native import (
 from jarvis_core.ports.executor import EvidenceStorePort
 
 CommandRunner = Callable[[Sequence[str], float], str]
+ForegroundWindowReader = Callable[[], Optional[int]]
+
+
+def _read_foreground_hwnd() -> Optional[int]:
+    """Read the desktop foreground HWND independently of the UI interaction worker."""
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    get_foreground = user32.GetForegroundWindow
+    get_foreground.argtypes = []
+    get_foreground.restype = ctypes.c_void_p
+    hwnd = get_foreground()
+    return int(hwnd) if hwnd else None
 
 _SENSITIVE_TEXT_RE = re.compile(
     r"(?i)(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._\-]{16,})"
@@ -120,6 +134,7 @@ class WindowsObserverAdapter:
         helper_exe_path: Optional[str | Path] = None,
         runner: Optional[CommandRunner] = None,
         native_backend: Optional[NativeUiaClientPort] = None,
+        foreground_window_reader: Optional[ForegroundWindowReader] = None,
         default_timeout_ms: int = 4000,
     ) -> None:
         self._evidence_store = evidence_store
@@ -132,6 +147,9 @@ class WindowsObserverAdapter:
         self._runner_explicit = runner is not None
         self._runner = runner or _default_runner
         self._native_backend = native_backend
+        self._foreground_window_reader = foreground_window_reader or (
+            _read_foreground_hwnd if sys.platform == "win32" else None
+        )
         self._default_timeout_ms = default_timeout_ms
 
     def _get_native_backend(self) -> Optional[NativeUiaClientPort]:
@@ -258,6 +276,26 @@ class WindowsObserverAdapter:
                 timeout_ms=min(action.timeout_ms, self._default_timeout_ms),
             )
 
+        if action.operation == "ui.window_activate" and self._foreground_window_reader:
+            selected = raw.get("selected_window")
+            if isinstance(selected, dict) and selected.get("hwnd"):
+                try:
+                    foreground_hwnd = self._foreground_window_reader()
+                except Exception as exc:
+                    raw["error_code"] = "observer_error"
+                    raw["error_message"] = (
+                        "Unable to independently observe the foreground window: "
+                        f"{type(exc).__name__}"
+                    )
+                else:
+                    raw["foreground_hwnd"] = (
+                        hex(foreground_hwnd) if foreground_hwnd is not None else None
+                    )
+                    selected["is_foreground"] = (
+                        foreground_hwnd is not None
+                        and int(str(selected["hwnd"]), 0) == foreground_hwnd
+                    )
+
         elapsed_ms = max(0, int((time.perf_counter() - t0) * 1000))
         return self._map_response_to_record(
             raw=raw,
@@ -355,6 +393,8 @@ class WindowsObserverAdapter:
         if isinstance(raw.get("selected_window"), dict):
             state["selected_window"] = raw["selected_window"]
             state["window_exists"] = True
+            if "is_foreground" in raw["selected_window"]:
+                state["is_foreground"] = bool(raw["selected_window"]["is_foreground"])
         elif error_code == "target_not_found":
             state["window_exists"] = False
 

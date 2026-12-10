@@ -34,7 +34,9 @@ from jarvis_core.adapters.windows_uia_interactor import (
     UIInteractionError,
     WindowsUIInteractor,
 )
+from jarvis_core.contracts.action import ActionRecord
 from jarvis_core.contracts.common import FailureCategory, RiskClass
+from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
 from jarvis_core.contracts.ui_interaction import (
     ButtonInvokePayload,
     ControlFocusPayload,
@@ -88,6 +90,7 @@ class _MockComHarness:
         self.alloc_bstrs: list[str] = []
         self.fg_hwnd = 0x100
         self.set_fg_calls = 0
+        self.set_foreground_return = 1
         self.is_window = True
         self.window_pid = 4242
         self.send_input_count = 0
@@ -174,9 +177,9 @@ class _MockComHarness:
 
             def SetForegroundWindow(self, hwnd):
                 h.set_fg_calls += 1
-                if not h.drop_fg_after_send:
+                if not h.drop_fg_after_send and h.set_foreground_return:
                     h.fg_hwnd = int(hwnd)
-                return 1
+                return h.set_foreground_return
 
             def GetWindowThreadProcessId(self, hwnd, pid_ptr):
                 ctypes.cast(pid_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = h.window_pid
@@ -326,6 +329,44 @@ class TestWindowsUIInteractorUnit(unittest.TestCase):
             vtable_caller=harness.vtable,
         )
         return core, WindowsUIInteractor(core=core, vtable_caller=harness.vtable)
+
+    def test_window_activation_verifies_foreground_and_reports_os_denial(self) -> None:
+        h = _MockComHarness()
+        h.fg_hwnd = 0x200
+        h.set_foreground_return = 0
+        core, interactor = self._make_interactor(h)
+        window = WindowMeta(0x100, 4242, "app.exe", "App", "Cls", True, True)
+        request = UIInteractionRequest(
+            op=UIInteractionOp.WINDOW_ACTIVATE,
+            window_selector=WindowSelector(hwnd="0x100"),
+            payload=WindowActivatePayload(),
+            risk_class=RiskClass.MEDIUM,
+        )
+        with patch.object(core, "enum_win32_windows", return_value=([window], [])), patch(
+            "jarvis_core.adapters.windows_uia_interactor._read_process_metadata",
+            return_value=("app.exe", None, None),
+        ):
+            denied = interactor.execute_interaction(request)
+            self.assertFalse(denied.worker_reported_success)
+            assert denied.failure is not None
+            self.assertEqual(denied.failure.code, "window_activate:foreground_activation_denied")
+            self.assertEqual(denied.failure.details["target_hwnd"], "0x100")
+            self.assertEqual(denied.failure.details["target_process_id"], 4242)
+            self.assertEqual(denied.failure.details["set_foreground_window_return"], 0)
+            self.assertEqual(denied.failure.details["observed_foreground_hwnd"], "0x200")
+            self.assertFalse(denied.failure.requires_reconciliation)
+            self.assertEqual(h.set_fg_calls, 1)
+            self.assertEqual(h.fg_hwnd, 0x200)
+
+            # The requested state is already true; verify it without issuing an
+            # activation call that could disturb the user's foreground window.
+            h.fg_hwnd = 0x100
+            h.set_foreground_return = 0
+            calls_before = h.set_fg_calls
+            already_foreground = interactor.execute_interaction(request)
+            self.assertTrue(already_foreground.worker_reported_success)
+            self.assertTrue(already_foreground.post_state["is_foreground"])
+            self.assertEqual(h.set_fg_calls, calls_before)
 
     def test_missing_and_ambiguous_windows_and_controls(self) -> None:
         h = _MockComHarness()
@@ -693,6 +734,51 @@ class TestWindowsUIInteractorUnit(unittest.TestCase):
 class TestWindowsUIInteractorNative(unittest.TestCase):
     """Live Windows 11 test against a dedicated Notepad HWND + independent observer."""
 
+    def _assert_native_activation_outcome(
+        self,
+        result,
+        *,
+        observer: WindowsObserverAdapter,
+        hwnd: str,
+        process_id: int,
+    ) -> bool:
+        if result.worker_reported_success:
+            self.assertTrue(result.post_state.get("is_foreground"))
+            return True
+
+        assert result.failure is not None
+        self.assertEqual(
+            result.failure.code, "window_activate:foreground_activation_denied"
+        )
+        self.assertEqual(result.failure.details["target_hwnd"], hwnd)
+        self.assertEqual(result.failure.details["target_process_id"], process_id)
+        self.assertEqual(result.failure.details["set_foreground_window_return"], 0)
+        self.assertNotEqual(
+            result.failure.details["observed_foreground_hwnd"], hwnd
+        )
+        target = TargetIdentity(
+            target_id="activation-test-target",
+            adapter_namespace="windows.ui",
+            strategy=LocatorStrategy.WINDOW_IDENTITY,
+            semantic_locator={"hwnd": hwnd, "process_id": process_id},
+        )
+        action = ActionRecord(
+            action_id="activation-test-action",
+            task_id="activation-test-task",
+            sequence_index=0,
+            operation="ui.window_activate",
+            target=target,
+            risk_class=RiskClass.MEDIUM,
+        )
+        observation = observer.observe(
+            task_id=action.task_id,
+            action=action,
+            attempt_id="activation-test-attempt",
+            trace_id="activation-test-trace",
+        )
+        self.assertFalse(observation.structured_state["is_foreground"])
+        return False
+
     def test_native_activate_focus_keyboard_and_independent_observe(self) -> None:
         obs_adapter = WindowsObserverAdapter(evidence_store=InMemoryEvidenceStore())
         before_enum = obs_adapter.enumerate_windows(timeout_ms=4000)
@@ -739,8 +825,16 @@ class TestWindowsUIInteractorNative(unittest.TestCase):
                     timeout_ms=4000,
                 )
             )
-            self.assertTrue(r_act.worker_reported_success, msg=f"fail={r_act.failure}")
-            self.assertTrue(r_act.post_state.get("is_foreground"))
+            if not self._assert_native_activation_outcome(
+                r_act,
+                observer=obs_adapter,
+                hwnd=target_hwnd,
+                process_id=win.process_id,
+            ):
+                self.skipTest(
+                    "Windows denied foreground activation; foreground-dependent keyboard "
+                    "steps were not run"
+                )
 
             # 2. CONTROL_FOCUS + KEYBOARD_FALLBACK on Document control
             doc_sel = ControlSelector(control_type="Document", max_depth=8, max_nodes=300)
@@ -881,8 +975,16 @@ $null = $win.ShowDialog()
                         risk_class=RiskClass.MEDIUM,
                     )
                 )
-                self.assertTrue(r_act.worker_reported_success, msg=f"WINDOW_ACTIVATE failed: {r_act.failure}")
-                self.assertTrue(r_act.post_state.get("is_foreground"))
+                if not self._assert_native_activation_outcome(
+                    r_act,
+                    observer=obs_adapter,
+                    hwnd=bound_win.hwnd,
+                    process_id=bound_win.process_id,
+                ):
+                    self.skipTest(
+                        "Windows denied foreground activation; remaining foreground-dependent "
+                        "UI operations were not run"
+                    )
 
                 # 2. CONTROL_FOCUS
                 tb_sel = ControlSelector(automation_id="TestTextBox", max_depth=8, max_nodes=300)

@@ -1,3 +1,10 @@
+## Current execution status — 2026-12-10
+
+- **Phase 0 — PASSED.** Repository is writable. Codex runs under WSL2/Linux with Bash. Windows interop works through approved execution while the regular sandbox remains `workspace-write`; PowerShell 5.1.26100.9818, Windows Python 3.13.17, pytest 9.2.0, and psutil 7.2.2 were verified. Linux pytest was restored in the existing venv; focused Linux suites passed: `test_jarvis_core.py` (28 passed) and `test_windows_ui_interaction.py` (5 passed, 2 skipped).
+- **Phase 1 — COMPLETE (bounded window activation operation).** The interactor now treats an already-foreground target as verified without calling `SetForegroundWindow`; otherwise it calls the API once, observes the foreground result, and returns `foreground_activation_denied` with target HWND/PID, BOOL return, and observed foreground HWND when Windows refuses. The independent observer reports `is_foreground`, and `ui.window_foreground` verifies it through the coordinator. A native authorized coordinator action passed with supervised worker containment and independent verification. Windows returned FALSE in the initial Notepad diagnostic (target HWND `1114610`, PID `5424`; launcher PID `10672`; foreground stayed at `590480`), which was reported as failure; subsequent native Notepad activations passed three consecutive runs. No focus settings or security controls were changed.
+- **Phase 1 verification:** Linux full `jarvis_core`: 145 passed, 33 skipped, 63 subtests; native Windows full `jarvis_core`: 176 passed, 2 skipped, 63 subtests; native UIA/Notepad regression: 25 passed, 1 skipped. The native authorized coordinator activation passed three consecutive runs; the Notepad activation regression passed three consecutive runs. If a later foreground-dependent step encounters an OS denial, its test asserts the denial and independent observed state before explicitly skipping those dependent steps.
+- **Security limitation:** C4 and C7 remain outstanding; prototype reports do not establish cross-principal production isolation.
+
 4. FIXED DEVELOPMENT ROADMAP
 
 Follow these milestones in order.

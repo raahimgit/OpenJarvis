@@ -320,6 +320,7 @@ class TrustedPredicateRegistry:
             _eval_content_sha256_equals,
         )
         self.register("ui.window_exists", "1.0", "builtin:ui:1.0", _eval_window_exists)
+        self.register("ui.window_foreground", "1.0", "builtin:ui:1.0", _eval_window_foreground)
         self.register(
             "ui.control_value_equals",
             "1.0",
@@ -373,6 +374,21 @@ def _eval_window_exists(
     if actual == expected:
         return VerificationOutcome.VERIFIED, f"window_exists == {expected}"
     return VerificationOutcome.FAILED, f"Expected window_exists={expected}, observed {actual}"
+
+
+def _eval_window_foreground(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if "is_foreground" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'is_foreground'"
+    expected = bool(effect.parameters.get("expected", True))
+    actual = bool(state["is_foreground"])
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"is_foreground == {expected}"
+    return VerificationOutcome.FAILED, f"Expected is_foreground={expected}, observed {actual}"
 
 
 def _eval_control_value_equals(

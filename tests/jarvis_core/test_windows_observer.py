@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Mapping, Sequence
 
@@ -160,6 +161,57 @@ class TestWindowsObserverUnitAndContract(unittest.TestCase):
             trace_id="trace-win-1",
         )
         self.assertEqual(ver.outcome, VerificationOutcome.VERIFIED)
+
+    def test_window_activation_outcome_uses_independent_foreground_observation(self) -> None:
+        store = InMemoryEvidenceStore()
+        payload = {
+            "status": "ok",
+            "completeness": "complete",
+            "observed_at_utc": "2026-12-10T00:00:00+00:00",
+            "selected_window": {
+                "hwnd": "0x100",
+                "process_id": 4242,
+                "process_name": "app.exe",
+                "title": "App",
+            },
+        }
+        action = _make_action({"hwnd": "0x100"})
+        effect = ExpectedEffect(
+            effect_id="eff-foreground",
+            predicate_id="ui.window_foreground",
+            predicate_version="1.0",
+            target_id=action.target.target_id,
+            parameters={"expected": True},
+        )
+        action = replace(
+            action,
+            operation="ui.window_activate",
+            expected_effects=(effect,),
+        )
+        adapter = WindowsObserverAdapter(
+            evidence_store=store,
+            runner=lambda _args, _timeout: json.dumps(payload),
+            foreground_window_reader=lambda: 0x100,
+        )
+        observation = adapter.observe(
+            task_id=action.task_id,
+            action=action,
+            attempt_id="att-foreground",
+            trace_id=action.trace_id,
+        )
+        self.assertTrue(observation.structured_state["is_foreground"])
+        verification = TrustedPredicateRegistry().evaluate_effects(
+            verification_id="ver-foreground",
+            attempt_id="att-foreground",
+            action_id=action.action_id,
+            task_id=action.task_id,
+            adapter_id="windows.uia.interactor:1.0",
+            expected_effects=action.expected_effects,
+            observations=(observation,),
+            evidence_store=store,
+            trace_id=action.trace_id,
+        )
+        self.assertEqual(verification.outcome, VerificationOutcome.VERIFIED)
 
     def test_partial_tree_and_missing_properties_handled_without_fabrication(self) -> None:
         store = InMemoryEvidenceStore()
