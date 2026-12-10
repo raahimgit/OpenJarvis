@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -97,6 +98,44 @@ class TestSqliteTransactionalPersistence(unittest.TestCase):
             audit_outbox=s,
             policy_engine=self.policy_engine,
         )
+
+    def test_multi_action_plan_digest_and_dependencies_survive_reopen(self) -> None:
+        coord = self._coordinator()
+        first = _make_action(task_id="persist-multi", action_id="persist-a1")
+        second = replace(
+            _make_action(task_id="persist-multi", action_id="persist-a2", path="/tmp/sq2.txt"),
+            sequence_index=1,
+            depends_on=("persist-a1",),
+        )
+        task = coord.propose_task(
+            task_id="persist-multi",
+            correlation_id="c-persist-multi",
+            trace_id="tr-persist-multi",
+            goal_summary="Persist complete ordered plan",
+            initiated_by="u",
+            actions=(first, second),
+        )
+        self.assertTrue(task.plan_digest)
+        self.store.close()
+        reopened = SqliteJarvisStore(self.db_path)
+        try:
+            persisted_task = reopened.get_task("persist-multi")
+            persisted_actions = reopened.list_actions("persist-multi")
+            assert persisted_task is not None
+            self.assertEqual(persisted_task.plan_digest, task.plan_digest)
+            self.assertEqual([action.sequence_index for action in persisted_actions], [0, 1])
+            self.assertEqual(persisted_actions[1].depends_on, ("persist-a1",))
+            self.assertTrue(all(action.task_plan_digest == task.plan_digest for action in persisted_actions))
+            reopened_coord = self._coordinator(reopened)
+            task, decisions, failure = reopened_coord.authorize_task(
+                task=persisted_task,
+                reason="persisted plan approval",
+                expires_at_utc=_future_iso(),
+            )
+            self.assertIsNone(failure)
+            self.assertEqual(set(decisions), {"persist-a1", "persist-a2"})
+        finally:
+            reopened.close()
 
     def test_state_write_failure_rolls_back_audit_and_state(self) -> None:
         coord = self._coordinator()

@@ -46,6 +46,7 @@ from jarvis_core.contracts.observation import (
     ObservationRecord,
 )
 from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
+from jarvis_core.contracts.task import TaskState
 from jarvis_core.contracts.ui_interaction import (
     ControlSelector,
     ResolvedControlIdentity,
@@ -957,6 +958,182 @@ $null = $win.ShowDialog()
                 self.assertTrue(exit_st.tree_terminated)
             finally:
                 store.close()
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+
+    def test_native_multi_action_plan_runs_in_order_with_independent_uia_verification(self) -> None:
+        token = uuid.uuid4().hex[:8]
+        win_title = f"OpenJarvis Multi Action {token}"
+        ps_script = f'''
+Add-Type -AssemblyName PresentationFramework
+[xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="{win_title}" Width="420" Height="190" WindowStartupLocation="CenterScreen">
+  <StackPanel Margin="10">
+    <TextBox x:Name="FirstBox" AutomationProperties.AutomationId="FirstBox" Height="28"/>
+    <TextBox x:Name="SecondBox" AutomationProperties.AutomationId="SecondBox" Height="28"/>
+  </StackPanel>
+</Window>
+"@
+$reader = New-Object System.Xml.XmlNodeReader $xaml
+$win = [Windows.Markup.XamlReader]::Load($reader)
+$null = $win.ShowDialog()
+'''
+
+        class _NativeMultiObserver:
+            observer_id = "windows.uia.observer:1.0"
+            observer_trust = EvidenceSourceTrust.INDEPENDENT_TRUSTED
+
+            def __init__(self, evidence_store: Any, hwnd: str) -> None:
+                self._observer = WindowsObserverAdapter(evidence_store=evidence_store)
+                self._hwnd = hwnd
+
+            def observe(self, *, task_id, action, attempt_id=None, preflight_check_id=None, trace_id):
+                tree = self._observer.inspect_window(
+                    hwnd=self._hwnd, max_depth=8, max_nodes=300
+                ).get("tree")
+                automation_id = action.arguments["control_selector"]["automation_id"]
+
+                def find(node):
+                    if not isinstance(node, dict):
+                        return None
+                    if node.get("automation_id") == automation_id:
+                        value = node.get("text")
+                        return "" if value is None else str(value)
+                    for child in node.get("children") or []:
+                        value = find(child)
+                        if value is not None:
+                            return value
+                    return None
+
+                value = find(tree)
+                state = {} if value is None else {"control_value": value}
+                return ObservationRecord(
+                    observation_id=f"obs-{action.action_id}-{attempt_id or preflight_check_id}",
+                    attempt_id=attempt_id,
+                    action_id=action.action_id,
+                    task_id=task_id,
+                    target_id=action.target.target_id,
+                    observer_id=self.observer_id,
+                    observer_trust=self.observer_trust,
+                    method=ObservationMethod.DIRECT_STATE_QUERY,
+                    is_direct=True,
+                    completeness=ObservationCompleteness.COMPLETE,
+                    observed_at_utc=utc_now_iso(),
+                    freshness_ms=1,
+                    structured_state=state,
+                    evidence_refs=(),
+                    preflight_check_id=preflight_check_id,
+                    trace_id=trace_id,
+                )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ps_path = Path(tmpdir) / "multi_action_window.ps1"
+            ps_path.write_text(ps_script, encoding="utf-8")
+            proc = subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", str(ps_path)],
+                shell=False,
+            )
+            try:
+                evidence = InMemoryEvidenceStore()
+                probe = WindowsObserverAdapter(evidence_store=evidence)
+                hwnd = None
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    for window in probe.enumerate_windows(timeout_ms=2000).get("windows") or []:
+                        if window.get("process_id") == proc.pid and window.get("title") == win_title:
+                            hwnd = str(window["hwnd"])
+                            break
+                    if hwnd:
+                        break
+                    time.sleep(0.15)
+                self.assertIsNotNone(hwnd, "Timed out waiting for the isolated WPF test window")
+                assert hwnd is not None
+
+                signing_key = InMemorySigningKeyProvider(KEY_1, key_id="multi-native")
+                approvals = InMemoryApprovalProvider(key_provider=signing_key)
+                executor = SupervisedWorkerExecutor(
+                    worker_cmd=[sys.executable, "-m", "jarvis_core.workers.windows_ui_worker"],
+                    require_tree_containment=True,
+                )
+                coordinator = JarvisCoordinator(
+                    executor=executor,
+                    observer=_NativeMultiObserver(evidence, hwnd),
+                    approval_provider=approvals,
+                    evidence_store=evidence,
+                    state_store=InMemoryTaskStateStore(),
+                    audit_outbox=InMemoryAuditOutbox(),
+                    policy_engine=ApprovalPolicyEngine(key_provider=signing_key),
+                )
+
+                def make_action(action_id, seq, automation_id, value, dependencies=()):
+                    target = TargetIdentity(
+                        target_id=f"target-{action_id}",
+                        adapter_namespace="windows.ui",
+                        strategy=LocatorStrategy.WINDOW_IDENTITY,
+                        semantic_locator={"window_selector": {"hwnd": hwnd, "process_id": proc.pid}},
+                    )
+                    return ActionRecord(
+                        action_id=action_id,
+                        task_id="native-multi-task",
+                        sequence_index=seq,
+                        depends_on=dependencies,
+                        operation="ui.value_set",
+                        target=target,
+                        risk_class=RiskClass.HIGH,
+                        idempotency=IdempotencyClass.NON_IDEMPOTENT,
+                        arguments={
+                            "window_selector": {"hwnd": hwnd, "process_id": proc.pid},
+                            "control_selector": {"automation_id": automation_id, "max_depth": 8, "max_nodes": 300},
+                            "payload": {"value": value},
+                            "risk_class": "high",
+                        },
+                        expected_effects=(ExpectedEffect(
+                            effect_id=f"effect-{action_id}",
+                            predicate_id="ui.control_value_equals",
+                            predicate_version="1.0",
+                            target_id=target.target_id,
+                            parameters={"expected_value": value},
+                        ),),
+                        timeout_ms=6000,
+                    )
+
+                actions = (
+                    make_action("native-first", 0, "FirstBox", "Phase2-First"),
+                    make_action("native-second", 1, "SecondBox", "Phase2-Second", ("native-first",)),
+                )
+                task = coordinator.propose_task(
+                    task_id="native-multi-task",
+                    correlation_id="native-multi-correlation",
+                    trace_id="native-multi-trace",
+                    goal_summary="Set two uniquely selected controls in order",
+                    initiated_by="native-test-user",
+                    actions=actions,
+                )
+                task, decisions, failure = coordinator.authorize_task(
+                    task=task,
+                    reason="Native multi-action integration test",
+                    expires_at_utc=_future_iso(),
+                )
+                self.assertIsNone(failure)
+                task, final_actions, attempts = coordinator.execute_task(
+                    task=task, decisions=decisions
+                )
+                self.assertEqual(task.state, TaskState.VERIFIED)
+                self.assertEqual([item.state for item in final_actions], [ActionState.VERIFIED] * 2)
+                self.assertEqual([item.action_id for item in attempts], ["native-first", "native-second"])
+                for attempt in attempts:
+                    exit_status = executor.get_exit_status(attempt.attempt_id)
+                    self.assertIsNotNone(exit_status)
+                    self.assertTrue(exit_status.tree_contained)
+                    self.assertTrue(exit_status.tree_terminated)
+            finally:
                 if proc.poll() is None:
                     proc.terminate()
                     try:

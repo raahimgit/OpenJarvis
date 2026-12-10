@@ -1243,6 +1243,172 @@ class TestCoordinatorAndVerification(unittest.TestCase):
                 task=t_cancel, action=a_cancel_stored, decision=dec_cancel
             )
 
+    def _propose_multi(self, task_id: str, actions: tuple[ActionRecord, ...]):
+        return self.coordinator.propose_task(
+            task_id=task_id,
+            correlation_id="multi-corr",
+            trace_id="multi-trace",
+            goal_summary="Bounded multi-action test",
+            initiated_by="user:local",
+            actions=actions,
+        )
+
+    def test_multi_action_authorizes_complete_plan_then_verifies_in_order(self) -> None:
+        actions = (
+            self._make_fs_write_action(action_id="multi-1", task_id="multi", seq=0),
+            self._make_fs_write_action(
+                action_id="multi-2", task_id="multi", seq=1,
+                path="/tmp/multi-2.txt", content="second", depends_on=("multi-1",),
+            ),
+            self._make_fs_write_action(
+                action_id="multi-3", task_id="multi", seq=2,
+                path="/tmp/multi-3.txt", content="third", depends_on=("multi-2",),
+            ),
+        )
+        task = self._propose_multi("multi", actions)
+        task, decisions, failure = self.coordinator.authorize_task(
+            task=task, reason="approved complete plan", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(failure)
+        self.assertEqual(set(decisions), {action.action_id for action in actions})
+        task, final_actions, attempts = self.coordinator.execute_task(
+            task=task, decisions=decisions
+        )
+        self.assertEqual(task.state, TaskState.VERIFIED)
+        self.assertEqual([action.sequence_index for action in final_actions], [0, 1, 2])
+        self.assertTrue(all(action.state == ActionState.VERIFIED for action in final_actions))
+        self.assertEqual(len(attempts), 3)
+
+    def test_two_independent_actions_execute_as_one_authorized_request(self) -> None:
+        actions = (
+            self._make_fs_write_action(action_id="ind-1", task_id="ind", seq=0),
+            self._make_fs_write_action(
+                action_id="ind-2", task_id="ind", seq=1,
+                path="/tmp/ind-2.txt", content="independent",
+            ),
+        )
+        task = self._propose_multi("ind", actions)
+        task, decisions, failure = self.coordinator.authorize_task(
+            task=task, reason="approved complete plan", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(failure)
+        task, final_actions, attempts = self.coordinator.execute_task(
+            task=task, decisions=decisions
+        )
+        self.assertEqual(task.state, TaskState.VERIFIED)
+        self.assertEqual([action.action_id for action in final_actions], ["ind-1", "ind-2"])
+        self.assertEqual(len(attempts), 2)
+
+    def test_multi_action_rejects_missing_or_forward_dependency(self) -> None:
+        actions = (
+            self._make_fs_write_action(
+                action_id="bad-dep-1", task_id="bad-dep", seq=0,
+                depends_on=("bad-dep-2",),
+            ),
+            self._make_fs_write_action(
+                action_id="bad-dep-2", task_id="bad-dep", seq=1,
+                path="/tmp/bad-dep-2.txt",
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "must precede"):
+            self._propose_multi("bad-dep", actions)
+
+    def test_multi_action_denial_prevents_any_execution_and_revokes_prior_grants(self) -> None:
+        actions = (
+            self._make_fs_write_action(action_id="deny-1", task_id="deny", seq=0),
+            self._make_fs_write_action(
+                action_id="deny-2", task_id="deny", seq=1,
+                path="/tmp/deny-2.txt", depends_on=("deny-1",),
+            ),
+        )
+        task = self._propose_multi("deny", actions)
+        provider = self.approval_provider
+        original_request = provider.request_approval
+        request_count = 0
+
+        def deny_second(request):
+            nonlocal request_count
+            request_count += 1
+            if request_count == 2:
+                provider.auto_outcome = ApprovalOutcome.DENIED
+            return original_request(request)
+
+        provider.request_approval = deny_second
+        task, decisions, failure = self.coordinator.authorize_task(
+            task=task, reason="approval", expires_at_utc=_future_iso()
+        )
+        self.assertIsNotNone(failure)
+        self.assertEqual(task.state, TaskState.FAILED)
+        self.assertEqual(set(decisions), {"deny-1"})
+        denied_actions = self.state_store.list_actions("deny")
+        self.assertEqual(
+            [action.state for action in denied_actions],
+            [ActionState.CANCELLED, ActionState.FAILED],
+        )
+        grant = self.approval_provider.get_grant_state(decisions["deny-1"].permission_decision_id)
+        assert grant is not None
+        self.assertIsNotNone(grant.revoked_at_utc)
+        self.assertEqual(self.adapter.world.files, {})
+
+    def test_multi_action_duplicate_execution_is_rejected_without_repeating_effects(self) -> None:
+        actions = (
+            self._make_fs_write_action(action_id="dup-1", task_id="dup", seq=0),
+            self._make_fs_write_action(
+                action_id="dup-2", task_id="dup", seq=1,
+                path="/tmp/dup-2.txt", depends_on=("dup-1",),
+            ),
+        )
+        task = self._propose_multi("dup", actions)
+        task, decisions, failure = self.coordinator.authorize_task(
+            task=task, reason="approval", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(failure)
+        task, _, attempts = self.coordinator.execute_task(task=task, decisions=decisions)
+        self.assertEqual(task.state, TaskState.VERIFIED)
+        with self.assertRaises(ValueError):
+            self.coordinator.execute_task(task=task, decisions=decisions)
+        self.assertEqual(len(attempts), 2)
+        stored_actions = self.state_store.list_actions("dup")
+        self.assertEqual(sum(len(action.attempt_ids) for action in stored_actions), 2)
+
+    def test_multi_action_verification_failure_stops_and_cancels_later_actions(self) -> None:
+        actions = (
+            self._make_fs_write_action(action_id="vf-1", task_id="vf", seq=0),
+            self._make_fs_write_action(
+                action_id="vf-2", task_id="vf", seq=1,
+                path="/tmp/vf-2.txt", content="missing", depends_on=("vf-1",),
+            ),
+            self._make_fs_write_action(
+                action_id="vf-3", task_id="vf", seq=2,
+                path="/tmp/vf-3.txt", content="never", depends_on=("vf-2",),
+            ),
+        )
+        task = self._propose_multi("vf", actions)
+        task, decisions, failure = self.coordinator.authorize_task(
+            task=task, reason="approval", expires_at_utc=_future_iso()
+        )
+        self.assertIsNone(failure)
+        original_execute = self.adapter.execute
+
+        def omit_second_effect(action, attempt):
+            if action.action_id == "vf-2":
+                return ExecutionResult(
+                    execution_result_id="fabricated-vf-2", attempt_id=attempt.attempt_id,
+                    success=True, details={},
+                )
+            return original_execute(action, attempt)
+
+        self.adapter.execute = omit_second_effect
+        task, final_actions, attempts = self.coordinator.execute_task(
+            task=task, decisions=decisions
+        )
+        self.assertEqual(final_actions[0].state, ActionState.VERIFIED)
+        self.assertEqual(final_actions[1].state, ActionState.RECONCILIATION_REQUIRED)
+        self.assertEqual(final_actions[2].state, ActionState.CANCELLED)
+        self.assertEqual(task.state, TaskState.RECONCILIATION_REQUIRED)
+        self.assertEqual(len(attempts), 2)
+        self.assertNotIn("/tmp/vf-3.txt", self.adapter.world.files)
+
 
 if __name__ == "__main__":
     unittest.main()

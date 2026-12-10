@@ -99,6 +99,7 @@ class ActionRecord:
     rejected_attempt_ids: Tuple[str, ...] = ()
     trace_id: str = ""
     version: str = SCHEMA_VERSION
+    task_plan_digest: str = ""
 
     @property
     def all_attempt_ids(self) -> Tuple[str, ...]:
@@ -139,11 +140,34 @@ class ActionRecord:
         )
 
     def compute_plan_digest(self) -> str:
-        """Compute canonical digest binding task, action, operation, target, args, and effects."""
+        """Bind approval to this action and, when present, its complete ordered task plan."""
+        action_digest = self.compute_action_plan_digest()
+        if self.task_plan_digest:
+            return sha256_canonical(
+                {
+                    "action_plan_digest": action_digest,
+                    "task_plan_digest": self.task_plan_digest,
+                }
+            )
         return sha256_canonical(
             {
                 "task_id": self.task_id,
                 "action_id": self.action_id,
+                "operation": self.operation,
+                "target_digest": self.target.canonical_digest(),
+                "arguments_digest": self.arguments_digest,
+                "expected_effects_digest": self.expected_effects_digest(),
+            }
+        )
+
+    def compute_action_plan_digest(self) -> str:
+        """Digest one action including its explicit order and prerequisite links."""
+        return sha256_canonical(
+            {
+                "task_id": self.task_id,
+                "action_id": self.action_id,
+                "sequence_index": self.sequence_index,
+                "depends_on": list(self.depends_on),
                 "operation": self.operation,
                 "target_digest": self.target.canonical_digest(),
                 "arguments_digest": self.arguments_digest,

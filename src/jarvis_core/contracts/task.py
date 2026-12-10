@@ -44,6 +44,7 @@ class TaskRecord:
     optional_unverified: Tuple[str, ...] = ()
     failure: Optional[FailureRecord] = None
     version: str = SCHEMA_VERSION
+    plan_digest: str = ""
 
     def __post_init__(self) -> None:
         if not self.task_id or not self.trace_id or not self.correlation_id:

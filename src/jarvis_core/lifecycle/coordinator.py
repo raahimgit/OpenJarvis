@@ -16,6 +16,7 @@ from jarvis_core.contracts.attempt import AttemptRecord, AttemptState
 from jarvis_core.contracts.common import (
     FailureCategory,
     FailureRecord,
+    sha256_canonical,
     utc_now_iso,
 )
 from jarvis_core.contracts.permission import PermissionDecision, PermissionRequest
@@ -125,6 +126,74 @@ class JarvisCoordinator:
             state_store=state_store,
             adapter_id=executor.adapter_id,
         )
+        self._task_runs_lock = threading.Lock()
+        self._active_task_runs: set[str] = set()
+
+    @staticmethod
+    def _ordered_actions(
+        task_id: str,
+        actions: Sequence[ActionRecord],
+        *,
+        require_proposed: bool = False,
+    ) -> Tuple[ActionRecord, ...]:
+        ordered = tuple(sorted(actions, key=lambda action: action.sequence_index))
+        if not ordered:
+            return ()
+        action_ids = [action.action_id for action in ordered]
+        if len(set(action_ids)) != len(action_ids):
+            raise ValueError("Task plan contains duplicate action_id values")
+        if any(action.task_id != task_id for action in ordered):
+            raise ValueError("Every action in a task plan must have the task's task_id")
+        if [action.sequence_index for action in ordered] != list(range(len(ordered))):
+            raise ValueError("Task plan sequence_index values must be unique and contiguous from zero")
+        if require_proposed and any(action.state != ActionState.PROPOSED for action in ordered):
+            raise ValueError("A proposed task plan must contain PROPOSED actions")
+        index_by_id = {action.action_id: action.sequence_index for action in ordered}
+        for action in ordered:
+            if len(set(action.depends_on)) != len(action.depends_on):
+                raise ValueError(f"Action {action.action_id} contains duplicate dependencies")
+            for dependency_id in action.depends_on:
+                dependency_index = index_by_id.get(dependency_id)
+                if dependency_index is None:
+                    raise ValueError(
+                        f"Action {action.action_id} depends on missing action {dependency_id}"
+                    )
+                if dependency_index >= action.sequence_index:
+                    raise ValueError(
+                        f"Dependency {dependency_id} must precede action {action.action_id}"
+                    )
+        return ordered
+
+    @staticmethod
+    def _compute_task_plan_digest(task_id: str, actions: Sequence[ActionRecord]) -> str:
+        ordered = sorted(actions, key=lambda action: action.sequence_index)
+        return sha256_canonical(
+            {
+                "task_id": task_id,
+                "actions": [
+                    {
+                        "action_id": action.action_id,
+                        "sequence_index": action.sequence_index,
+                        "depends_on": list(action.depends_on),
+                        "action_plan_digest": action.compute_action_plan_digest(),
+                    }
+                    for action in ordered
+                ],
+            }
+        )
+
+    def _validate_task_plan(self, task: TaskRecord, actions: Sequence[ActionRecord]) -> None:
+        ordered = self._ordered_actions(task.task_id, actions)
+        if tuple(action.action_id for action in ordered) != task.action_ids:
+            raise ValueError("Persisted task action list differs from its proposed order")
+        if len(ordered) > 1 and not task.plan_digest:
+            raise ValueError("Multi-action task is missing its immutable plan digest")
+        if task.plan_digest and self._compute_task_plan_digest(task.task_id, ordered) != task.plan_digest:
+            raise ValueError("Task plan changed after proposal")
+        if len(ordered) > 1 and any(
+            action.task_plan_digest != task.plan_digest for action in ordered
+        ):
+            raise ValueError("Multi-action approvals are not bound to the complete task plan")
 
     def _emit_audit(
         self,
@@ -179,6 +248,22 @@ class JarvisCoordinator:
         actions: Sequence[ActionRecord],
         expires_at_utc: Optional[str] = None,
     ) -> TaskRecord:
+        if self._state_store.get_task(task_id) is not None:
+            raise ValueError(f"Task id {task_id!r} already exists")
+        # Task IDs are assigned by this authority at proposal time.
+        bound_actions = tuple(
+            replace(action, task_id=task_id) if action.task_id != task_id else action
+            for action in actions
+        )
+        ordered_actions = self._ordered_actions(task_id, bound_actions, require_proposed=True)
+        for action in ordered_actions:
+            if self._state_store.get_action(action.action_id) is not None:
+                raise ValueError(f"Action id {action.action_id!r} already exists")
+        plan_digest = self._compute_task_plan_digest(task_id, ordered_actions)
+        if len(ordered_actions) > 1:
+            ordered_actions = tuple(
+                replace(action, task_plan_digest=plan_digest) for action in ordered_actions
+            )
         now = utc_now_iso()
         task = TaskRecord(
             task_id=task_id,
@@ -187,12 +272,13 @@ class JarvisCoordinator:
             goal_summary=goal_summary,
             initiated_by=initiated_by,
             state=TaskState.PROPOSED,
-            action_ids=tuple(a.action_id for a in actions),
+            action_ids=tuple(a.action_id for a in ordered_actions),
+            plan_digest=plan_digest,
             created_at_utc=now,
             updated_at_utc=now,
             expires_at_utc=expires_at_utc,
         )
-        if not actions:
+        if not ordered_actions:
             failure = FailureRecord(
                 category=FailureCategory.INVALID_TASK,
                 code="empty_task",
@@ -208,9 +294,9 @@ class JarvisCoordinator:
 
         with self._state_store.transaction():
             self._state_store.save_task(task)
-            for action in actions:
+            for action in ordered_actions:
                 self._state_store.save_action(action)
-            self._emit_audit(event_type="task_proposed", task=task, payload={"action_count": len(actions)})
+            self._emit_audit(event_type="task_proposed", task=task, payload={"action_count": len(ordered_actions)})
         return task
 
     def authorize_action(
@@ -222,7 +308,51 @@ class JarvisCoordinator:
         expires_at_utc: str,
         untrusted_context_present: bool = False,
     ) -> Tuple[ActionRecord, Optional[PermissionDecision], Optional[FailureRecord]]:
+        return self._authorize_action(
+            task=task,
+            action=action,
+            reason=reason,
+            expires_at_utc=expires_at_utc,
+            untrusted_context_present=untrusted_context_present,
+            planned_action_ids=None,
+        )
+
+    def _authorize_action(
+        self,
+        *,
+        task: TaskRecord,
+        action: ActionRecord,
+        reason: str,
+        expires_at_utc: str,
+        untrusted_context_present: bool = False,
+        planned_action_ids: Optional[frozenset[str]] = None,
+    ) -> Tuple[ActionRecord, Optional[PermissionDecision], Optional[FailureRecord]]:
         task = self._latest_task(task)
+
+        persisted_action = self._state_store.get_action(action.action_id)
+        if persisted_action is not None:
+            if action.task_id != persisted_action.task_id:
+                action = replace(action, task_id=persisted_action.task_id)
+            if (
+                not action.task_plan_digest
+                and persisted_action.task_plan_digest
+                and action.compute_action_plan_digest()
+                == persisted_action.compute_action_plan_digest()
+            ):
+                action = replace(action, task_plan_digest=persisted_action.task_plan_digest)
+            if (
+                action.compute_action_plan_digest()
+                != persisted_action.compute_action_plan_digest()
+                or action.task_plan_digest != persisted_action.task_plan_digest
+            ):
+                failure = FailureRecord(
+                    category=FailureCategory.SCOPE_MISMATCH,
+                    code="proposed_action_changed",
+                    message="Action differs from the immutable action stored in the proposed task plan.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                )
+                return action, None, failure
 
         # Task cancellation check
         if task.cancellation_requested or task.state == TaskState.CANCELLED:
@@ -262,6 +392,17 @@ class JarvisCoordinator:
 
         # Dependency check: all dependencies must be VERIFIED
         dep_failure = self._check_dependencies(action)
+        if dep_failure is not None and planned_action_ids is not None:
+            planned_dependencies = all(
+                dependency_id in planned_action_ids
+                and (dependency := self._state_store.get_action(dependency_id)) is not None
+                and dependency.task_id == task.task_id
+                and dependency.sequence_index < action.sequence_index
+                and dependency.state in {ActionState.PROPOSED, ActionState.AUTHORIZED}
+                for dependency_id in action.depends_on
+            )
+            if planned_dependencies:
+                dep_failure = None
         if dep_failure is not None:
             validate_action_transition(action.state, ActionState.FAILED)
             failed = replace(action, state=ActionState.FAILED)
@@ -318,6 +459,109 @@ class JarvisCoordinator:
                 payload={"permission_decision_id": decision.permission_decision_id},
             )
         return authorized, decision, None
+
+    def authorize_task(
+        self,
+        *,
+        task: TaskRecord,
+        reason: str,
+        expires_at_utc: str,
+        untrusted_context_present: bool = False,
+    ) -> Tuple[TaskRecord, Dict[str, PermissionDecision], Optional[FailureRecord]]:
+        """Authorize every action in the immutable plan before any task action executes."""
+        task = self._latest_task(task)
+        actions = tuple(self._state_store.list_actions(task.task_id))
+        self._validate_task_plan(task, actions)
+        if task.state != TaskState.PROPOSED or task.cancellation_requested:
+            raise ValueError(f"Task {task.task_id} is not an unstarted proposed task")
+        if _is_expired(task.expires_at_utc):
+            raise ValueError(f"Task {task.task_id} expired before authorization")
+        if any(action.state != ActionState.PROPOSED for action in actions):
+            raise ValueError("Every action must be PROPOSED before task authorization")
+
+        planned_action_ids = frozenset(task.action_ids)
+        decisions: Dict[str, PermissionDecision] = {}
+        for action in actions:
+            try:
+                authorized, decision, failure = self._authorize_action(
+                    task=task,
+                    action=action,
+                    reason=reason,
+                    expires_at_utc=expires_at_utc,
+                    untrusted_context_present=untrusted_context_present,
+                    planned_action_ids=planned_action_ids,
+                )
+            except Exception as exc:
+                failure = FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="task_authorization_error",
+                    message=f"Task authorization stopped: {type(exc).__name__}",
+                    retryable=False,
+                    requires_reconciliation=False,
+                )
+                authorized, decision = action, None
+            if decision is not None and decision.outcome.value == "approved":
+                decisions[action.action_id] = decision
+            if failure is not None or decision is None or decision.outcome.value != "approved":
+                if failure is None:
+                    failure = FailureRecord(
+                        category=FailureCategory.POLICY_DENIAL,
+                        code="task_action_not_approved",
+                        message=f"Action {action.action_id} was not approved; no task action will execute.",
+                        retryable=False,
+                        requires_reconciliation=False,
+                    )
+                task = self._abort_task_authorization(
+                    task=task,
+                    failure=failure,
+                )
+                return task, decisions, failure
+            task = self._latest_task(task)
+
+        task = self._latest_task(task)
+        with self._state_store.transaction():
+            self._emit_audit(
+                event_type="task_authorized",
+                task=task,
+                payload={
+                    "plan_digest": task.plan_digest,
+                    "action_ids": list(task.action_ids),
+                },
+            )
+        return task, decisions, None
+
+    def _abort_task_authorization(
+        self,
+        *,
+        task: TaskRecord,
+        failure: FailureRecord,
+    ) -> TaskRecord:
+        task = self._latest_task(task)
+        with self._state_store.transaction():
+            for action in self._state_store.list_actions(task.task_id):
+                if action.state in {ActionState.PROPOSED, ActionState.AUTHORIZED}:
+                    if action.active_permission_decision_id:
+                        self._revoke_if_supported(
+                            action.active_permission_decision_id,
+                            reason="task_authorization_incomplete",
+                        )
+                    validate_action_transition(action.state, ActionState.CANCELLED)
+                    self._state_store.save_action(
+                        replace(
+                            action,
+                            state=ActionState.CANCELLED,
+                            active_permission_decision_id=None,
+                        )
+                    )
+            task = self._latest_task(task)
+            if task.state != TaskState.FAILED:
+                task = self._transition_task(task, TaskState.FAILED, failure=failure)
+            self._emit_audit(
+                event_type="task_authorization_failed",
+                task=task,
+                payload={"code": failure.code},
+            )
+        return task
 
     def _revoke_if_supported(self, permission_decision_id: Optional[str], *, reason: str) -> None:
         if not permission_decision_id:
@@ -597,6 +841,29 @@ class JarvisCoordinator:
                 event_type="action_execution_blocked",
             )
 
+        if task.plan_digest and len(task.action_ids) > 1:
+            for prior_action in self._state_store.list_actions(task.task_id):
+                if prior_action.sequence_index >= action.sequence_index:
+                    break
+                if prior_action.state != ActionState.VERIFIED:
+                    return self._fail_before_consume(
+                        task=task,
+                        action=action,
+                        decision=decision,
+                        failure=FailureRecord(
+                            category=FailureCategory.DEPENDENCY_FAILED,
+                            code="prior_action_not_verified",
+                            message=(
+                                f"Earlier planned action {prior_action.action_id} is "
+                                f"'{prior_action.state.value}', expected 'verified'."
+                            ),
+                            retryable=False,
+                            requires_reconciliation=False,
+                        ),
+                        target_action_state=ActionState.FAILED,
+                        event_type="action_dependency_failed",
+                    )
+
         # 9. Resolve target & check freshness BEFORE consuming approval
         try:
             resolved_target = self._executor.resolve_target(action.target)
@@ -873,6 +1140,152 @@ class JarvisCoordinator:
             )
         return action, attempt
 
+    def execute_task(
+        self,
+        *,
+        task: TaskRecord,
+        decisions: Dict[str, PermissionDecision],
+        untrusted_context_present: bool = False,
+    ) -> Tuple[TaskRecord, Tuple[ActionRecord, ...], Tuple[AttemptRecord, ...]]:
+        """Execute a fully approved task plan in sequence, stopping on any non-verified step."""
+        with self._task_runs_lock:
+            if task.task_id in self._active_task_runs:
+                raise ValueError(f"Task {task.task_id} is already executing")
+            self._active_task_runs.add(task.task_id)
+        try:
+            task = self._latest_task(task)
+            actions = tuple(self._state_store.list_actions(task.task_id))
+            self._validate_task_plan(task, actions)
+            if task.state != TaskState.AUTHORIZED or task.cancellation_requested:
+                raise ValueError(f"Task {task.task_id} is not authorized for first execution")
+            if set(decisions) != set(task.action_ids):
+                raise ValueError("Authorization decisions must cover every task action exactly")
+            if any(action.state != ActionState.AUTHORIZED for action in actions):
+                raise ValueError("Every task action must be authorized before execution")
+            if _is_expired(task.expires_at_utc):
+                failure = FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="task_expired",
+                    message="Task expired before its first action could execute.",
+                    retryable=False,
+                    requires_reconciliation=False,
+                )
+                task = self._abort_task_authorization(task=task, failure=failure)
+                return task, tuple(self._state_store.list_actions(task.task_id)), ()
+
+            # Validate every one-time grant before the first effect, so an expired,
+            # revoked, or missing later-step approval cannot cause partial execution.
+            for action in actions:
+                decision = decisions[action.action_id]
+                if action.active_permission_decision_id != decision.permission_decision_id:
+                    failure = FailureRecord(
+                        category=FailureCategory.POLICY_DENIAL,
+                        code="task_authorization_mismatch",
+                        message=f"Approval does not match action {action.action_id}.",
+                        retryable=False,
+                        requires_reconciliation=False,
+                    )
+                else:
+                    failure = self._policy.validate_decision(
+                        action=action,
+                        decision=decision,
+                        untrusted_context_present=untrusted_context_present,
+                    )
+                if failure is None:
+                    try:
+                        grant = self._approval_provider.get_grant_state(
+                            decision.permission_decision_id
+                        )
+                    except Exception:
+                        grant = None
+                    if grant is None:
+                        failure = FailureRecord(
+                            category=FailureCategory.POLICY_DENIAL,
+                            code="missing_grant_state",
+                            message=f"Approval grant for action {action.action_id} is unavailable.",
+                            retryable=False,
+                            requires_reconciliation=False,
+                        )
+                    elif grant.revoked_at_utc is not None or grant.uses_remaining <= 0:
+                        failure = FailureRecord(
+                            category=FailureCategory.APPROVAL_ALREADY_CONSUMED,
+                            code="task_grant_unavailable",
+                            message=f"Approval grant for action {action.action_id} is revoked or consumed.",
+                            retryable=False,
+                            requires_reconciliation=False,
+                        )
+                if failure is not None:
+                    task = self._abort_task_authorization(task=task, failure=failure)
+                    return task, tuple(self._state_store.list_actions(task.task_id)), ()
+
+            attempts = []
+            for index, action in enumerate(actions):
+                action, attempt = self.execute_action(
+                    task=task,
+                    action=action,
+                    decision=decisions[action.action_id],
+                    untrusted_context_present=untrusted_context_present,
+                )
+                attempts.append(attempt)
+                if action.state == ActionState.AUTHORIZED and attempt.failure is not None:
+                    validate_action_transition(action.state, ActionState.FAILED)
+                    action = replace(action, state=ActionState.FAILED)
+                    with self._state_store.transaction():
+                        self._state_store.save_action(action)
+                if action.state != ActionState.VERIFIED:
+                    self._cancel_unexecuted_actions(
+                        task=task,
+                        actions=actions[index + 1 :],
+                        reason_action_id=action.action_id,
+                    )
+                    break
+                task = self._latest_task(task)
+
+            task = self.aggregate_task_state(self._latest_task(task))
+            return (
+                task,
+                tuple(self._state_store.list_actions(task.task_id)),
+                tuple(attempts),
+            )
+        finally:
+            with self._task_runs_lock:
+                self._active_task_runs.discard(task.task_id)
+
+    def _cancel_unexecuted_actions(
+        self,
+        *,
+        task: TaskRecord,
+        actions: Sequence[ActionRecord],
+        reason_action_id: str,
+    ) -> None:
+        task = self._latest_task(task)
+        with self._state_store.transaction():
+            for action in actions:
+                current = self._state_store.get_action(action.action_id)
+                if current is None or current.state not in {
+                    ActionState.PROPOSED,
+                    ActionState.AUTHORIZED,
+                }:
+                    continue
+                if current.active_permission_decision_id:
+                    self._revoke_if_supported(
+                        current.active_permission_decision_id,
+                        reason="earlier_task_action_not_verified",
+                    )
+                validate_action_transition(current.state, ActionState.CANCELLED)
+                cancelled = replace(
+                    current,
+                    state=ActionState.CANCELLED,
+                    active_permission_decision_id=None,
+                )
+                self._state_store.save_action(cancelled)
+                self._emit_audit(
+                    event_type="action_cancelled_after_task_failure",
+                    task=task,
+                    action_id=current.action_id,
+                    payload={"blocking_action_id": reason_action_id},
+                )
+
     def _record_uncertain_outcome(
         self,
         *,
@@ -1072,13 +1485,13 @@ class JarvisCoordinator:
         else:
             if any(a.state == ActionState.FAILED for a in required_actions):
                 new_state = TaskState.FAILED
-            elif any(a.state == ActionState.CANCELLED for a in required_actions):
-                new_state = TaskState.CANCELLED
             elif (
                 any(a.state == ActionState.UNVERIFIED for a in required_actions)
                 or has_unverified_side_effects
             ):
                 new_state = TaskState.UNVERIFIED
+            elif any(a.state == ActionState.CANCELLED for a in required_actions):
+                new_state = TaskState.CANCELLED
             elif all(a.state == ActionState.VERIFIED for a in required_actions):
                 new_state = TaskState.VERIFIED
             else:
