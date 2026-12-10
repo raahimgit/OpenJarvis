@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import threading
+import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ from typing import Any, Callable, Deque, Dict, Optional, Tuple
 
 from jarvis_core.workers.prototype_p2_3a.broker_session import (
     BROKER_SCHEMA_VERSION,
+    MAX_REQUEST_ID_LEN,
     MAX_SESSION_TTL_SECONDS,
     MAX_TIMESTAMP_SKEW_SECONDS,
     AuditLog,
@@ -36,6 +38,7 @@ from jarvis_core.workers.prototype_p2_3a.broker_session import (
     ReplayViolation,
     SessionRegistry,
     SessionViolation,
+    sanitize_diagnostic,
     utc_now_iso,
     validate_request_schema,
 )
@@ -52,6 +55,37 @@ ALLOWED_BROKER_OPS = BUSINESS_OPS | {REGISTER_SESSION_OP}
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 MAX_VALUE_LEN = 4096
 MAX_IN_MEMORY_EVENTS = 1024
+KV_STATE_FILENAME = "kv_store.json"
+MAX_KV_FILE_BYTES = 2 * 1024 * 1024
+MAX_KV_ENTRIES = 1024
+
+
+def _session_registered_record(
+    state: Any,
+    parsed: ParsedRequest,
+    ident: PipeClientIdentity,
+    *,
+    resumed: bool,
+    last_seq: int,
+) -> Dict[str, Any]:
+    """Build the durable registration record without leaking the bearer nonce.
+
+    The raw ``session_nonce`` is returned to the authenticated client in the
+    response frame, but only its non-reversible verifier is written to the
+    audit log. A rebuilt session can still validate a resume by comparing the
+    verifier of the client-supplied nonce.
+    """
+    return {
+        "session_id": state.session_id,
+        "request_id": parsed.request_id,
+        "peer_pid": ident.pid,
+        "peer_sid": ident.user_sid,
+        "logon_session_id": ident.session_id,
+        "session_nonce_verifier": state.nonce_verifier,
+        "resumed": resumed,
+        "last_seq": last_seq,
+    }
+
 
 __all__ = [
     "ALLOWED_BROKER_OPS",
@@ -60,9 +94,110 @@ __all__ = [
     "BrokerClientSession",
     "BrokerValidationError",
     "DisposableBrokerServer",
+    "JsonKVStore",
+    "KVStateError",
     "lookup_virtual_service_sid",
     "validate_request_schema",
 ]
+
+
+class KVStateError(RuntimeError):
+    """Raised when durable KV state is corrupt, unsafe, or cannot be written."""
+
+
+def _kv_reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise KVStateError(f"duplicate key {key!r} in KV state")
+        out[key] = value
+    return out
+
+
+class JsonKVStore:
+    """Strict, durable JSON KV store that fails closed on corrupt state.
+
+    Corrupt, truncated, oversized, or wrongly-shaped documents are never
+    silently treated as empty: callers receive :class:`KVStateError` and the
+    serve thread stays alive (C3).
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _fsync_dir(self) -> None:
+        try:
+            fd = os.open(str(self._path.parent), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+    def _load(self) -> Dict[str, str]:
+        if not self._path.exists():
+            return {}
+        try:
+            size = self._path.stat().st_size
+        except OSError as exc:
+            raise KVStateError(f"cannot stat KV state: {exc}") from exc
+        if size > MAX_KV_FILE_BYTES:
+            raise KVStateError(
+                f"KV state is {size} bytes, exceeding the {MAX_KV_FILE_BYTES}-byte limit"
+            )
+        try:
+            text = self._path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise KVStateError(f"cannot read KV state: {exc}") from exc
+        if len(text.encode("utf-8")) > MAX_KV_FILE_BYTES:
+            raise KVStateError("KV state exceeds the byte limit")
+        try:
+            data = json.loads(text, object_pairs_hook=_kv_reject_duplicate_keys)
+        except KVStateError:
+            raise
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise KVStateError(f"KV state is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise KVStateError("KV state must be a JSON object")
+        if len(data) > MAX_KV_ENTRIES:
+            raise KVStateError(
+                f"KV state has {len(data)} entries, exceeding {MAX_KV_ENTRIES}"
+            )
+        for key, value in data.items():
+            if not isinstance(key, str) or not _SAFE_KEY_RE.match(key):
+                raise KVStateError(f"KV state has an invalid key: {key!r}")
+            if not isinstance(value, str) or len(value) > MAX_VALUE_LEN:
+                raise KVStateError(f"KV state has an invalid value for key {key!r}")
+        return data
+
+    def read(self, key: str) -> Tuple[bool, Optional[str]]:
+        data = self._load()
+        return key in data, data.get(key)
+
+    def write(self, key: str, value: str) -> None:
+        data = self._load()
+        data[key] = value
+        payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        if len(payload.encode("utf-8")) > MAX_KV_FILE_BYTES:
+            raise KVStateError("KV state would exceed the byte limit")
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._path)
+        except OSError as exc:
+            raise KVStateError(f"cannot persist KV state: {exc}") from exc
+        self._fsync_dir()
 
 
 def lookup_virtual_service_sid(service_name: str = r"NT SERVICE\OpenJarvisBroker") -> str:
@@ -161,7 +296,8 @@ class DisposableBrokerServer:
         self.pipe_cfg = pipe_cfg
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self._kv_path = self.state_dir / "kv_store.json"
+        self._kv_path = self.state_dir / KV_STATE_FILENAME
+        self._kv = JsonKVStore(self._kv_path)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
@@ -181,8 +317,23 @@ class DisposableBrokerServer:
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread = threading.Thread(target=self._serve_loop_guarded, daemon=True)
         self._thread.start()
+
+    def _serve_loop_guarded(self) -> None:
+        """Keep the broker thread alive and disconnect on unexpected per-connection errors."""
+        while not self._stop.is_set():
+            try:
+                self._serve_loop()
+            except Exception as exc:  # C2/C3: never let one connection kill the broker
+                if not self._stop.is_set():
+                    self._record_rejection(
+                        f"serve_loop:{type(exc).__name__}:{exc}"
+                    )
+                try:
+                    self._server.disconnect()
+                except Exception:
+                    pass
 
     def stop(self) -> None:
         self._stop.set()
@@ -196,13 +347,14 @@ class DisposableBrokerServer:
 
     def _record_rejection(self, message: str) -> None:
         with self._lock:
-            self.rejected_events.append(message)
+            self.rejected_events.append(sanitize_diagnostic(message))
 
     def _audit_failure(self, session_id: Optional[int], exc: Exception) -> None:
-        self._record_rejection(f"audit_failure:{exc}")
+        detail = sanitize_diagnostic(f"{type(exc).__name__}: {exc}")
+        self._record_rejection(f"audit_failure:{detail}")
         if session_id is not None:
             self._registry.terminate(session_id, "audit_failure")
-        print(f"[broker] AUDIT FAILURE: {exc}", file=sys.stderr)
+        print(f"[broker] AUDIT FAILURE: {detail}", file=sys.stderr)
 
     def _safe_write(self, payload: Dict[str, Any]) -> bool:
         try:
@@ -214,12 +366,14 @@ class DisposableBrokerServer:
     @staticmethod
     def _best_effort_request_id(source: Any) -> str:
         if isinstance(source, ParsedRequest):
-            return source.request_id_raw
-        if isinstance(source, dict):
+            value = source.request_id_raw
+        elif isinstance(source, dict):
             value = source.get("request_id")
-            if isinstance(value, str):
-                return value
-        return ""
+        else:
+            value = ""
+        if not isinstance(value, str):
+            return ""
+        return sanitize_diagnostic(value, max_len=MAX_REQUEST_ID_LEN)
 
     def _safe_write_error(self, source: Any, error_code: str, message: str) -> None:
         self._safe_write(
@@ -227,7 +381,7 @@ class DisposableBrokerServer:
                 "protocol_version": BROKER_SCHEMA_VERSION,
                 "request_id": self._best_effort_request_id(source),
                 "ok": False,
-                "error": message,
+                "error": sanitize_diagnostic(message),
                 "error_code": error_code,
             }
         )
@@ -252,6 +406,7 @@ class DisposableBrokerServer:
         exc: Exception,
         *,
         reason: str,
+        terminate_session: bool = True,
     ) -> None:
         """Durably record a terminal violation, signal it, then close.
 
@@ -260,17 +415,23 @@ class DisposableBrokerServer:
         client to close, discarding (never dispatching) anything it reads, and
         finally disconnects. If the client never reads or closes, the connection
         is still torn down within the bound.
+
+        ``terminate_session=False`` is used for unauthenticated registration
+        failures: the connection is closed, but an attacker cannot terminate an
+        existing session by guessing its id and sending a bad resume.
         """
-        self._record_rejection(f"{reason}:{exc}")
+        detail = sanitize_diagnostic(exc)
+        self._record_rejection(f"{reason}:{detail}")
         try:
             self._audit.append(
                 "request_rejected",
                 {
                     "session_id": session_id,
                     "request_id": self._best_effort_request_id(source),
-                    "reason": str(exc),
+                    "reason": detail,
                     "error_code": reason,
                     "terminal": True,
+                    "session_terminated": terminate_session,
                     "peer_pid": ident.pid,
                     "peer_sid": ident.user_sid,
                     "logon_session_id": ident.session_id,
@@ -278,8 +439,9 @@ class DisposableBrokerServer:
             )
         except AuditPersistenceError as audit_exc:
             self._audit_failure(session_id, audit_exc)
-        self._terminate_and_audit(session_id, reason)
-        self._safe_write_error(source, reason, str(exc))
+        if terminate_session:
+            self._terminate_and_audit(session_id, reason)
+        self._safe_write_error(source, reason, detail)
         try:
             # Drain/discard any post-violation bytes; never parse-and-dispatch.
             self._server.read_message(timeout_ms=500)
@@ -311,13 +473,7 @@ class DisposableBrokerServer:
                 raise BrokerValidationError("Invalid key (path traversal / unsafe chars rejected)")
             if not isinstance(val, str) or len(val) > MAX_VALUE_LEN:
                 raise BrokerValidationError("Invalid value")
-            data: Dict[str, str] = {}
-            if self._kv_path.exists():
-                data = json.loads(self._kv_path.read_text(encoding="utf-8"))
-            data[key] = val
-            tmp_p = self._kv_path.with_suffix(".tmp")
-            tmp_p.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp_p, self._kv_path)
+            self._kv.write(key, val)
             return {"written": True, "key": key}
         if op == "test.read":
             if set(payload.keys()) != {"key"}:
@@ -325,10 +481,8 @@ class DisposableBrokerServer:
             key = payload["key"]
             if not isinstance(key, str) or not _SAFE_KEY_RE.match(key):
                 raise BrokerValidationError("Invalid key")
-            data = {}
-            if self._kv_path.exists():
-                data = json.loads(self._kv_path.read_text(encoding="utf-8"))
-            return {"found": key in data, "value": data.get(key)}
+            found, value = self._kv.read(key)
+            return {"found": found, "value": value}
         raise BrokerValidationError(f"Unsupported operation: {op!r}")
 
     def _dispatch(
@@ -337,10 +491,17 @@ class DisposableBrokerServer:
         try:
             result = self._handle_op(parsed.operation, parsed.payload)
             return True, result, None, None
+        except KVStateError as exc:
+            # KV diagnostics contain keys/paths, never payload values.
+            return False, None, "state_corruption", sanitize_diagnostic(exc)
         except BrokerValidationError as exc:
-            return False, None, "validation_error", str(exc)
-        except Exception as exc:  # C1 safety net; full C3 hardening remains outstanding
-            return False, None, "internal_error", f"{type(exc).__name__}: {exc}"
+            # Validation messages are value-free by construction; sanitize
+            # them anyway to stop untrusted key names becoming log injection.
+            return False, None, "validation_error", sanitize_diagnostic(exc)
+        except Exception as exc:  # C3 safety net: never kill the serve thread
+            # Never serialize an arbitrary exception: it may embed a secret or
+            # raw request contents. Keep only the type for diagnosability.
+            return False, None, "internal_error", f"internal error ({type(exc).__name__})"
 
     # ------------------------------------------------------------------ registration
     def _handle_register(
@@ -353,10 +514,12 @@ class DisposableBrokerServer:
                 ident,
                 parsed.session_id,
                 parsed,
+                # Do not echo the untrusted key names: they may carry a secret.
                 BrokerValidationError(
-                    f"register_session payload has unknown keys {sorted(unknown)}"
+                    f"register_session payload has {len(unknown)} unknown keys"
                 ),
                 reason="register_schema",
+                terminate_session=False,
             )
             return False
         capabilities = payload.get("bridge_capabilities", {})
@@ -367,6 +530,7 @@ class DisposableBrokerServer:
                 parsed,
                 BrokerValidationError("bridge_capabilities must be a JSON object"),
                 reason="register_schema",
+                terminate_session=False,
             )
             return False
         resume_nonce = payload.get("resume_nonce")
@@ -379,6 +543,7 @@ class DisposableBrokerServer:
                 parsed,
                 BrokerValidationError("resume_nonce must be a non-empty string"),
                 reason="register_schema",
+                terminate_session=False,
             )
             return False
 
@@ -387,10 +552,9 @@ class DisposableBrokerServer:
                 ident,
                 parsed.session_id,
                 parsed,
-                ReplayViolation(
-                    f"Replay detected: duplicate request_id={parsed.request_id!r}"
-                ),
+                ReplayViolation("Replay detected: duplicate request id"),
                 reason="replay_violation",
+                terminate_session=False,
             )
             return False
         existing = self._registry.get(parsed.session_id)
@@ -403,6 +567,7 @@ class DisposableBrokerServer:
                     "new session registration must use sequence_no=1"
                 ),
                 reason="session_violation",
+                terminate_session=False,
             )
             return False
         if existing is not None:
@@ -415,7 +580,12 @@ class DisposableBrokerServer:
                 )
             except (ReplayViolation, SessionViolation) as exc:
                 self._reject_and_terminate(
-                    ident, parsed.session_id, parsed, exc, reason="session_violation"
+                    ident,
+                    parsed.session_id,
+                    parsed,
+                    exc,
+                    reason="session_violation",
+                    terminate_session=False,
                 )
                 return False
 
@@ -430,22 +600,28 @@ class DisposableBrokerServer:
             )
         except SessionViolation as exc:
             self._reject_and_terminate(
-                ident, parsed.session_id, parsed, exc, reason="session_violation"
+                ident,
+                parsed.session_id,
+                parsed,
+                exc,
+                reason="session_violation",
+                terminate_session=False,
             )
             return False
 
         try:
             self._audit.append(
                 "session_registered",
-                {
-                    "session_id": state.session_id,
-                    "peer_pid": ident.pid,
-                    "peer_sid": ident.user_sid,
-                    "logon_session_id": ident.session_id,
-                    "session_nonce": state.nonce,
-                    "resumed": not created,
-                    "last_seq": state.last_seq,
-                },
+                _session_registered_record(
+                    state,
+                    parsed,
+                    ident,
+                    resumed=not created,
+                    # Persist the *post-commit* sequence value. The registration
+                    # consumes this sequence, so a session that only registered
+                    # can resume correctly after a broker restart.
+                    last_seq=parsed.sequence_no,
+                ),
             )
         except AuditPersistenceError as exc:
             self._audit_failure(state.session_id, exc)
@@ -493,13 +669,21 @@ class DisposableBrokerServer:
                 self.authenticated_clients.append(ident)
             self._registry.prune(self._now_epoch())
             bound_session_id: Optional[int] = None
+            rejected_frames = 0
+            max_rejected = self.pipe_cfg.max_rejected_frames_per_connection
+            frame_timeout_s = self.pipe_cfg.frame_timeout_ms / 1000.0
 
             while not self._stop.is_set():
+                # C2: one absolute deadline covers waiting for, and receiving,
+                # the complete header+body. A trickle cannot extend it.
+                deadline = time.monotonic() + frame_timeout_s
                 try:
-                    raw_req = self._server.read_message(timeout_ms=1000)
+                    raw_req = self._server.read_message(deadline=deadline)
                 except NamedPipeSecurityError as exc:
                     if exc.winerr == 0x00000102:
-                        continue
+                        if not self._stop.is_set():
+                            self._record_rejection("frame_deadline_exceeded")
+                        break
                     self._record_rejection(f"read_err:{exc}")
                     break
                 if not isinstance(raw_req, dict):
@@ -527,9 +711,7 @@ class DisposableBrokerServer:
                         ident,
                         bound_session_id,
                         parsed,
-                        BrokerValidationError(
-                            f"Operation {parsed.operation!r} is not allowlisted"
-                        ),
+                        BrokerValidationError("Operation is not allowlisted"),
                         reason="operation_not_allowed",
                     )
                     break
@@ -586,6 +768,18 @@ class DisposableBrokerServer:
                         reason="replay_violation"
                         if isinstance(exc, ReplayViolation)
                         else "session_violation",
+                    )
+                    break
+
+                if time.monotonic() > deadline:
+                    self._reject_and_terminate(
+                        ident,
+                        parsed.session_id,
+                        parsed,
+                        BrokerValidationError(
+                            "request processing deadline exceeded"
+                        ),
+                        reason="deadline_exceeded",
                     )
                     break
 
@@ -657,5 +851,19 @@ class DisposableBrokerServer:
                         }
                     ):
                         break
+                    if error_code in (
+                        "validation_error",
+                        "internal_error",
+                        "state_corruption",
+                    ):
+                        rejected_frames += 1
+                        if max_rejected and rejected_frames > max_rejected:
+                            self._record_rejection(
+                                "rate_limit:too many rejected frames"
+                            )
+                            self._terminate_and_audit(
+                                parsed.session_id, "rate_limit"
+                            )
+                            break
 
             self._server.disconnect()

@@ -23,6 +23,7 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
@@ -37,6 +38,10 @@ from jarvis_core.workers.prototype_p2_3a.broker_prototype import (
     BrokerClientSession,
     BrokerValidationError,
     DisposableBrokerServer,
+    JsonKVStore,
+    KVStateError,
+    MAX_KV_FILE_BYTES,
+    _session_registered_record,
     lookup_virtual_service_sid,
 )
 from jarvis_core.workers.prototype_p2_3a.broker_session import (
@@ -47,22 +52,28 @@ from jarvis_core.workers.prototype_p2_3a.broker_session import (
     ReplayViolation,
     SessionRegistry,
     SessionViolation,
+    _nonce_verifier,
+    sanitize_diagnostic,
     validate_request_schema,
 )
 from jarvis_core.workers.prototype_p2_3a.named_pipe_ipc import (
+    MAX_JSON_NESTING_DEPTH,
     MAX_PIPE_MESSAGE_BYTES,
     NamedPipeClient,
     NamedPipeSecurityConfig,
     NamedPipeSecurityError,
     NamedPipeServer,
     PipeClientIdentity,
+    _overlapped_read_exact,
     _sddl_broad_principal,
+    _set_last_error,
     _verify_server_process_identity,
     build_pipe_sddl,
     build_session_pipe_name,
     current_process_identity,
     decode_frame,
     encode_frame,
+    read_framed_message,
 )
 from jarvis_core.workers.windows_restricted_token import (
     SAFE_JOB_UI_RESTRICTIONS,
@@ -117,6 +128,21 @@ def _client(pipe_name: str, ident: PipeClientIdentity) -> NamedPipeClient:
     )
 
 
+def _client_retry(
+    pipe_name: str, ident: PipeClientIdentity, *, attempts: int = 40, delay: float = 0.05
+) -> NamedPipeClient:
+    """Connect after a teardown, tolerating the accept-loop re-arm race."""
+    last: NamedPipeSecurityError | None = None
+    for _ in range(attempts):
+        try:
+            return _client(pipe_name, ident)
+        except NamedPipeSecurityError as exc:
+            last = exc
+            time.sleep(delay)
+    assert last is not None
+    raise last
+
+
 class _FakeServerK32:
     """Minimal fake kernel32 for deterministic C5 server-process tests."""
 
@@ -129,6 +155,8 @@ class _FakeServerK32:
         open_ok: bool = True,
         exit_ok: bool = True,
         exit_code: int = 259,
+        creation_time: int = 0x11223344,
+        creation_after: int | None = None,
     ) -> None:
         self.lookup_ok = lookup_ok
         self.pid = pid
@@ -136,8 +164,11 @@ class _FakeServerK32:
         self.open_ok = open_ok
         self.exit_ok = exit_ok
         self.exit_code = exit_code
+        self.creation_time = creation_time
+        self.creation_after = creation_after
         self.closed: list[int] = []
         self._lookups = 0
+        self._time_reads = 0
 
     def GetNamedPipeServerProcessId(self, handle, out) -> int:
         if not self.lookup_ok:
@@ -156,6 +187,15 @@ class _FakeServerK32:
         if not self.exit_ok:
             return 0
         out._obj.value = self.exit_code
+        return 1
+
+    def GetProcessTimes(self, handle, creation, exited, kernel, user) -> int:
+        self._time_reads += 1
+        value = self.creation_time
+        if self.creation_after is not None and self._time_reads > 1:
+            value = self.creation_after
+        creation._obj.dwLowDateTime = value & 0xFFFFFFFF
+        creation._obj.dwHighDateTime = (value >> 32) & 0xFFFFFFFF
         return 1
 
     def CloseHandle(self, handle) -> int:
@@ -225,6 +265,115 @@ class TestPhase23AUnit(unittest.TestCase):
             decode_frame(b'{"a":1,"a":2}')
         with self.assertRaises(NamedPipeSecurityError):
             decode_frame(b"[1, 2, 3]")
+
+    # ---------------------------------------------------------------- C6/hygiene
+    def test_sanitize_diagnostic_prevents_log_injection(self) -> None:
+        raw = "op\n[FAKE ERROR] \x1b[31msecret-value\x1b[0m\tmore" + ("x" * 700)
+        out = sanitize_diagnostic(raw)
+        self.assertNotIn("\n", out)
+        self.assertNotIn("\r", out)
+        self.assertNotIn("\t", out)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("\\x0a", out)
+        self.assertTrue(out.endswith("...[truncated]"))
+        self.assertLessEqual(len(out), 512 + len("...[truncated]"))
+
+    def test_validation_errors_never_echo_untrusted_values(self) -> None:
+        now = datetime.now(timezone.utc)
+        secret = "TOP-SECRET-REQUEST-VALUE"
+        bad = _envelope(
+            7,
+            "health.check",
+            {},
+            seq=1,
+            request_id=secret,
+            timestamp_utc=secret,
+        )
+        with self.assertRaises(BrokerValidationError) as ctx:
+            validate_request_schema(bad, now=now)
+        self.assertNotIn(secret, str(ctx.exception))
+
+        extra = _envelope(7, "health.check", {}, seq=1)
+        extra["secret_field"] = secret
+        with self.assertRaises(BrokerValidationError) as ctx2:
+            validate_request_schema(extra, now=now)
+        self.assertNotIn(secret, str(ctx2.exception))
+        self.assertLessEqual(len(str(ctx2.exception)), 256)
+
+    def test_internal_error_response_does_not_serialize_exception(self) -> None:
+        secret = "EXCEPTION-SECRET-VALUE"
+
+        class _FakeBroker:
+            def _handle_op(self, op: str, payload: dict) -> dict:
+                raise RuntimeError(f"boom {secret}")
+
+        ok, result, code, message = DisposableBrokerServer._dispatch(
+            _FakeBroker(), SimpleNamespace(operation="test.read", payload={})
+        )
+        self.assertFalse(ok)
+        self.assertIsNone(result)
+        self.assertEqual(code, "internal_error")
+        self.assertNotIn(secret, message)
+        self.assertEqual(message, "internal error (RuntimeError)")
+
+    def test_session_nonce_is_not_persisted_and_rebuild_can_resume(self) -> None:
+        key = b"k" * 32
+        with tempfile.TemporaryDirectory() as tmpdir:
+            registry = SessionRegistry(ttl_seconds=60)
+            state, created = registry.register(
+                session_id=7,
+                peer_sid="S-1-5-21-1",
+                logon_session_id=1,
+                peer_pid=100,
+                resume_nonce=None,
+                now_epoch=1000.0,
+            )
+            self.assertTrue(created)
+            self.assertEqual(len(state.nonce_verifier), 64)
+            self.assertNotEqual(state.nonce, state.nonce_verifier)
+            self.assertEqual(state.nonce_verifier, _nonce_verifier(state.nonce))
+
+            parsed = SimpleNamespace(request_id="aa" * 16, request_id_raw="aa" * 16)
+            ident = SimpleNamespace(pid=100, user_sid="S-1-5-21-1", session_id=1)
+            audit = AuditLog(Path(tmpdir), key=key)
+            audit.append(
+                "session_registered",
+                _session_registered_record(
+                    state, parsed, ident, resumed=False, last_seq=1
+                ),
+            )
+            raw_audit = audit.path.read_text(encoding="utf-8")
+            self.assertNotIn(state.nonce, raw_audit)
+            self.assertIn("session_nonce_verifier", raw_audit)
+
+            rebuilt = SessionRegistry(ttl_seconds=60)
+            rebuilt.rebuild_from_audit(audit.records())
+            restored = rebuilt.get(7)
+            self.assertIsNotNone(restored)
+            assert restored is not None
+            self.assertEqual(restored.nonce, "")
+            self.assertEqual(restored.nonce_verifier, state.nonce_verifier)
+
+            with self.assertRaises(SessionViolation):
+                rebuilt.register(
+                    session_id=7,
+                    peer_sid="S-1-5-21-1",
+                    logon_session_id=1,
+                    peer_pid=101,
+                    resume_nonce="not-the-nonce",
+                    now_epoch=1001.0,
+                )
+            resumed, created_again = rebuilt.register(
+                session_id=7,
+                peer_sid="S-1-5-21-1",
+                logon_session_id=1,
+                peer_pid=101,
+                resume_nonce=state.nonce,
+                now_epoch=1002.0,
+            )
+            self.assertFalse(created_again)
+            self.assertEqual(resumed.nonce, state.nonce)
+            self.assertEqual(resumed.nonce_verifier, state.nonce_verifier)
 
     # ---------------------------------------------------------------- C1 schema
     def test_request_schema_requires_every_field(self) -> None:
@@ -567,6 +716,316 @@ class TestPhase23AUnit(unittest.TestCase):
             with self.assertRaises(AuditPersistenceError):
                 audit.append("request_accepted", {"session_id": 1})
 
+    def test_audit_log_detects_truncation_reorder_and_deletion(self) -> None:
+        key = b"k" * 32
+
+        # Clean tail truncation at a record boundary.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = Path(tmpdir)
+            audit = AuditLog(d, key=key)
+            for i in range(3):
+                audit.append(
+                    "request_accepted",
+                    {
+                        "session_id": 1,
+                        "request_id": f"{i:032x}",
+                        "sequence_no": i + 1,
+                    },
+                )
+            lines = audit.path.read_text(encoding="utf-8").splitlines()
+            audit.path.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+            with self.assertRaises(AuditPersistenceError):
+                AuditLog(d, key=key)
+
+        # Reordering complete records.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = Path(tmpdir)
+            audit = AuditLog(d, key=key)
+            audit.append("session_registered", {"session_id": 1})
+            audit.append("request_accepted", {"session_id": 1, "request_id": "aa" * 16})
+            lines = audit.path.read_text(encoding="utf-8").splitlines()
+            audit.path.write_text("\n".join([lines[1], lines[0]]) + "\n", encoding="utf-8")
+            with self.assertRaises(AuditPersistenceError):
+                AuditLog(d, key=key)
+
+        # Full log deletion while the head survives.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = Path(tmpdir)
+            audit = AuditLog(d, key=key)
+            audit.append("session_registered", {"session_id": 1})
+            audit.path.unlink()
+            with self.assertRaises(AuditPersistenceError):
+                AuditLog(d, key=key)
+
+        # Deleting the head while records remain fails closed too.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = Path(tmpdir)
+            audit = AuditLog(d, key=key)
+            audit.append("session_registered", {"session_id": 1})
+            (d / "audit_head.json").unlink()
+            with self.assertRaises(AuditPersistenceError):
+                AuditLog(d, key=key)
+
+    def test_audit_rebuild_preserves_registration_sequence(self) -> None:
+        key = b"k" * 32
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audit = AuditLog(Path(tmpdir), key=key)
+            audit.append(
+                "session_registered",
+                {
+                    "session_id": 7,
+                    "request_id": "11" * 16,
+                    "peer_sid": "S-1-5-21-1",
+                    "logon_session_id": 1,
+                    "session_nonce": "n",
+                    "resumed": False,
+                    "last_seq": 1,
+                },
+            )
+            registry = SessionRegistry(ttl_seconds=60)
+            registry.rebuild_from_audit(audit.records())
+            state = registry.get(7)
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual(state.last_seq, 1)
+            self.assertTrue(registry.is_globally_seen("11" * 16))
+            with self.assertRaises(ReplayViolation):
+                registry.check_replay(
+                    session_id=7,
+                    request_id="11" * 16,
+                    sequence_no=2,
+                    now_epoch=time.time(),
+                )
+            # A legitimate resume at the next sequence is accepted.
+            registry.check_replay(
+                session_id=7,
+                request_id="22" * 16,
+                sequence_no=2,
+                now_epoch=time.time(),
+            )
+
+    def test_audit_rebuild_rejects_invalid_registration_sequence(self) -> None:
+        key = b"k" * 32
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audit = AuditLog(Path(tmpdir), key=key)
+            audit.append(
+                "session_registered",
+                {"session_id": 9, "request_id": "33" * 16, "last_seq": "one"},
+            )
+            registry = SessionRegistry()
+            with self.assertRaises(AuditPersistenceError):
+                registry.rebuild_from_audit(audit.records())
+
+    def test_decode_frame_rejects_deep_nesting_without_recursionerror(self) -> None:
+        for depth in (MAX_JSON_NESTING_DEPTH + 1, 20_000):
+            with self.subTest(depth=depth):
+                body = b'{"a":' * depth + b"0" + b"}" * depth
+                with self.assertRaises(NamedPipeSecurityError) as ctx:
+                    decode_frame(body)
+                self.assertIn("nesting", str(ctx.exception))
+
+        ok = b'{"a":{"b":[1,2,{"c":3}]}}'
+        self.assertEqual(decode_frame(ok)["a"]["b"][2]["c"], 3)
+
+    def test_absolute_frame_deadline_is_not_extended_by_trickle(self) -> None:
+        clock = {"now": 100.0}
+
+        class _TrickleK32:
+            def __init__(self) -> None:
+                self.cancelled = 0
+
+            def CreateEventW(self, *args):
+                return 1
+
+            def CloseHandle(self, handle):
+                return 1
+
+            def ReadFile(self, handle, buf, nbytes, got, ov):
+                _set_last_error(997)  # ERROR_IO_PENDING
+                return 0
+
+            def WaitForSingleObject(self, event, ms):
+                clock["now"] += ms / 1000.0
+                return 0x00000102  # WAIT_TIMEOUT
+
+            def CancelIoEx(self, handle, ov):
+                self.cancelled += 1
+                return 1
+
+        fake = _TrickleK32()
+        start = clock["now"]
+        with patch(
+            "jarvis_core.workers.prototype_p2_3a.named_pipe_ipc.time.monotonic",
+            side_effect=lambda: clock["now"],
+        ), patch(
+            "jarvis_core.workers.prototype_p2_3a.named_pipe_ipc._last_error",
+            return_value=997,
+        ):
+            with self.assertRaises(NamedPipeSecurityError) as ctx:
+                _overlapped_read_exact(fake, 0x1, 100, timeout_ms=500)
+        self.assertIn("deadline", str(ctx.exception))
+        self.assertLessEqual(clock["now"] - start, 0.500001)
+        self.assertEqual(fake.cancelled, 1)
+
+    def test_frame_header_and_body_share_one_deadline(self) -> None:
+        clock = {"now": 200.0}
+
+        class _HeaderThenTrickleK32:
+            def __init__(self) -> None:
+                self.cancelled = 0
+
+            def CreateEventW(self, *args):
+                return 1
+
+            def CloseHandle(self, handle):
+                return 1
+
+            def ReadFile(self, handle, buf, nbytes, got, ov):
+                if nbytes == 4:
+                    ctypes.memmove(buf, struct.pack(">I", 10), 4)
+                    got._obj.value = 4
+                    return 1
+                _set_last_error(997)
+                return 0
+
+            def WaitForSingleObject(self, event, ms):
+                clock["now"] += ms / 1000.0
+                return 0x00000102
+
+            def CancelIoEx(self, handle, ov):
+                self.cancelled += 1
+                return 1
+
+        fake = _HeaderThenTrickleK32()
+        start = clock["now"]
+        with patch(
+            "jarvis_core.workers.prototype_p2_3a.named_pipe_ipc.time.monotonic",
+            side_effect=lambda: clock["now"],
+        ), patch(
+            "jarvis_core.workers.prototype_p2_3a.named_pipe_ipc._last_error",
+            return_value=997,
+        ):
+            with self.assertRaises(NamedPipeSecurityError) as ctx:
+                read_framed_message(fake, 0x1, max_bytes=1024, timeout_ms=300)
+        self.assertIn("deadline", str(ctx.exception))
+        self.assertLessEqual(clock["now"] - start, 0.300001)
+        self.assertGreaterEqual(fake.cancelled, 1)
+
+    def test_accept_and_authenticate_disconnects_on_auth_failure(self) -> None:
+        cfg = NamedPipeSecurityConfig(
+            pipe_name=r"\\.\pipe\openjarvis-fake",
+            server_sid="S-1-5-21-1-2-3-1001",
+            allowed_client_sid="S-1-5-21-1-2-3-1002",
+            expected_session_id=1,
+        )
+        calls = {"disconnect": 0}
+
+        class _K32:
+            def CreateEventW(self, *args):
+                return 1
+
+            def CloseHandle(self, handle):
+                return 1
+
+            def ConnectNamedPipe(self, handle, ov):
+                return 1  # already connected
+
+            def DisconnectNamedPipe(self, handle):
+                calls["disconnect"] += 1
+                return 1
+
+        server = NamedPipeServer.__new__(NamedPipeServer)
+        server._k32 = _K32()
+        server._a32 = object()
+        server.cfg = cfg
+        server._handle = 0x123
+        with patch.object(
+            NamedPipeServer,
+            "_authenticate_connected_client",
+            side_effect=NamedPipeSecurityError("simulated auth failure"),
+        ):
+            with self.assertRaises(NamedPipeSecurityError):
+                server.accept_and_authenticate(timeout_ms=100)
+        self.assertEqual(calls["disconnect"], 1)
+
+    def test_security_config_validates_all_fields(self) -> None:
+        good = dict(
+            pipe_name=r"\\.\pipe\openjarvis-test",
+            server_sid="S-1-5-21-1-2-3-1001",
+            allowed_client_sid="S-1-5-21-1-2-3-1002",
+            expected_session_id=1,
+        )
+        NamedPipeSecurityConfig(**good)
+        bads = [
+            {"pipe_name": ""},
+            {"server_sid": "not-a-sid"},
+            {"server_sid": "S-1-1-0"},
+            {"allowed_client_sid": "S-1-5-11"},
+            {"expected_session_id": 0},
+            {"expected_session_id": True},
+            {"max_message_bytes": 0},
+            {"max_message_bytes": MAX_PIPE_MESSAGE_BYTES + 1},
+            {"io_timeout_ms": 0},
+            {"frame_timeout_ms": 0},
+            {"max_json_nesting_depth": 0},
+            {"max_json_nesting_depth": MAX_JSON_NESTING_DEPTH + 1},
+            {"max_rejected_frames_per_connection": -1},
+            {"allowed_client_exe": ""},
+        ]
+        for override in bads:
+            with self.subTest(override=override):
+                with self.assertRaises(NamedPipeSecurityError):
+                    NamedPipeSecurityConfig(**{**good, **override})
+
+    def test_kv_store_rejects_corrupt_state_and_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "kv_store.json"
+            kv = JsonKVStore(path)
+            self.assertEqual(kv.read("k"), (False, None))
+            kv.write("k", "v")
+            self.assertEqual(kv.read("k"), (True, "v"))
+            self.assertFalse(path.with_name(path.name + ".tmp").exists())
+
+            for payload in (
+                b"{",
+                b'["x"]',
+                b'{"k":1}',
+                b'{"k":"v","k":"w"}',
+                b"\xff\xfe",
+            ):
+                with self.subTest(payload=payload):
+                    path.write_bytes(payload)
+                    with self.assertRaises(KVStateError):
+                        kv.read("k")
+                    with self.assertRaises(KVStateError):
+                        kv.write("k", "v")
+
+            path.write_bytes(b"x" * (MAX_KV_FILE_BYTES + 1))
+            with self.assertRaises(KVStateError):
+                kv.read("k")
+
+    def test_kv_store_write_failure_is_kvstateerror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kv = JsonKVStore(Path(tmpdir) / "kv_store.json")
+            with patch(
+                "jarvis_core.workers.prototype_p2_3a.broker_prototype.os.replace",
+                side_effect=OSError("disk full"),
+            ):
+                with self.assertRaises(KVStateError):
+                    kv.write("k", "v")
+
+    def test_kv_error_diagnostics_do_not_echo_secret_values(self) -> None:
+        secret = "SECRET-KV-PAYLOAD"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "kv_store.json"
+            kv = JsonKVStore(path)
+            kv.write("k", secret)
+            path.write_text('{"k":12345}', encoding="utf-8")
+            with self.assertRaises(KVStateError) as ctx:
+                kv.read("k")
+            self.assertNotIn(secret, str(ctx.exception))
+            self.assertNotIn("12345", str(ctx.exception))
+
     # ---------------------------------------------------------------- C5 client
     def test_client_requires_server_sid_and_exe(self) -> None:
         with self.assertRaises(NamedPipeSecurityError):
@@ -669,8 +1128,8 @@ class TestPhase23AUnit(unittest.TestCase):
             self.assertIn("token query failed", str(ctx.exception))
             self.assertEqual(fake.closed, [0xABC])
 
-        with self.subTest(case="pid changed during verification"):
-            fake = _FakeServerK32(pid=1234, pid_after=5678)
+        with self.subTest(case="pid reused during verification"):
+            fake = _FakeServerK32(pid=1234, creation_after=0x55667788)
             with patch(target, return_value=good_ident):
                 with self.assertRaises(NamedPipeSecurityError) as ctx:
                     _verify_server_process_identity(
@@ -680,8 +1139,8 @@ class TestPhase23AUnit(unittest.TestCase):
                         "S-1-5-21-1-2-3-1001",
                         r"C:\broker\broker.exe",
                     )
-            self.assertIn("changed during identity verification", str(ctx.exception))
-            self.assertEqual(fake.closed, [0xABC])
+            self.assertIn("PID was reused", str(ctx.exception))
+            self.assertEqual(fake.closed, [0xABC, 0xABC])
 
         with self.subTest(case="success"):
             fake = _FakeServerK32()
@@ -694,7 +1153,7 @@ class TestPhase23AUnit(unittest.TestCase):
                     r"C:\broker\broker.exe",
                 )
             self.assertEqual(ident.image_path, r"C:\broker\broker.exe")
-            self.assertEqual(fake.closed, [0xABC])
+            self.assertEqual(fake.closed, [0xABC, 0xABC])
 
 
 @unittest.skipUnless(sys.platform == "win32", "Native Windows Phase 2.3A/2.3B tests")
@@ -810,6 +1269,68 @@ class TestPhase23ABrokerNative(unittest.TestCase):
             finally:
                 client2.close()
                 broker2.stop()
+
+    def test_session_nonce_is_not_written_to_audit_log(self) -> None:
+        ident = current_process_identity()
+        pipe_name = build_session_pipe_name(ident.session_id, suffix=f"hyg_{uuid.uuid4().hex[:8]}")
+        cfg = NamedPipeSecurityConfig(
+            pipe_name=pipe_name,
+            server_sid=ident.user_sid,
+            allowed_client_sid=ident.user_sid,
+            expected_session_id=ident.session_id,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = Path(tmpdir) / "broker_state"
+            broker = DisposableBrokerServer(cfg, state, audit_key=b"k" * 32)
+            broker.start()
+            client = _client(pipe_name, ident)
+            try:
+                session = BrokerClientSession(client, session_id=ident.session_id)
+                resp = session.register()
+                self.assertTrue(resp["ok"], msg=resp)
+                nonce = session.nonce
+                self.assertTrue(nonce)
+            finally:
+                client.close()
+                broker.stop()
+            raw = (state / "audit_log.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn(nonce, raw)
+            self.assertIn("session_nonce_verifier", raw)
+            self.assertNotIn("session_nonce\":", raw)
+
+    def test_rejection_diagnostics_do_not_leak_request_secrets(self) -> None:
+        ident = current_process_identity()
+        pipe_name = build_session_pipe_name(ident.session_id, suffix=f"sec_{uuid.uuid4().hex[:8]}")
+        cfg = NamedPipeSecurityConfig(
+            pipe_name=pipe_name,
+            server_sid=ident.user_sid,
+            allowed_client_sid=ident.user_sid,
+            expected_session_id=ident.session_id,
+        )
+        secret = "LEAK-ME-NOT-" + uuid.uuid4().hex
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = Path(tmpdir) / "broker_state"
+            broker = DisposableBrokerServer(cfg, state, audit_key=b"k" * 32)
+            broker.start()
+            client = _client(pipe_name, ident)
+            try:
+                session = BrokerClientSession(client, session_id=ident.session_id)
+                self.assertTrue(session.register()["ok"])
+                # Malformed operation name and an extra secret-bearing key must
+                # never appear in audit records or in-memory diagnostics.
+                bad = session._envelope("not.allowlisted", {})
+                bad[secret] = secret
+                resp = client.request(bad)
+                self.assertFalse(resp["ok"])
+                self.assertEqual(resp["error_code"], "schema_violation")
+                self.assertNotIn(secret, str(resp))
+            finally:
+                client.close()
+                broker.stop()
+            raw = (state / "audit_log.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn(secret, raw)
+            for ev in list(broker.rejected_events):
+                self.assertNotIn(secret, ev)
 
     def test_pipe_squatting_and_identity_rejections(self) -> None:
         ident = current_process_identity()
@@ -1237,6 +1758,277 @@ class TestPhase23ABrokerNative(unittest.TestCase):
                     session.request("health.check", {})
             finally:
                 client.close()
+
+    def test_frame_deadline_tears_down_and_allows_reconnect(self) -> None:
+        ident = current_process_identity()
+        pipe_name = build_session_pipe_name(
+            ident.session_id, suffix=f"dl_{uuid.uuid4().hex[:8]}"
+        )
+        cfg = NamedPipeSecurityConfig(
+            pipe_name=pipe_name,
+            server_sid=ident.user_sid,
+            allowed_client_sid=ident.user_sid,
+            expected_session_id=ident.session_id,
+            frame_timeout_ms=700,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            broker = DisposableBrokerServer(
+                cfg, Path(tmpdir) / "deadline", audit_key=b"k" * 32
+            )
+            broker.start()
+            try:
+                # 1. Idle authenticated connection is closed after the deadline.
+                client = _client(pipe_name, ident)
+                session = BrokerClientSession(client, session_id=ident.session_id)
+                try:
+                    self.assertTrue(session.register()["ok"])
+                    time.sleep(1.2)  # > frame_timeout_ms
+                    with self.assertRaises(NamedPipeSecurityError):
+                        client.request(
+                            session._envelope("health.check", {}), timeout_ms=1500
+                        )
+                finally:
+                    client.close()
+                self.assertTrue(
+                    any("frame_deadline_exceeded" in ev for ev in broker.rejected_events),
+                    msg=list(broker.rejected_events),
+                )
+
+                # 2. Partial header (2 of 4 bytes) also hits the same deadline.
+                client2 = _client_retry(pipe_name, ident)
+                session2 = BrokerClientSession(
+                    client2, session_id=ident.session_id + 1
+                )
+                try:
+                    self.assertTrue(session2.register()["ok"])
+                    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    from jarvis_core.workers.prototype_p2_3a.named_pipe_ipc import (
+                        _overlapped_write_all,
+                    )
+
+                    _overlapped_write_all(k32, client2._handle, b"\x00\x00", 500)
+                    time.sleep(1.2)
+                    with self.assertRaises(NamedPipeSecurityError):
+                        client2.request(
+                            session2._envelope("health.check", {}), timeout_ms=1500
+                        )
+                finally:
+                    client2.close()
+
+                # 3. The broker is still usable after both teardowns.
+                client3 = _client_retry(pipe_name, ident)
+                session3 = BrokerClientSession(
+                    client3, session_id=ident.session_id + 2
+                )
+                try:
+                    self.assertTrue(session3.register()["ok"])
+                    self.assertTrue(session3.request("health.check", {})["ok"])
+                finally:
+                    client3.close()
+            finally:
+                broker.stop()
+
+    def test_corrupt_kv_isolation_keeps_serve_thread_alive(self) -> None:
+        ident = current_process_identity()
+        pipe_name = build_session_pipe_name(
+            ident.session_id, suffix=f"kv_{uuid.uuid4().hex[:8]}"
+        )
+        cfg = NamedPipeSecurityConfig(
+            pipe_name=pipe_name,
+            server_sid=ident.user_sid,
+            allowed_client_sid=ident.user_sid,
+            expected_session_id=ident.session_id,
+            frame_timeout_ms=5000,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = Path(tmpdir) / "kv"
+            broker = DisposableBrokerServer(cfg, state, audit_key=b"k" * 32)
+            broker.start()
+            client = _client(pipe_name, ident)
+            session = BrokerClientSession(client, session_id=ident.session_id)
+            try:
+                self.assertTrue(session.register()["ok"])
+
+                # C3: corrupt the durable KV while the broker is live.
+                (state / "kv_store.json").write_bytes(b'{"broken":')
+                r = session.request("test.read", {"key": "k"})
+                self.assertFalse(r["ok"], msg=r)
+                self.assertEqual(r["error_code"], "state_corruption")
+                w = session.request("test.write", {"key": "k", "value": "v"})
+                self.assertFalse(w["ok"], msg=w)
+                self.assertEqual(w["error_code"], "state_corruption")
+                # The serve thread survives and still answers.
+                self.assertTrue(session.request("health.check", {})["ok"])
+                self.assertTrue(broker._thread is not None and broker._thread.is_alive())
+            finally:
+                client.close()
+                broker.stop()
+
+    def test_rejected_frame_cap_terminates_connection(self) -> None:
+        ident = current_process_identity()
+        pipe_name = build_session_pipe_name(
+            ident.session_id, suffix=f"cap_{uuid.uuid4().hex[:8]}"
+        )
+        cfg = NamedPipeSecurityConfig(
+            pipe_name=pipe_name,
+            server_sid=ident.user_sid,
+            allowed_client_sid=ident.user_sid,
+            expected_session_id=ident.session_id,
+            max_rejected_frames_per_connection=2,
+            frame_timeout_ms=5000,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            broker = DisposableBrokerServer(
+                cfg, Path(tmpdir) / "cap", audit_key=b"k" * 32
+            )
+            broker.start()
+            client = _client(pipe_name, ident)
+            session = BrokerClientSession(client, session_id=ident.session_id)
+            try:
+                self.assertTrue(session.register()["ok"])
+                # Frames 1..max are answered; the over-cap frame may either be
+                # answered then torn down, or torn down mid-read.
+                for index in range(3):
+                    try:
+                        bad = session.request(
+                            "test.write", {"key": "../bad", "value": "x"}
+                        )
+                    except NamedPipeSecurityError:
+                        self.assertGreaterEqual(index, 2)
+                        break
+                    self.assertFalse(bad["ok"], msg=bad)
+                    self.assertEqual(bad["error_code"], "validation_error")
+                with self.assertRaises(NamedPipeSecurityError):
+                    client.request(
+                        session._envelope("health.check", {}), timeout_ms=1500
+                    )
+                self.assertTrue(
+                    any("rate_limit" in ev for ev in broker.rejected_events),
+                    msg=list(broker.rejected_events),
+                )
+            finally:
+                client.close()
+                broker.stop()
+
+    def test_broker_pipe_handle_absent_from_restricted_worker(self) -> None:
+        """C6: directly assert the restricted worker cannot see the broker pipe.
+
+        A deliberately inheritable named-pipe handle (modelling the broker pipe)
+        is visible to a normal child process, but must be absent from the
+        restricted worker spawned with the HANDLE_LIST allowlist. This is a
+        direct handle-table probe, not an inference from the SDDL/flag setup.
+        """
+        from ctypes import wintypes
+
+        class _SecurityAttributes(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateNamedPipeW.restype = wintypes.HANDLE
+        k32.CreateNamedPipeW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.GetProcessHandleCount.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.GetProcessHandleCount.restype = wintypes.BOOL
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+
+        def _handle_count() -> int:
+            count = wintypes.DWORD(0)
+            self.assertTrue(
+                k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(count))
+            )
+            return int(count.value)
+
+        pipe_name = r"\\.\pipe\OpenJarvisBrokerProto\handle_test_" + uuid.uuid4().hex
+        sa = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), None, 1)
+        pipe_h = k32.CreateNamedPipeW(
+            pipe_name, 0x3, 0x0, 1, 4096, 4096, 0, ctypes.byref(sa)
+        )
+        self.assertIsNotNone(pipe_h)
+        self.assertNotIn(int(pipe_h), (0, -1))
+
+        probe = "\n".join(
+            [
+                "import ctypes, json, subprocess, sys",
+                "k32 = ctypes.WinDLL('kernel32', use_last_error=True)",
+                "k32.GetNamedPipeInfo.argtypes = [ctypes.c_void_p] * 5",
+                "k32.GetNamedPipeInfo.restype = ctypes.c_int32",
+                "h = int(sys.argv[1])",
+                "present = bool(k32.GetNamedPipeInfo(ctypes.c_void_p(h), None, None, None, None))",
+                "blocked = False",
+                "try:",
+                "    subprocess.Popen([sys.executable, '-c', 'pass']).wait()",
+                "except OSError:",
+                "    blocked = True",
+                "print(json.dumps({'pipe_present': present, 'child_blocked': blocked}))",
+            ]
+        )
+        worker_cfg = RestrictedTokenConfig(
+            disable_max_privilege=True,
+            write_restricted=False,
+            use_restricted_sid=False,
+            active_process_limit=1,
+            restrict_child_processes=True,
+            ui_restrictions_mask=SAFE_JOB_UI_RESTRICTIONS,
+        )
+        baseline: int | None = None
+        try:
+            # Negative control: a normal child inherits the handle and can see it.
+            proc = subprocess.Popen(
+                [sys.executable, "-c", probe, str(int(pipe_h))],
+                close_fds=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            out, err = proc.communicate(timeout=10.0)
+            rc = proc.returncode
+            self.assertEqual(rc, 0, msg=f"err={err!r}")
+            control = json.loads(out.decode("utf-8").strip())
+            self.assertTrue(control["pipe_present"], msg=control)
+            self.assertFalse(control["child_blocked"], msg=control)
+
+            # Restricted worker: the pipe is absent and child processes blocked.
+            for idx in range(50):
+                h = spawn_restricted_worker_prototype(
+                    [sys.executable, "-c", probe, str(int(pipe_h))],
+                    worker_id=f"w-handle-{idx}",
+                    attempt_id=f"a-handle-{idx}",
+                    cfg=worker_cfg,
+                )
+                try:
+                    out, err, rc = h.communicate_bounded(
+                        b"", timeout_seconds=10.0, max_stdout_bytes=8192
+                    )
+                finally:
+                    h.terminate_tree()
+                self.assertEqual(rc, 0, msg=f"iter={idx} err={err!r}")
+                data = json.loads(out.decode("utf-8").strip())
+                self.assertFalse(data["pipe_present"], msg=f"iter={idx}: {data}")
+                self.assertTrue(data["child_blocked"], msg=f"iter={idx}: {data}")
+                if idx == 4:
+                    baseline = _handle_count()
+            self.assertIsNotNone(baseline)
+            self.assertLessEqual(
+                _handle_count() - baseline, 4, msg="Potential broker handle leak"
+            )
+        finally:
+            k32.CloseHandle(pipe_h)
 
     def test_bridge_with_open_broker_pipe_runs_uia_wpf_notepad_and_worker_isolated(self) -> None:
         ident = current_process_identity()

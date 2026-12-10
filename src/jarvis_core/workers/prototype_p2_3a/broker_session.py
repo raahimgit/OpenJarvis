@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import threading
 import uuid
 from collections import OrderedDict
@@ -39,6 +40,8 @@ MAX_SEEN_REQUEST_IDS_PER_SESSION = 4096
 MAX_GLOBAL_SEEN_REQUEST_IDS = 16384
 AUDIT_LOG_FILENAME = "audit_log.jsonl"
 AUDIT_KEY_FILENAME = "audit_key.bin"
+AUDIT_HEAD_FILENAME = "audit_head.json"
+AUDIT_HEAD_VERSION = 1
 
 REQUEST_ENVELOPE_KEYS = frozenset(
     {
@@ -74,6 +77,41 @@ class AuditPersistenceError(RuntimeError):
     """Raised when the durable audit log cannot be written or verified."""
 
 
+# Security diagnostics must never become a log-injection vector or echo raw
+# request/payload bytes. Control characters (including CR/LF) are escaped and
+# ANSI escape sequences are removed before any value reaches a log, audit
+# record, or client-visible error frame.
+MAX_DIAGNOSTIC_LEN = 512
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_diagnostic(value: Any, *, max_len: int = MAX_DIAGNOSTIC_LEN) -> str:
+    """Return a single-line, bounded, non-ANSI diagnostic string.
+
+    None of the callers may treat the result as a secret-safe redaction of
+    arbitrary data; instead, callers must not place secret-bearing values in
+    messages in the first place. This helper only prevents log injection and
+    unbounded/raw diagnostic echo.
+    """
+    text = value if isinstance(value, str) else str(value)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = _CONTROL_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
+    if len(text) > max_len:
+        text = text[:max_len] + "...[truncated]"
+    return text
+
+
+def _nonce_verifier(nonce: str) -> str:
+    """Return a non-reversible, constant-time-comparable verifier for a nonce.
+
+    Session nonces are 128-bit random values, so a domain-separated SHA-256
+    digest is safe to persist in the audit log and cannot be reversed into the
+    bearer token. Raw nonces stay in memory only.
+    """
+    return hashlib.sha256(b"openjarvis-session-nonce:" + nonce.encode("utf-8")).hexdigest()
+
+
 def utc_now_iso(now: Optional[datetime] = None) -> str:
     """Return an aware UTC timestamp in ISO-8601 form (``...+00:00``)."""
     dt = now if now is not None else datetime.now(timezone.utc)
@@ -97,7 +135,7 @@ def parse_utc_timestamp(
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError as exc:
-        raise FreshnessViolation(f"timestamp_utc is not ISO-8601: {value!r}") from exc
+        raise FreshnessViolation("timestamp_utc is not ISO-8601") from exc
     if parsed.tzinfo is None:
         raise FreshnessViolation("timestamp_utc must include a UTC offset")
     parsed_utc = parsed.astimezone(timezone.utc)
@@ -122,7 +160,7 @@ def parse_uuid(value: Any, *, field_name: str) -> str:
     try:
         return uuid.UUID(value).hex
     except (ValueError, AttributeError, TypeError) as exc:
-        raise BrokerValidationError(f"{field_name} is not a valid UUID: {value!r}") from exc
+        raise BrokerValidationError(f"{field_name} is not a valid UUID") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,17 +189,21 @@ def validate_request_schema(
         raise BrokerValidationError("request must be a JSON object")
     keys = set(req.keys())
     if keys != REQUEST_ENVELOPE_KEYS:
-        extra = sorted(keys - REQUEST_ENVELOPE_KEYS)
+        # Never echo untrusted extra key names: they may carry a secret. Only
+        # the count and the (fixed) set of missing field names are safe.
+        extra_count = len(keys - REQUEST_ENVELOPE_KEYS)
         missing = sorted(REQUEST_ENVELOPE_KEYS - keys)
-        raise BrokerValidationError(f"Invalid request keys extra={extra} missing={missing}")
+        raise BrokerValidationError(
+            f"Invalid request keys (unexpected={extra_count}, missing={missing})"
+        )
     if req["protocol_version"] != expected_protocol:
-        raise BrokerValidationError(f"Unsupported protocol_version={req['protocol_version']!r}")
+        # Do not echo the untrusted value: a secret-bearing frame must never be
+        # reproduced in an error or audit record.
+        raise BrokerValidationError("Unsupported protocol_version")
 
     session_id = req["session_id"]
     if not isinstance(session_id, int) or isinstance(session_id, bool) or session_id <= 0:
-        raise BrokerValidationError(
-            f"session_id must be a positive integer, got {session_id!r}"
-        )
+        raise BrokerValidationError("session_id must be a positive integer")
 
     request_id_raw = req["request_id"]
     request_id = parse_uuid(request_id_raw, field_name="request_id")
@@ -170,9 +212,7 @@ def validate_request_schema(
 
     sequence_no = req["sequence_no"]
     if not isinstance(sequence_no, int) or isinstance(sequence_no, bool) or sequence_no <= 0:
-        raise BrokerValidationError(
-            f"sequence_no must be a positive integer, got {sequence_no!r}"
-        )
+        raise BrokerValidationError("sequence_no must be a positive integer")
 
     timestamp_utc = parse_utc_timestamp(
         req["timestamp_utc"], now=now, max_skew_seconds=max_skew_seconds
@@ -252,6 +292,7 @@ class AuditLog:
         self._dir = Path(state_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._path = self._dir / AUDIT_LOG_FILENAME
+        self._head_path = self._dir / AUDIT_HEAD_FILENAME
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._lock = threading.RLock()
         self._key = bytes(key) if key is not None else _load_or_create_audit_key(
@@ -263,6 +304,9 @@ class AuditLog:
         self._seq = 0
         self._last_hash = "0" * 64
         self._load_and_verify()
+        # Persist the head even for an empty log so deleting the log (while the
+        # head survives) is detected as truncation on the next startup.
+        self._write_head()
 
     @property
     def path(self) -> Path:
@@ -288,8 +332,70 @@ class AuditLog:
     def _compute_hash(self, record: Dict[str, Any]) -> str:
         return hmac.new(self._key, self._canonical(record), hashlib.sha256).hexdigest()
 
+    def _fsync_dir(self) -> None:
+        try:
+            fd = os.open(str(self._dir), os.O_RDONLY)
+        except OSError:
+            # Windows cannot open a directory with os.open; best-effort there.
+            return
+        try:
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+    def _read_head(self) -> Optional[Tuple[int, str]]:
+        if not self._head_path.exists():
+            return None
+        try:
+            obj = json.loads(self._head_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise AuditPersistenceError(
+                f"Cannot read audit head {self._head_path}: {exc}"
+            ) from exc
+        if not isinstance(obj, dict) or obj.get("version") != AUDIT_HEAD_VERSION:
+            raise AuditPersistenceError("Audit head is malformed or has an unknown version")
+        seq = obj.get("audit_seq")
+        head_hash = obj.get("record_hash")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise AuditPersistenceError("Audit head has an invalid audit_seq")
+        if (
+            not isinstance(head_hash, str)
+            or len(head_hash) != 64
+            or any(ch not in "0123456789abcdef" for ch in head_hash.lower())
+        ):
+            raise AuditPersistenceError("Audit head has an invalid record_hash")
+        return seq, head_hash.lower()
+
+    def _write_head(self) -> None:
+        payload = {
+            "version": AUDIT_HEAD_VERSION,
+            "audit_seq": self._seq,
+            "record_hash": self._last_hash,
+        }
+        tmp = self._head_path.with_name(self._head_path.name + ".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+                )
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._head_path)
+        except OSError as exc:
+            raise AuditPersistenceError(f"Failed to persist audit head: {exc}") from exc
+        self._fsync_dir()
+
     def _load_and_verify(self) -> None:
+        head = self._read_head()
         if not self._path.exists():
+            if head is not None and head[0] != 0:
+                raise AuditPersistenceError(
+                    f"Audit log {self._path} is missing but the head records "
+                    f"{head[0]} entries (truncation/deletion detected)"
+                )
             return
         try:
             raw = self._path.read_text(encoding="utf-8")
@@ -318,8 +424,13 @@ class AuditLog:
             ):
                 raise AuditPersistenceError(f"Audit hash mismatch at line {lineno}")
             record["record_hash"] = stored_hash
+            raw_seq = record.get("audit_seq", 0)
+            if isinstance(raw_seq, bool):
+                raise AuditPersistenceError(
+                    f"Audit log line {lineno} has invalid audit_seq"
+                )
             try:
-                seq_val = int(record.get("audit_seq", 0))
+                seq_val = int(raw_seq)
             except (TypeError, ValueError) as exc:
                 raise AuditPersistenceError(
                     f"Audit log line {lineno} has invalid audit_seq"
@@ -332,6 +443,20 @@ class AuditLog:
             self._records.append(record)
             self._seq = seq_val
             self._last_hash = stored_hash
+        if head is None:
+            if self._seq > 0:
+                raise AuditPersistenceError(
+                    f"Audit log {self._path} has records but the head file is missing"
+                )
+            return
+        if head[0] > self._seq:
+            raise AuditPersistenceError(
+                f"Audit log was truncated: head seq={head[0]} but log has {self._seq} entries"
+            )
+        if head[0] == self._seq and head[1] != self._last_hash:
+            raise AuditPersistenceError("Audit head hash does not match the log tail")
+        # head[0] < self._seq is the benign crash window: the record was fsynced
+        # but the head update was not. The caller rewrites the head after load.
 
     def append(self, event: str, fields: Dict[str, Any]) -> Dict[str, Any]:
         """Append one durable record; raise :class:`AuditPersistenceError` on failure."""
@@ -358,6 +483,7 @@ class AuditLog:
             self._records.append(record)
             self._seq += 1
             self._last_hash = record["record_hash"]
+            self._write_head()
             return dict(record)
 
 
@@ -369,6 +495,7 @@ class SessionState:
         "user_sid",
         "logon_session_id",
         "nonce",
+        "nonce_verifier",
         "last_seq",
         "seen_request_ids",
         "created_at",
@@ -388,7 +515,10 @@ class SessionState:
         self.session_id = session_id
         self.user_sid = user_sid
         self.logon_session_id = logon_session_id
+        # The raw nonce lives in memory only. After an audit rebuild we retain
+        # just its non-reversible verifier until the bearer proves possession.
         self.nonce = nonce
+        self.nonce_verifier = _nonce_verifier(nonce) if nonce else ""
         self.last_seq = 0
         self.seen_request_ids: "OrderedDict[str, None]" = OrderedDict()
         self.created_at = 0.0
@@ -444,13 +574,29 @@ class SessionRegistry:
                 if not isinstance(session_id, int) or isinstance(session_id, bool):
                     continue
                 if event == "session_registered":
+                    verifier = rec.get("session_nonce_verifier")
+                    if verifier is None:
+                        # Legacy logs stored the raw nonce. Never keep that raw
+                        # bearer in restored state; convert it to a verifier.
+                        legacy_nonce = rec.get("session_nonce")
+                        verifier = (
+                            _nonce_verifier(legacy_nonce)
+                            if isinstance(legacy_nonce, str) and legacy_nonce
+                            else ""
+                        )
+                    if not isinstance(verifier, str) or not re.fullmatch(
+                        r"[0-9a-f]{64}", verifier.lower()
+                    ):
+                        raise AuditPersistenceError(
+                            f"session_registered for {session_id} has invalid session nonce verifier"
+                        )
                     state = self._sessions.get(session_id)
                     if state is None:
                         state = SessionState(
                             session_id=session_id,
                             user_sid=str(rec.get("peer_sid") or ""),
                             logon_session_id=int(rec.get("logon_session_id") or 0),
-                            nonce=str(rec.get("session_nonce") or ""),
+                            nonce="",
                         )
                         state.created_at = _iso_to_epoch(rec.get("timestamp_utc"))
                         self._sessions[session_id] = state
@@ -458,7 +604,30 @@ class SessionRegistry:
                     state.logon_session_id = int(
                         rec.get("logon_session_id") or state.logon_session_id
                     )
-                    state.nonce = str(rec.get("session_nonce") or state.nonce)
+                    state.nonce_verifier = verifier.lower()
+                    state.nonce = ""
+                    # The registration itself consumes a sequence number. The
+                    # record carries the post-commit value so a session that
+                    # only registered can still resume after a restart.
+                    reg_seq = rec.get("last_seq")
+                    if reg_seq is not None:
+                        if (
+                            not isinstance(reg_seq, int)
+                            or isinstance(reg_seq, bool)
+                            or reg_seq < 0
+                        ):
+                            raise AuditPersistenceError(
+                                f"session_registered for {session_id} has invalid last_seq"
+                            )
+                        if reg_seq > state.last_seq:
+                            state.last_seq = reg_seq
+                    reg_request_id = rec.get("request_id")
+                    if reg_request_id is not None:
+                        if not isinstance(reg_request_id, str) or not reg_request_id:
+                            raise AuditPersistenceError(
+                                f"session_registered for {session_id} has invalid request_id"
+                            )
+                        self._remember(state, reg_request_id)
                     state.last_seen = _iso_to_epoch(rec.get("timestamp_utc"))
                     state.terminated = False
                     state.termination_reason = ""
@@ -468,10 +637,22 @@ class SessionRegistry:
                         continue
                     request_id = rec.get("request_id")
                     sequence_no = rec.get("sequence_no")
-                    if isinstance(sequence_no, int) and not isinstance(sequence_no, bool):
+                    if sequence_no is not None:
+                        if (
+                            not isinstance(sequence_no, int)
+                            or isinstance(sequence_no, bool)
+                            or sequence_no < 0
+                        ):
+                            raise AuditPersistenceError(
+                                f"request_accepted for {session_id} has invalid sequence_no"
+                            )
                         if sequence_no > state.last_seq:
                             state.last_seq = sequence_no
-                    if isinstance(request_id, str) and request_id:
+                    if request_id is not None:
+                        if not isinstance(request_id, str) or not request_id:
+                            raise AuditPersistenceError(
+                                f"request_accepted for {session_id} has invalid request_id"
+                            )
                         self._remember(state, request_id)
                     state.last_seen = _iso_to_epoch(rec.get("timestamp_utc"))
                 elif event == "session_terminated":
@@ -498,12 +679,14 @@ class SessionRegistry:
         with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
+                nonce = uuid.uuid4().hex
                 state = SessionState(
                     session_id=session_id,
                     user_sid=peer_sid,
                     logon_session_id=logon_session_id,
-                    nonce=uuid.uuid4().hex,
+                    nonce=nonce,
                 )
+                state.nonce_verifier = _nonce_verifier(nonce)
                 state.created_at = now_epoch
                 state.last_seen = now_epoch
                 state.last_pid = peer_pid
@@ -521,10 +704,16 @@ class SessionRegistry:
                 state.terminated = True
                 state.termination_reason = "stale"
                 raise SessionViolation(f"session {session_id} expired")
-            if resume_nonce is None or not hmac.compare_digest(
-                str(resume_nonce), state.nonce
+            if resume_nonce is None:
+                raise SessionViolation("invalid or missing resume nonce")
+            # Compare a non-reversible verifier so the raw nonce never has to
+            # be persisted. A rebuilt session has no raw nonce until a client
+            # proves possession here.
+            if not state.nonce_verifier or not hmac.compare_digest(
+                _nonce_verifier(str(resume_nonce)), state.nonce_verifier
             ):
                 raise SessionViolation("invalid or missing resume nonce")
+            state.nonce = str(resume_nonce)
             state.last_seen = now_epoch
             state.last_pid = peer_pid
             return state, False
@@ -571,9 +760,7 @@ class SessionRegistry:
             if now_epoch - state.last_seen > self._ttl:
                 raise SessionViolation(f"session {session_id} expired")
             if request_id in state.seen_request_ids or request_id in self._global_seen:
-                raise ReplayViolation(
-                    f"Replay detected: duplicate request_id={request_id!r}"
-                )
+                raise ReplayViolation("Replay detected: duplicate request id")
             expected = state.last_seq + 1
             if sequence_no != expected:
                 raise ReplayViolation(
