@@ -40,6 +40,10 @@ from jarvis_core.contracts.observation import (
     ObservationMethod,
     ObservationRecord,
 )
+from jarvis_core.contracts.native_approval import (
+    ApprovalChallengeState,
+    NativeApprovalChallenge,
+)
 from jarvis_core.contracts.permission import (
     ApprovalMethod,
     ApprovalOutcome,
@@ -58,7 +62,7 @@ from jarvis_core.contracts.verification import (
 from jarvis_core.lifecycle.policy import sign_decision
 from jarvis_core.ports.executor import SigningKeyProviderPort
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 
 class StatePersistenceError(RuntimeError):
@@ -624,6 +628,23 @@ CREATE TABLE IF NOT EXISTS tasks (
     payload_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS native_approval_challenges (
+    challenge_id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    plan_digest TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    nonce TEXT NOT NULL UNIQUE,
+    created_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    state TEXT NOT NULL,
+    decision TEXT,
+    decided_at_utc TEXT,
+    version TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_native_approval_task_state
+    ON native_approval_challenges(task_id, state);
+
 CREATE TABLE IF NOT EXISTS actions (
     action_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES tasks(task_id),
@@ -942,6 +963,132 @@ class SqliteJarvisStore:
                 (task_id,),
             ).fetchall()
             return [_action_from_json(r[0]) for r in rows]
+
+    def create_native_approval_challenge(
+        self, challenge: NativeApprovalChallenge
+    ) -> None:
+        """Persist a challenge and invalidate any older pending task challenge."""
+        with self.transaction():
+            self._conn.execute(
+                "UPDATE native_approval_challenges SET state = ? "
+                "WHERE task_id = ? AND state = ?",
+                (
+                    ApprovalChallengeState.SUPERSEDED.value,
+                    challenge.task_id,
+                    ApprovalChallengeState.PENDING.value,
+                ),
+            )
+            self._conn.execute(
+                """INSERT INTO native_approval_challenges (
+                    challenge_id, proposal_id, task_id, plan_digest, principal_id,
+                    nonce, created_at_utc, expires_at_utc, state, decision,
+                    decided_at_utc, version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    challenge.challenge_id,
+                    challenge.proposal_id,
+                    challenge.task_id,
+                    challenge.plan_digest,
+                    challenge.principal_id,
+                    challenge.nonce,
+                    challenge.created_at_utc,
+                    challenge.expires_at_utc,
+                    challenge.state.value,
+                    challenge.decision,
+                    challenge.decided_at_utc,
+                    challenge.version,
+                ),
+            )
+
+    def get_native_approval_challenge(
+        self, challenge_id: str
+    ) -> Optional[NativeApprovalChallenge]:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT challenge_id, proposal_id, task_id, plan_digest,
+                    principal_id, nonce, created_at_utc, expires_at_utc, state,
+                    decision, decided_at_utc, version
+                    FROM native_approval_challenges WHERE challenge_id = ?""",
+                (challenge_id,),
+            ).fetchone()
+        return self._native_challenge_from_row(row) if row else None
+
+    def get_approved_native_challenge(
+        self, *, task_id: str, plan_digest: str, principal_id: str
+    ) -> Optional[NativeApprovalChallenge]:
+        """Find durable explicit approval evidence matching one task plan/principal."""
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT challenge_id, proposal_id, task_id, plan_digest,
+                    principal_id, nonce, created_at_utc, expires_at_utc, state,
+                    decision, decided_at_utc, version
+                    FROM native_approval_challenges
+                    WHERE task_id = ? AND plan_digest = ? AND principal_id = ?
+                      AND state = ? AND decision = 'approve'
+                    ORDER BY decided_at_utc DESC LIMIT 1""",
+                (
+                    task_id, plan_digest, principal_id,
+                    ApprovalChallengeState.APPROVED.value,
+                ),
+            ).fetchone()
+        return self._native_challenge_from_row(row) if row else None
+
+    @staticmethod
+    def _native_challenge_from_row(row) -> NativeApprovalChallenge:
+        return NativeApprovalChallenge(
+            challenge_id=row[0], proposal_id=row[1], task_id=row[2],
+            plan_digest=row[3], principal_id=row[4], nonce=row[5],
+            created_at_utc=row[6], expires_at_utc=row[7],
+            state=ApprovalChallengeState(row[8]), decision=row[9],
+            decided_at_utc=row[10], version=row[11],
+        )
+
+    def consume_native_approval_challenge(
+        self,
+        *,
+        challenge_id: str,
+        proposal_id: str,
+        task_id: str,
+        plan_digest: str,
+        principal_id: str,
+        nonce: str,
+        expires_at_utc: str,
+        decision: str,
+        now_utc: str,
+    ) -> bool:
+        """Atomically consume a matching, unexpired, one-time challenge."""
+        if decision not in {"approve", "deny", "cancel"}:
+            return False
+        target_state = {
+            "approve": ApprovalChallengeState.APPROVED,
+            "deny": ApprovalChallengeState.DENIED,
+            "cancel": ApprovalChallengeState.CANCELLED,
+        }[decision]
+        with self.transaction():
+            cursor = self._conn.execute(
+                """UPDATE native_approval_challenges
+                   SET state = ?, decision = ?, decided_at_utc = ?
+                   WHERE challenge_id = ? AND proposal_id = ? AND task_id = ?
+                     AND plan_digest = ? AND principal_id = ? AND nonce = ?
+                     AND expires_at_utc = ? AND state = ? AND expires_at_utc > ?""",
+                (
+                    target_state.value, decision, now_utc, challenge_id,
+                    proposal_id, task_id, plan_digest, principal_id, nonce,
+                    expires_at_utc,
+                    ApprovalChallengeState.PENDING.value, now_utc,
+                ),
+            )
+            if cursor.rowcount == 0:
+                self._conn.execute(
+                    """UPDATE native_approval_challenges SET state = ?
+                       WHERE challenge_id = ? AND state = ? AND expires_at_utc <= ?""",
+                    (
+                        ApprovalChallengeState.EXPIRED.value, challenge_id,
+                        ApprovalChallengeState.PENDING.value, now_utc,
+                    ),
+                )
+                return False
+            return True
 
     def save_attempt(self, attempt: AttemptRecord) -> None:
         with self.transaction():

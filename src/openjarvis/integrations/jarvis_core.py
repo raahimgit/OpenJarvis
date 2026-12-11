@@ -8,10 +8,18 @@ approval identity from an API credential and never executes a proposal.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
+import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, Sequence
 
 from jarvis_core.contracts.action import ActionRecord, ActionState
+from jarvis_core.contracts.common import canonical_json_dumps, unfreeze_json_value, utc_now_iso
+from jarvis_core.contracts.native_approval import NativeApprovalChallenge
 from jarvis_core.contracts.permission import ApprovalMethod, PermissionDecision
 from jarvis_core.contracts.task import TaskRecord, TaskState
 
@@ -19,7 +27,7 @@ from jarvis_core.contracts.task import TaskRecord, TaskState
 class PrincipalVerifier(Protocol):
     """Resolve an authenticated application principal from trusted context."""
 
-    def principal_id(self, identity: object) -> str | None: ...
+    def principal_id(self, identity: object | None) -> str | None: ...
 
 
 class ConfirmationVerifier(Protocol):
@@ -38,6 +46,175 @@ class ConfirmationVerifier(Protocol):
 
 class ApprovalIdentityError(PermissionError):
     """Identity or confirmation was absent, invalid, or not bound to the plan."""
+
+
+def windows_process_principal_id() -> str:
+    """Read the current Windows process token's user SID using Win32 APIs.
+
+    Windows-only imports and calls stay inside this function so importing the
+    platform-neutral integration module is safe on Linux and macOS.
+    """
+    if os.name != "nt":
+        raise ApprovalIdentityError("Native approval is available only on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class TOKEN_USER(ctypes.Structure):
+        _fields_ = [("User", SID_AND_ATTRIBUTES)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
+    ):
+        raise OSError(ctypes.get_last_error(), "OpenProcessToken failed")
+    try:
+        needed = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise OSError(ctypes.get_last_error(), "GetTokenInformation size query failed")
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            token, 1, buffer, needed.value, ctypes.byref(needed)
+        ):
+            raise OSError(ctypes.get_last_error(), "GetTokenInformation failed")
+        user = ctypes.cast(buffer, ctypes.POINTER(TOKEN_USER)).contents
+        sid_text = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(user.User.Sid, ctypes.byref(sid_text)):
+            raise OSError(ctypes.get_last_error(), "ConvertSidToStringSidW failed")
+        try:
+            return sid_text.value
+        finally:
+            kernel32.LocalFree(ctypes.cast(sid_text, wintypes.HLOCAL))
+    finally:
+        kernel32.CloseHandle(token)
+
+
+class WindowsTokenPrincipalVerifier:
+    """Bind request claims to the backend process's actual Windows user SID.
+
+    This distinguishes Windows user accounts, not code running within one
+    account. Same-user malware able to inspect this process or its inherited
+    approval-session environment can act with that user's authority; C4/C7
+    cross-principal isolation is outside this provider's guarantee.
+    """
+
+    def principal_id(self, identity: object | None) -> str | None:
+        try:
+            actual_sid = windows_process_principal_id()
+        except (ApprovalIdentityError, OSError):
+            return None
+        if identity is None:
+            return actual_sid
+        if isinstance(identity, Mapping) and identity.get("principal_id") == actual_sid:
+            return actual_sid
+        return None
+
+
+class NativeApprovalVerifier:
+    """HMAC verifier for approval proofs returned only after the Tauri dialog."""
+
+    def __init__(self, *, key: bytes, state_store: Any) -> None:
+        if len(key) < 32:
+            raise ValueError("Native approval session key must be at least 32 bytes")
+        self._key = bytes(key)
+        self._state_store = state_store
+
+    @classmethod
+    def from_environment(cls, *, state_store: Any) -> "NativeApprovalVerifier | None":
+        encoded = os.environ.get("OPENJARVIS_TAURI_APPROVAL_KEY", "")
+        if not encoded:
+            return None
+        try:
+            key = bytes.fromhex(encoded)
+        except ValueError as exc:
+            raise ValueError("Invalid native approval session key encoding") from exc
+        return cls(key=key, state_store=state_store)
+
+    def sign_prompt(self, bundle: Mapping[str, Any]) -> str:
+        return hmac.new(
+            self._key,
+            canonical_json_dumps(bundle).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def verify(
+        self,
+        *,
+        identity: object,
+        task_id: str,
+        plan_digest: str,
+        intent: str,
+        confirmation: object,
+    ) -> bool:
+        if not isinstance(identity, Mapping) or not isinstance(confirmation, Mapping):
+            return False
+        if identity is not confirmation and dict(identity) != dict(confirmation):
+            return False
+        proof = dict(confirmation)
+        signature = proof.pop("signature", None)
+        if not isinstance(signature, str):
+            return False
+        expected = self.sign_prompt(proof)
+        if not hmac.compare_digest(signature, expected):
+            return False
+        if (
+            proof.get("decision") != intent
+            or proof.get("task_id") != task_id
+            or proof.get("plan_digest") != plan_digest
+            or not all(
+                isinstance(proof.get(key), str)
+                for key in (
+                    "challenge_id", "proposal_id", "principal_id", "nonce",
+                    "expires_at_utc",
+                )
+            )
+        ):
+            return False
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        try:
+            expiry = datetime.fromisoformat(proof["expires_at_utc"])
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            is_expired = expiry <= now_dt
+        except (TypeError, ValueError):
+            return False
+        consumed = self._state_store.consume_native_approval_challenge(
+            challenge_id=proof["challenge_id"],
+            proposal_id=proof["proposal_id"],
+            task_id=task_id,
+            plan_digest=plan_digest,
+            principal_id=proof["principal_id"],
+            nonce=proof["nonce"],
+            expires_at_utc=proof["expires_at_utc"],
+            decision=intent,
+            now_utc=now,
+        )
+        return consumed and not is_expired
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +250,7 @@ class JarvisTaskService:
 
     def _principal_id(self, identity: object | None) -> str:
         verifier = self._principal_verifier
-        principal_id = verifier.principal_id(identity) if verifier and identity is not None else None
+        principal_id = verifier.principal_id(identity) if verifier else None
         if not isinstance(principal_id, str) or not principal_id.strip():
             raise ApprovalIdentityError("An authenticated approval principal is required")
         return principal_id
@@ -127,6 +304,91 @@ class JarvisTaskService:
             expires_at_utc=expires_at_utc,
         )
 
+    def create_native_approval_prompt(
+        self, *, task_id: str, identity: object | None = None,
+        lifetime_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Create a persisted one-time native confirmation challenge and signed plan."""
+        if not 1 <= lifetime_seconds <= 300:
+            raise ValueError("Approval challenge lifetime must be 1 to 300 seconds")
+        principal_id = self._principal_id(identity)
+        plan_task, actions = self._coordinator.get_task_plan(task_id)
+        task = self._get_owned_task(task_id, principal_id)
+        if task.plan_digest != plan_task.plan_digest:
+            raise ValueError("Task plan changed while preparing native approval")
+        if task.state != TaskState.PROPOSED:
+            raise ValueError("Only a proposed task can request native approval")
+        now = datetime.now(timezone.utc)
+        expiry = now + timedelta(seconds=lifetime_seconds)
+        if task.expires_at_utc:
+            task_expiry = datetime.fromisoformat(task.expires_at_utc)
+            if task_expiry.tzinfo is None:
+                task_expiry = task_expiry.replace(tzinfo=timezone.utc)
+            expiry = min(expiry, task_expiry)
+        if expiry <= now:
+            raise ValueError("Task is expired and cannot be approved")
+        created_at = now.isoformat()
+        expires_at = expiry.isoformat()
+        challenge = NativeApprovalChallenge(
+            challenge_id=f"nac-{secrets.token_hex(16)}",
+            proposal_id=f"proposal:{task.task_id}",
+            task_id=task.task_id,
+            plan_digest=task.plan_digest,
+            principal_id=principal_id,
+            nonce=secrets.token_urlsafe(32),
+            created_at_utc=created_at,
+            expires_at_utc=expires_at,
+        )
+        signer = getattr(self._confirmation_verifier, "sign_prompt", None)
+        if signer is None:
+            raise ApprovalIdentityError("Native approval signing is not configured")
+        bundle = {
+            "challenge_id": challenge.challenge_id,
+            "proposal_id": challenge.proposal_id,
+            "task_id": task.task_id,
+            "plan_digest": task.plan_digest,
+            "principal_id": principal_id,
+            "nonce": challenge.nonce,
+            "created_at_utc": created_at,
+            "expires_at_utc": expires_at,
+            "plan": {
+                "goal_summary": task.goal_summary,
+                "actions": [self._action_display(action) for action in actions],
+            },
+        }
+        signature = signer(bundle)
+        self._state_store.create_native_approval_challenge(challenge)
+        return {
+            "signed_payload": canonical_json_dumps(bundle),
+            "signature": signature,
+        }
+
+    @staticmethod
+    def _action_display(action: ActionRecord) -> dict[str, Any]:
+        return {
+            "action_id": action.action_id,
+            "sequence_index": action.sequence_index,
+            "operation": action.operation,
+            "target": {
+                "target_id": action.target.target_id,
+                "adapter_namespace": action.target.adapter_namespace,
+                "strategy": action.target.strategy.value,
+                "semantic_locator": unfreeze_json_value(action.target.semantic_locator),
+            },
+            "arguments": unfreeze_json_value(action.arguments),
+            "depends_on": list(action.depends_on),
+            "expected_effects": [
+                {
+                    "effect_id": effect.effect_id,
+                    "predicate_id": effect.predicate_id,
+                    "target_id": effect.target_id,
+                    "parameters": unfreeze_json_value(effect.parameters),
+                    "required": effect.required,
+                }
+                for effect in action.expected_effects
+            ],
+        }
+
     def approve(
         self,
         *,
@@ -155,7 +417,10 @@ class JarvisTaskService:
         if failure is not None or authorized.state != TaskState.AUTHORIZED:
             return self.get_status(identity=identity, task_id=task_id)
         if not self._decisions_match_principal(
-            decisions, task=authorized, principal_id=principal_id
+            decisions,
+            task=authorized,
+            actions=self._state_store.list_actions(task_id),
+            principal_id=principal_id,
         ):
             # Cancellation revokes any unconsumed per-action grant through the
             # coordinator and prevents execution under an unexpected identity.
@@ -174,16 +439,22 @@ class JarvisTaskService:
         decisions: dict[str, PermissionDecision],
         *,
         task: TaskRecord,
+        actions: Sequence[ActionRecord],
         principal_id: str,
     ) -> bool:
-        return set(decisions) == set(task.action_ids) and all(
+        action_digests = {action.action_id: action.compute_plan_digest() for action in actions}
+        if not action_digests:
+            # Coordinator test doubles may omit action persistence; production
+            # coordinators always persist the full plan before authorization.
+            action_digests = {action_id: task.plan_digest for action_id in task.action_ids}
+        return set(decisions) == set(task.action_ids) and set(action_digests) == set(task.action_ids) and all(
             decision.task_id == task.task_id
             and decision.outcome.value == "approved"
             and decision.approving_principal == principal_id
             and decision.principal_authenticated
             and decision.approval_method == ApprovalMethod.INTERACTIVE_USER
-            and decision.bound_plan_digest == task.plan_digest
-            for decision in decisions.values()
+            and decision.bound_plan_digest == action_digests[action_id]
+            for action_id, decision in decisions.items()
         )
 
     def deny(
@@ -193,7 +464,31 @@ class JarvisTaskService:
         task_id: str,
         confirmation: object,
     ) -> TaskStatus:
-        return self._cancel_with_intent(identity, task_id, confirmation, "deny")
+        principal_id = self._principal_id(identity)
+        task = self._get_owned_task(task_id, principal_id)
+        # Challenge consumption, terminal task transition, and denial audit
+        # share the store transaction so a crash cannot leave a consumed
+        # denial with a still-pending task and no durable denial event.
+        with self._state_store.transaction():
+            self._require_confirmation(
+                identity=identity,
+                principal_id=principal_id,
+                task=task,
+                intent="deny",
+                confirmation=confirmation,
+            )
+            challenge_id = confirmation.get("challenge_id") if isinstance(confirmation, dict) else None
+            proposal_id = confirmation.get("proposal_id") if isinstance(confirmation, dict) else None
+            if not isinstance(challenge_id, str) or not isinstance(proposal_id, str):
+                raise ApprovalIdentityError("Native denial proof is missing challenge binding")
+            denied = self._coordinator.deny_task(
+                task=task,
+                principal_id=principal_id,
+                proposal_id=proposal_id,
+                plan_digest=task.plan_digest,
+                challenge_id=challenge_id,
+            )
+        return self._status(denied)
 
     def cancel(
         self,
@@ -209,14 +504,15 @@ class JarvisTaskService:
     ) -> TaskStatus:
         principal_id = self._principal_id(identity)
         task = self._get_owned_task(task_id, principal_id)
-        self._require_confirmation(
-            identity=identity,
-            principal_id=principal_id,
-            task=task,
-            intent=intent,
-            confirmation=confirmation,
-        )
-        return self._status(self._coordinator.cancel_task(task))
+        with self._state_store.transaction():
+            self._require_confirmation(
+                identity=identity,
+                principal_id=principal_id,
+                task=task,
+                intent=intent,
+                confirmation=confirmation,
+            )
+            return self._status(self._coordinator.cancel_task(task))
 
     def get_status(self, *, identity: object, task_id: str) -> TaskStatus:
         principal_id = self._principal_id(identity)

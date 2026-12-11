@@ -24,6 +24,10 @@ from jarvis_core.contracts.observation import (
     ObservationMethod,
     ObservationRecord,
 )
+from jarvis_core.contracts.native_approval import (
+    ApprovalChallengeState,
+    NativeApprovalChallenge,
+)
 from jarvis_core.contracts.permission import (
     ApprovalMethod,
     ApprovalOutcome,
@@ -49,6 +53,7 @@ __all__ = [
     "ActionState",
     "ApprovalMethod",
     "ApprovalOutcome",
+    "ApprovalChallengeState",
     "ApprovalScope",
     "AttemptRecord",
     "AttemptState",
@@ -65,6 +70,7 @@ __all__ = [
     "ObservationCompleteness",
     "ObservationMethod",
     "ObservationRecord",
+    "NativeApprovalChallenge",
     "PermissionDecision",
     "PermissionGrantState",
     "PermissionRequest",

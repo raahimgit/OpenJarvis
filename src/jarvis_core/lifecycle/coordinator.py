@@ -299,6 +299,17 @@ class JarvisCoordinator:
             self._emit_audit(event_type="task_proposed", task=task, payload={"action_count": len(ordered_actions)})
         return task
 
+    def get_task_plan(
+        self, task_id: str
+    ) -> Tuple[TaskRecord, Tuple[ActionRecord, ...]]:
+        """Return the persisted immutable plan after coordinator validation."""
+        task = self._state_store.get_task(task_id)
+        if task is None:
+            raise KeyError(f"Unknown Jarvis Core task: {task_id}")
+        actions = tuple(self._state_store.list_actions(task_id))
+        self._validate_task_plan(task, actions)
+        return task, actions
+
     def authorize_action(
         self,
         *,
@@ -1434,6 +1445,38 @@ class JarvisCoordinator:
             task = self._transition_task(task, target_state)
             self._emit_audit(event_type=f"task_{task.state.value}", task=task)
         return task
+
+    def deny_task(
+        self,
+        *,
+        task: TaskRecord,
+        principal_id: str,
+        proposal_id: str,
+        plan_digest: str,
+        challenge_id: str,
+    ) -> TaskRecord:
+        """Persist an explicit human denial as a distinct terminal outcome."""
+        task = self._latest_task(task)
+        if task.state != TaskState.PROPOSED:
+            raise ValueError("Only a proposed task can be denied")
+        if task.initiated_by != principal_id:
+            raise PermissionError("Only the proposing principal can deny this task")
+        if task.plan_digest != plan_digest:
+            raise ValueError("Denial does not match the immutable task plan")
+        self._validate_task_plan(task, self._state_store.list_actions(task.task_id))
+        with self._state_store.transaction():
+            denied = self._transition_task(task, TaskState.DENIED)
+            self._emit_audit(
+                event_type="task_denied",
+                task=denied,
+                payload={
+                    "principal_id": principal_id,
+                    "proposal_id": proposal_id,
+                    "plan_digest": plan_digest,
+                    "challenge_id": challenge_id,
+                },
+            )
+        return denied
 
     def aggregate_task_state(self, task: TaskRecord) -> TaskRecord:
         """Aggregate action outcomes into TaskRecord, strictly enforcing TASK_TRANSITIONS."""

@@ -2819,11 +2819,14 @@ name = "openjarvis-desktop"
 version = "1.0.1"
 dependencies = [
  "dispatch",
+	"getrandom 0.3.4",
+	"hmac",
  "keyring",
  "objc",
  "reqwest",
  "serde",
  "serde_json",
+	"sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -2836,6 +2839,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "toml_edit 0.25.20+spec-1.1.0",
+	"windows-sys 0.61.2",
 ]
 
 [[package]]

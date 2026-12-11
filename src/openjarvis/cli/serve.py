@@ -777,35 +777,47 @@ def serve(
             logger.debug("ChannelBridge init skipped: %s", exc)
 
     cors_origins = _resolve_server_cors_origins(config.server.cors_origins)
-    # No desktop service is created from chat-agent tools or API-key auth.
-    # A separately authenticated local approval provider can be injected here
-    # when the runtime has one.
+    # Only a backend launched by the Tauri desktop app receives the ephemeral
+    # native-approval session key. Headless/API-key servers remain unconfigured
+    # and cannot create desktop execution grants.
+    jarvis_runtime = None
     jarvis_task_service = None
-    app = create_app(
-        engine,
-        model_name,
-        agent=agent,
-        bus=bus,
-        engine_name=engine_name,
-        agent_name=agent_key or "",
-        channel_bridge=channel_bridge,
-        config=config,
-        memory_backend=memory_backend,
-        own_memory_backend=memory_backend is not None,
-        memory_service=memory_service,
-        speech_backend=speech_backend,
-        agent_manager=agent_manager,
-        agent_scheduler=agent_scheduler,
-        mcp_tools=managed_mcp_tools,
-        mcp_clients=mcp_clients,
-        capability_policy=sec.capability_policy,
-        rate_limiter=sec.rate_limiter,
-        audit_logger=sec.audit_logger,
-        api_key=api_key,
-        webhook_config=webhook_config,
-        cors_origins=cors_origins,
-        jarvis_task_service=jarvis_task_service,
-    )
+    if sys.platform == "win32" and os.environ.get("OPENJARVIS_TAURI_APPROVAL_KEY"):
+        from openjarvis.integrations.windows_runtime import create_windows_jarvis_runtime
+
+        jarvis_runtime = create_windows_jarvis_runtime()
+        jarvis_task_service = jarvis_runtime.service
+    try:
+        app = create_app(
+            engine,
+            model_name,
+            agent=agent,
+            bus=bus,
+            engine_name=engine_name,
+            agent_name=agent_key or "",
+            channel_bridge=channel_bridge,
+            config=config,
+            memory_backend=memory_backend,
+            own_memory_backend=memory_backend is not None,
+            memory_service=memory_service,
+            speech_backend=speech_backend,
+            agent_manager=agent_manager,
+            agent_scheduler=agent_scheduler,
+            mcp_tools=managed_mcp_tools,
+            mcp_clients=mcp_clients,
+            capability_policy=sec.capability_policy,
+            rate_limiter=sec.rate_limiter,
+            audit_logger=sec.audit_logger,
+            api_key=api_key,
+            webhook_config=webhook_config,
+            cors_origins=cors_origins,
+            jarvis_task_service=jarvis_task_service,
+            jarvis_runtime=jarvis_runtime,
+        )
+    except BaseException:
+        if jarvis_runtime is not None:
+            jarvis_runtime.close()
+        raise
 
     console.print(
         f"[green]Starting OpenJarvis API server[/green]\n"

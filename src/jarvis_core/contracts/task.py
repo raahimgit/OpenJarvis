@@ -18,6 +18,7 @@ class TaskState(str, Enum):
     VERIFIED = "verified"
     UNVERIFIED = "unverified"
     FAILED = "failed"
+    DENIED = "denied"
     CANCELLED = "cancelled"
 
 

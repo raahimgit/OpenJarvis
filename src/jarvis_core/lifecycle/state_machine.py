@@ -15,6 +15,7 @@ TASK_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
     TaskState.PROPOSED: frozenset({
         TaskState.AUTHORIZED,
         TaskState.FAILED,
+        TaskState.DENIED,
         TaskState.CANCELLED,
     }),
     TaskState.AUTHORIZED: frozenset({
@@ -47,6 +48,7 @@ TASK_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
     TaskState.VERIFIED: frozenset(),
     TaskState.UNVERIFIED: frozenset(),
     TaskState.FAILED: frozenset(),
+    TaskState.DENIED: frozenset(),
     TaskState.CANCELLED: frozenset(),
 }
 

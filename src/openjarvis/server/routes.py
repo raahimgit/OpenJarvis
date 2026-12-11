@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
 from openjarvis.core.paths import get_config_dir
@@ -48,6 +49,62 @@ def get_jarvis_task_context(request: Request) -> tuple[Any, object]:
     if identity is None:
         raise HTTPException(status_code=401, detail="Authenticated approval identity required")
     return service, identity
+
+
+@router.post("/v1/desktop/tasks/{task_id}/approval-challenge")
+async def create_desktop_approval_challenge(task_id: str, request: Request):
+    """Return a signed display bundle; this endpoint cannot authorize a task."""
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    try:
+        return service.create_native_approval_prompt(task_id=task_id, identity=None)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/v1/desktop/tasks/{task_id}/approval-decision")
+async def submit_desktop_approval_decision(task_id: str, request: Request):
+    """Consume a one-time HMAC proof issued by the native Tauri confirmation command."""
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    try:
+        proof = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid approval proof body") from exc
+    if not isinstance(proof, dict) or proof.get("task_id") != task_id:
+        raise HTTPException(status_code=400, detail="Approval proof task mismatch")
+    try:
+        if proof.get("decision") == "approve":
+            result = service.approve(
+                identity=proof,
+                task_id=task_id,
+                confirmation=proof,
+                reason="Approved in the native OpenJarvis dialog",
+                expires_at_utc=proof.get("expires_at_utc", ""),
+            )
+        elif proof.get("decision") == "deny":
+            result = service.deny(
+                identity=proof, task_id=task_id, confirmation=proof
+            )
+        elif proof.get("decision") == "cancel":
+            result = service.cancel(
+                identity=proof, task_id=task_id, confirmation=proof
+            )
+        else:
+            raise HTTPException(status_code=400, detail="Unsupported approval decision")
+        return jsonable_encoder(result)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _to_messages(chat_messages) -> list[Message]:

@@ -467,16 +467,44 @@ impl BackendManager {
 
 type SharedBackend = Arc<Mutex<BackendManager>>;
 
+#[derive(Clone)]
+/// Per-launch MAC key shared only with the backend child started by this app.
+/// It does not isolate hostile code running as the same Windows user; such
+/// code may inspect same-user process state. C4/C7 remain required for a
+/// stronger cross-principal boundary.
+struct ApprovalSession {
+    key: [u8; 32],
+}
+
+impl ApprovalSession {
+    fn new() -> Result<Self, String> {
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key)
+            .map_err(|_| "Operating system random source unavailable".to_string())?;
+        Ok(Self { key })
+    }
+
+    fn key_hex(&self) -> String {
+        self.key.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+type SharedApprovalSession = Arc<Option<ApprovalSession>>;
+
 /// Spawn exactly one tracked boot task. Keeping its handle lets recovery
 /// abort an in-flight endpoint check/model download before killing children.
-async fn start_managed_boot(backend: SharedBackend, status: SharedStatus) {
+async fn start_managed_boot(
+    backend: SharedBackend,
+    status: SharedStatus,
+    approval_session: SharedApprovalSession,
+) {
     let mut manager = backend.lock().await;
     if let Some(task) = manager.boot_task.take() {
         task.abort();
         let _ = task.await;
     }
     let task_backend = backend.clone();
-    let task = tauri::async_runtime::spawn(boot_backend(task_backend, status));
+    let task = tauri::async_runtime::spawn(boot_backend(task_backend, status, approval_session));
     manager.boot_task = Some(task);
 }
 
@@ -490,6 +518,9 @@ struct SetupStatus {
     detail: String,
     ollama_ready: bool,
     server_ready: bool,
+    /// True only when this Tauri instance launched the backend with its private
+    /// approval-session key. An attached server is never trusted for approvals.
+    native_approval_ready: bool,
     model_ready: bool,
     error: Option<String>,
     /// "unconfigured" | "ollama" | "custom" — lets the setup UI choose
@@ -507,6 +538,7 @@ impl Default for SetupStatus {
             detail: "Choose where OpenJarvis should run models.".into(),
             ollama_ready: false,
             server_ready: false,
+            native_approval_ready: false,
             model_ready: false,
             error: None,
             source: "unconfigured".into(),
@@ -1050,7 +1082,11 @@ fn check_jarvis_port_available() -> Result<(), String> {
 // Backend boot sequence (runs in background after app launch)
 // ---------------------------------------------------------------------------
 
-async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
+async fn boot_backend(
+    backend: SharedBackend,
+    status: SharedStatus,
+    approval_session: SharedApprovalSession,
+) {
     // Never infer consent from a missing or malformed config. A fresh desktop
     // install must persist an explicit source choice before this function can
     // launch Ollama, contact a custom endpoint, or download a model.
@@ -1612,6 +1648,9 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .current_dir(root);
+    if let Some(session) = approval_session.as_ref() {
+        cmd.env("OPENJARVIS_TAURI_APPROVAL_KEY", session.key_hex());
+    }
     // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455) —
     // do this BEFORE cmd.env() calls below so our explicit cloud-key env
     // additions aren't accidentally stripped.
@@ -1733,6 +1772,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
     {
         let mut s = status.lock().await;
         s.server_ready = true;
+        s.native_approval_ready = approval_session.is_some();
         s.phase = "ready".into();
         s.detail = "All systems ready.".into();
     }
@@ -1765,10 +1805,234 @@ fn get_api_base() -> String {
     api_base()
 }
 
+#[derive(serde::Deserialize)]
+struct NativeApprovalPrompt {
+    signed_payload: String,
+    signature: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeApprovalBundle {
+    challenge_id: String,
+    proposal_id: String,
+    task_id: String,
+    plan_digest: String,
+    principal_id: String,
+    nonce: String,
+    created_at_utc: String,
+    expires_at_utc: String,
+    plan: serde_json::Value,
+}
+
+#[derive(serde::Serialize)]
+struct NativeApprovalProof {
+    challenge_id: String,
+    proposal_id: String,
+    task_id: String,
+    plan_digest: String,
+    principal_id: String,
+    nonce: String,
+    expires_at_utc: String,
+    decision: String,
+    signature: String,
+}
+
+fn approval_hmac(key: &[u8], payload: &serde_json::Value) -> Result<String, String> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let bytes = serde_json::to_vec(&canonical_json_value(payload))
+        .map_err(|e| format!("Invalid approval payload: {e}"))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|_| "Invalid native approval session key".to_string())?;
+    mac.update(&bytes);
+    let signature = mac.finalize().into_bytes();
+    Ok(signature.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn canonical_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut keys: Vec<_> = object.keys().collect();
+            keys.sort_unstable();
+            let mut sorted = serde_json::Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), canonical_json_value(&object[key]));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical_json_value).collect())
+        }
+        scalar => scalar.clone(),
+    }
+}
+
+fn verify_approval_hmac_bytes(key: &[u8], payload: &[u8], signature: &str) -> bool {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    if signature.len() != 64 || signature.len() % 2 != 0 {
+        return false;
+    }
+    let mut supplied = Vec::with_capacity(32);
+    for pair in signature.as_bytes().chunks_exact(2) {
+        let Ok(part) = std::str::from_utf8(pair) else {
+            return false;
+        };
+        let Ok(byte) = u8::from_str_radix(part, 16) else {
+            return false;
+        };
+        supplied.push(byte);
+    }
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
+        return false;
+    };
+    mac.update(payload);
+    mac.verify_slice(&supplied).is_ok()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_principal_id() -> Result<String, String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, OpenProcessToken, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err("Could not open the desktop process security token".into());
+        }
+        let mut required = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut required);
+        if required == 0 {
+            CloseHandle(token);
+            return Err("Could not query the desktop process user token".into());
+        }
+        let mut storage = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+        let info = storage.as_mut_ptr().cast::<c_void>();
+        if GetTokenInformation(token, TokenUser, info, required, &mut required) == 0 {
+            CloseHandle(token);
+            return Err("Could not read the desktop process user token".into());
+        }
+        let token_user = &*info.cast::<TOKEN_USER>();
+        let mut sid_text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_text) == 0 {
+            CloseHandle(token);
+            return Err("Could not convert the desktop user SID".into());
+        }
+        let mut length = 0usize;
+        while *sid_text.add(length) != 0 {
+            length += 1;
+        }
+        let sid = String::from_utf16(std::slice::from_raw_parts(sid_text, length))
+            .map_err(|_| "Windows returned an invalid user SID".to_string());
+        let _ = LocalFree(sid_text.cast());
+        CloseHandle(token);
+        sid
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_process_principal_id() -> Result<String, String> {
+    Err("Native desktop approval is currently supported only on Windows".into())
+}
+
+#[tauri::command]
+async fn confirm_desktop_task(
+    window: tauri::WebviewWindow,
+    status: tauri::State<'_, SharedStatus>,
+    session: tauri::State<'_, SharedApprovalSession>,
+    prompt: NativeApprovalPrompt,
+) -> Result<Option<NativeApprovalProof>, String> {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+
+    if !status.lock().await.native_approval_ready {
+        return Err("The API server is not owned by this desktop approval session".into());
+    }
+    let Some(session) = session.as_ref() else {
+        return Err("Native approval session could not be initialized".into());
+    };
+    let principal_id = windows_process_principal_id()?;
+    if !verify_approval_hmac_bytes(
+        &session.key,
+        prompt.signed_payload.as_bytes(),
+        &prompt.signature,
+    ) {
+        return Err("Approval plan signature is invalid".into());
+    }
+    let bundle: NativeApprovalBundle = serde_json::from_str(&prompt.signed_payload)
+        .map_err(|e| format!("Invalid signed approval plan: {e}"))?;
+    if bundle.principal_id != principal_id {
+        return Err("Proposal principal does not match the Windows process user".into());
+    }
+    let plan_text = serde_json::to_string_pretty(&bundle.plan)
+        .map_err(|e| format!("Could not format approval plan: {e}"))?;
+    let message = format!(
+        "Review this complete proposed desktop plan. The proposal is untrusted data.\n\
+         Approving permits Jarvis Core to authorize and execute the exact plan below.\n\
+         Proposal: {}\nTask: {}\nPlan digest: {}\nExpires: {}\n\n{}",
+        bundle.proposal_id, bundle.task_id, bundle.plan_digest, bundle.expires_at_utc, plan_text
+    );
+    if message.len() > 64_000 {
+        return Err("The complete plan is too large for the native approval dialog".into());
+    }
+    let selected = window
+        .dialog()
+        .message(message)
+        .title("OpenJarvis — Review desktop actions")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            "Approve".into(),
+            "Deny".into(),
+            "Cancel task".into(),
+        ))
+        .parent(&window)
+        .blocking_show_with_result();
+    let decision = match selected {
+        MessageDialogResult::Custom(label) if label == "Approve" => "approve",
+        MessageDialogResult::Custom(label) if label == "Deny" => "deny",
+        MessageDialogResult::Custom(label) if label == "Cancel task" => "cancel",
+        MessageDialogResult::Yes => "approve",
+        MessageDialogResult::No => "deny",
+        _ => return Ok(None),
+    };
+    let unsigned_proof = serde_json::json!({
+        "challenge_id": bundle.challenge_id,
+        "proposal_id": bundle.proposal_id,
+        "task_id": bundle.task_id,
+        "plan_digest": bundle.plan_digest,
+        "principal_id": principal_id,
+        "nonce": bundle.nonce,
+        "expires_at_utc": bundle.expires_at_utc,
+        "decision": decision,
+    });
+    let signature = approval_hmac(&session.key, &unsigned_proof)?;
+    Ok(Some(NativeApprovalProof {
+        challenge_id: bundle.challenge_id,
+        proposal_id: bundle.proposal_id,
+        task_id: bundle.task_id,
+        plan_digest: bundle.plan_digest,
+        principal_id,
+        nonce: bundle.nonce,
+        expires_at_utc: bundle.expires_at_utc,
+        decision: decision.into(),
+        signature,
+    }))
+}
+
 #[tauri::command]
 async fn start_backend(
     backend: tauri::State<'_, SharedBackend>,
     status: tauri::State<'_, SharedStatus>,
+    approval_session: tauri::State<'_, SharedApprovalSession>,
 ) -> Result<(), String> {
     if read_configured_inference_config().is_none() {
         *status.lock().await = SetupStatus::default();
@@ -1776,7 +2040,7 @@ async fn start_backend(
     }
     let b = backend.inner().clone();
     let s = status.inner().clone();
-    start_managed_boot(b, s).await;
+    start_managed_boot(b, s, approval_session.inner().clone()).await;
     Ok(())
 }
 
@@ -3346,6 +3610,7 @@ async fn hide_overlay() -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let backend: SharedBackend = Arc::new(Mutex::new(BackendManager::default()));
+    let approval_session: SharedApprovalSession = Arc::new(ApprovalSession::new().ok());
     let configured_at_launch = match read_configured_inference_config() {
         Some(cfg) if cfg.confirmed => {
             // A confirmed source never consumes a staging slot. Clear any
@@ -3374,10 +3639,12 @@ pub fn run() {
 
     let boot_backend_ref = backend.clone();
     let boot_status_ref = status.clone();
+    let boot_approval_ref = approval_session.clone();
 
     tauri::Builder::default()
         .manage(backend.clone())
         .manage(status.clone())
+        .manage(approval_session.clone())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -3459,7 +3726,11 @@ pub fn run() {
             // a source. Fresh installs stay inert until the setup UI records
             // explicit consent and invokes `start_backend`.
             if configured_at_launch.is_some() {
-                tauri::async_runtime::spawn(start_managed_boot(boot_backend_ref, boot_status_ref));
+                tauri::async_runtime::spawn(start_managed_boot(
+                    boot_backend_ref,
+                    boot_status_ref,
+                    boot_approval_ref,
+                ));
             }
 
             Ok(())
@@ -3467,6 +3738,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_setup_status,
             get_api_base,
+            confirm_desktop_task,
             start_backend,
             stop_backend,
             reset_inference_source,

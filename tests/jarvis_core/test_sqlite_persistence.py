@@ -99,6 +99,45 @@ class TestSqliteTransactionalPersistence(unittest.TestCase):
             policy_engine=self.policy_engine,
         )
 
+    def test_explicit_denial_is_durable_distinct_from_cancellation(self) -> None:
+        coord = self._coordinator()
+        proposed = coord.propose_task(
+            task_id="task-denied",
+            correlation_id="corr-denied",
+            trace_id="trace-denied",
+            goal_summary="denial outcome",
+            initiated_by="sid-user",
+            actions=(_make_action(task_id="task-denied", action_id="action-denied"),),
+        )
+        denied = coord.deny_task(
+            task=proposed,
+            principal_id="sid-user",
+            proposal_id="proposal:task-denied",
+            plan_digest=proposed.plan_digest,
+            challenge_id="challenge-denied",
+        )
+        self.assertEqual(denied.state, TaskState.DENIED)
+        self.assertEqual(self.store.get_task("task-denied").state, TaskState.DENIED)
+        self.assertEqual(
+            [event.event_type for event in self.store.list_events("task-denied")],
+            ["task_proposed", "task_denied"],
+        )
+
+        cancellable = coord.propose_task(
+            task_id="task-cancelled",
+            correlation_id="corr-cancelled",
+            trace_id="trace-cancelled",
+            goal_summary="cancellation outcome",
+            initiated_by="sid-user",
+            actions=(_make_action(task_id="task-cancelled", action_id="action-cancelled"),),
+        )
+        cancelled = coord.cancel_task(cancellable)
+        self.assertEqual(cancelled.state, TaskState.CANCELLED)
+        self.assertEqual(
+            [event.event_type for event in self.store.list_events("task-cancelled")],
+            ["task_proposed", "task_cancelled"],
+        )
+
     def test_multi_action_plan_digest_and_dependencies_survive_reopen(self) -> None:
         coord = self._coordinator()
         first = _make_action(task_id="persist-multi", action_id="persist-a1")

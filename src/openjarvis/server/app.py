@@ -181,6 +181,7 @@ def create_app(
     webhook_config: dict | None = None,
     cors_origins: list[str] | None = None,
     jarvis_task_service=None,
+    jarvis_runtime=None,
     jarvis_coordinator=None,
     jarvis_state_store=None,
     jarvis_principal_verifier=None,
@@ -332,6 +333,16 @@ def create_app(
         if jarvis_coordinator is None or jarvis_state_store is None:
             raise ValueError("Both Jarvis Core coordinator and state store are required")
         from openjarvis.integrations.jarvis_core import JarvisTaskService
+        from openjarvis.integrations.jarvis_core import (
+            NativeApprovalVerifier,
+            WindowsTokenPrincipalVerifier,
+        )
+
+        jarvis_principal_verifier = jarvis_principal_verifier or WindowsTokenPrincipalVerifier()
+        jarvis_confirmation_verifier = (
+            jarvis_confirmation_verifier
+            or NativeApprovalVerifier.from_environment(state_store=jarvis_state_store)
+        )
 
         jarvis_task_service = JarvisTaskService(
             coordinator=jarvis_coordinator,
@@ -340,6 +351,7 @@ def create_app(
             confirmation_verifier=jarvis_confirmation_verifier,
         )
     app.state.jarvis_task_service = jarvis_task_service
+    app.state.jarvis_runtime = jarvis_runtime
 
     @app.on_event("shutdown")
     async def _shutdown_managed_runtime() -> None:
@@ -444,6 +456,12 @@ def create_app(
                 close_memory()
             except Exception:
                 logger.debug("Memory backend shutdown failed", exc_info=True)
+        close_jarvis_runtime = getattr(app.state.jarvis_runtime, "close", None)
+        if callable(close_jarvis_runtime):
+            try:
+                close_jarvis_runtime()
+            except Exception:
+                logger.debug("Jarvis Core runtime shutdown failed", exc_info=True)
 
     # Wire up trace store if traces are enabled.
     #
