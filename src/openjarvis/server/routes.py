@@ -33,6 +33,23 @@ from openjarvis.server.models import (
 router = APIRouter()
 
 
+def get_jarvis_task_context(request: Request) -> tuple[Any, object]:
+    """Resolve the injected service and trusted request principal.
+
+    The shared API bearer credential is not an identity. An authentication
+    integration must attach a separately verified principal to request.state.
+    This dependency is available to future task routes; chat/tool handlers do
+    not invoke it or execute Jarvis Core actions.
+    """
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = getattr(request.state, "jarvis_approval_identity", None)
+    if identity is None:
+        raise HTTPException(status_code=401, detail="Authenticated approval identity required")
+    return service, identity
+
+
 def _to_messages(chat_messages) -> list[Message]:
     """Convert Pydantic ChatMessage objects to core Message objects."""
     messages = []

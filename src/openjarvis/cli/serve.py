@@ -777,6 +777,10 @@ def serve(
             logger.debug("ChannelBridge init skipped: %s", exc)
 
     cors_origins = _resolve_server_cors_origins(config.server.cors_origins)
+    # No desktop service is created from chat-agent tools or API-key auth.
+    # A separately authenticated local approval provider can be injected here
+    # when the runtime has one.
+    jarvis_task_service = None
     app = create_app(
         engine,
         model_name,
@@ -800,6 +804,7 @@ def serve(
         api_key=api_key,
         webhook_config=webhook_config,
         cors_origins=cors_origins,
+        jarvis_task_service=jarvis_task_service,
     )
 
     console.print(

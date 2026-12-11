@@ -180,6 +180,11 @@ def create_app(
     api_key: str = "",
     webhook_config: dict | None = None,
     cors_origins: list[str] | None = None,
+    jarvis_task_service=None,
+    jarvis_coordinator=None,
+    jarvis_state_store=None,
+    jarvis_principal_verifier=None,
+    jarvis_confirmation_verifier=None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -317,6 +322,24 @@ def create_app(
     # Exposed so WebSocket handlers can authenticate the handshake (the HTTP
     # AuthMiddleware never sees WS upgrade requests). Empty = auth disabled.
     app.state.api_key = api_key
+
+    # Jarvis Core is injected at composition time. The OpenJarvis API key is
+    # intentionally not used as an individual approval identity. A trusted
+    # local authentication/confirmation provider must be supplied separately.
+    if jarvis_task_service is not None and jarvis_coordinator is not None:
+        raise ValueError("Pass jarvis_task_service or coordinator dependencies, not both")
+    if jarvis_coordinator is not None or jarvis_state_store is not None:
+        if jarvis_coordinator is None or jarvis_state_store is None:
+            raise ValueError("Both Jarvis Core coordinator and state store are required")
+        from openjarvis.integrations.jarvis_core import JarvisTaskService
+
+        jarvis_task_service = JarvisTaskService(
+            coordinator=jarvis_coordinator,
+            state_store=jarvis_state_store,
+            principal_verifier=jarvis_principal_verifier,
+            confirmation_verifier=jarvis_confirmation_verifier,
+        )
+    app.state.jarvis_task_service = jarvis_task_service
 
     @app.on_event("shutdown")
     async def _shutdown_managed_runtime() -> None:
