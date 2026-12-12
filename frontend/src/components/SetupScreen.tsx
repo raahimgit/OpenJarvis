@@ -158,6 +158,7 @@ export function SetupScreen({ onReady }: { onReady: () => void }) {
         : status && !status.server_ready
           ? 'server_ready'
           : null;
+  const setupProgress = status?.progress_percent ?? null;
 
   return (
     <div
@@ -242,24 +243,33 @@ export function SetupScreen({ onReady }: { onReady: () => void }) {
           />
         )}
 
-        {/* Progress bar */}
+        {/* Setup progress: the percentage advances at completed milestones and
+            follows byte counts for model downloads. Opaque operations stay
+            indeterminate instead of pretending to know their exact percent. */}
         {!status?.error && (
-          <div
-            className="h-1 rounded-full overflow-hidden"
-            style={{ background: 'var(--color-bg-tertiary)' }}
-          >
+          <div className="mt-4" aria-live="polite">
+            <div className="flex justify-between text-xs mb-2" style={{ color: 'var(--color-text-secondary)' }}>
+              <span>Setup progress</span>
+              <span>{setupProgress === null ? 'Working…' : `${setupProgress}%`}</span>
+            </div>
             <div
-              className="h-full rounded-full transition-all duration-500"
-              style={{
-                background: 'var(--color-accent)',
-                width: `${
-                  ((status?.ollama_ready ? 1 : 0) +
-                    (status?.model_ready ? 1 : 0) +
-                    (status?.server_ready ? 1 : 0)) *
-                  33.33
-                }%`,
-              }}
-            />
+              className="h-1.5 rounded-full overflow-hidden"
+              role="progressbar"
+              aria-label="OpenJarvis setup progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={setupProgress ?? undefined}
+              aria-valuetext={setupProgress === null ? status?.detail || 'Working' : `${setupProgress}%`}
+              style={{ background: 'var(--color-bg-tertiary)' }}
+            >
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${setupProgress === null ? 'animate-pulse' : ''}`}
+                style={{
+                  background: 'var(--color-accent)',
+                  width: setupProgress === null ? '35%' : `${setupProgress}%`,
+                }}
+              />
+            </div>
           </div>
         )}
       </div>

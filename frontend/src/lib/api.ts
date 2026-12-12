@@ -163,6 +163,7 @@ async function tauriInvoke<T>(command: string, args: Record<string, unknown> = {
 export interface SetupStatus {
   phase: string;
   detail: string;
+  progress_percent: number | null;
   ollama_ready: boolean;
   server_ready: boolean;
   model_ready: boolean;

@@ -38,7 +38,9 @@ fn total_ram_gb() -> f64 {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        if let Ok(output) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+        let mut cmd = Command::new("sysctl");
+        prepare_background_std_command(&mut cmd);
+        if let Ok(output) = cmd.args(["-n", "hw.memsize"]).output() {
             if let Ok(s) = String::from_utf8(output.stdout) {
                 if let Ok(bytes) = s.trim().parse::<u64>() {
                     return bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -64,7 +66,9 @@ fn total_ram_gb() -> f64 {
     {
         use std::process::Command;
         // wmic returns TotalVisibleMemorySize in KB
-        if let Ok(output) = Command::new("wmic")
+        let mut cmd = Command::new("wmic");
+        prepare_background_std_command(&mut cmd);
+        if let Ok(output) = cmd
             .args(["OS", "get", "TotalVisibleMemorySize", "/value"])
             .output()
         {
@@ -251,10 +255,9 @@ fn resolve_bin(name: &str) -> String {
     // On Windows this uses `where.exe`, on Unix `which`.
     #[cfg(target_os = "windows")]
     {
-        if let Ok(output) = std::process::Command::new("where")
-            .arg(format!("{name}.exe"))
-            .output()
-        {
+        let mut cmd = std::process::Command::new("where");
+        prepare_background_std_command(&mut cmd);
+        if let Ok(output) = cmd.arg(format!("{name}.exe")).output() {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(first_line) = stdout.lines().next() {
@@ -268,7 +271,9 @@ fn resolve_bin(name: &str) -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(output) = std::process::Command::new("which").arg(name).output() {
+        let mut cmd = std::process::Command::new("which");
+        prepare_background_std_command(&mut cmd);
+        if let Ok(output) = cmd.arg(name).output() {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(first_line) = stdout.lines().next() {
@@ -304,7 +309,13 @@ fn find_project_root() -> Option<std::path::PathBuf> {
         }
     }
 
-    // 3. Fallback: well-known direct paths
+    // Reuse the dedicated first-run clone on later launches.
+    let managed_checkout = backend_checkout_target(&std::path::PathBuf::from(home_dir()));
+    if managed_checkout.join("pyproject.toml").is_file() {
+        return Some(managed_checkout);
+    }
+
+    // 4. Fallback: well-known direct paths
     let home = home_dir();
     let direct = [
         format!("{home}/OpenJarvis"),
@@ -327,7 +338,7 @@ fn find_project_root() -> Option<std::path::PathBuf> {
         }
     }
 
-    // 4. Shallow scan: look for OpenJarvis one level inside common parent dirs.
+    // 5. Shallow scan: look for OpenJarvis one level inside common parent dirs.
     //    This catches clones like ~/Documents/my-stuff/OpenJarvis without
     //    needing to enumerate every possible intermediate folder.
     let scan_parents = [
@@ -363,6 +374,13 @@ fn find_project_root() -> Option<std::path::PathBuf> {
     }
 
     None
+}
+
+/// Dedicated clone location for the Python backend. Keep this separate from
+/// the common `~/OpenJarvis` path, which may already belong to the user and
+/// must never be treated as disposable installer state.
+fn backend_checkout_target(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".openjarvis").join("source")
 }
 
 fn project_root_near_executable(exe: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -414,8 +432,27 @@ impl ChildHandle {
 /// source reset.  Every subprocess on the boot path must opt in here (or call
 /// `kill_on_drop(true)` before `output()`).
 fn spawn_owned_child(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    prepare_background_command(cmd);
     cmd.kill_on_drop(true);
     cmd.spawn()
+}
+
+/// Keep CLI helpers from opening console windows when launched by the GUI app.
+/// Their output is captured or discarded by each call site and surfaced in
+/// setup status when it matters.
+fn prepare_background_command(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+}
+
+fn prepare_background_std_command(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
 }
 
 /// Rolling buffer holding the most recent ~16 KB of jarvis stderr.
@@ -516,6 +553,9 @@ async fn start_managed_boot(
 struct SetupStatus {
     phase: String,
     detail: String,
+    /// Coarse end-to-end milestones; `None` means the current operation has
+    /// no measurable percentage and the UI should show indeterminate work.
+    progress_percent: Option<u8>,
     ollama_ready: bool,
     server_ready: bool,
     /// True only when this Tauri instance launched the backend with its private
@@ -536,6 +576,7 @@ impl Default for SetupStatus {
         Self {
             phase: "awaiting_source".into(),
             detail: "Choose where OpenJarvis should run models.".into(),
+            progress_percent: None,
             ollama_ready: false,
             server_ready: false,
             native_approval_ready: false,
@@ -552,6 +593,7 @@ impl SetupStatus {
         Self {
             phase: "starting".into(),
             detail: "Initializing...".into(),
+            progress_percent: Some(0),
             source: match cfg.kind {
                 SourceKind::Ollama => "ollama",
                 SourceKind::Custom => "custom",
@@ -564,6 +606,40 @@ impl SetupStatus {
 }
 
 type SharedStatus = Arc<Mutex<SetupStatus>>;
+
+struct CancelOnDropTask(tokio::task::JoinHandle<()>);
+
+impl CancelOnDropTask {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for CancelOnDropTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_elapsed_status(status: SharedStatus, operation: &'static str) -> CancelOnDropTask {
+    CancelOnDropTask(tauri::async_runtime::spawn(async move {
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let elapsed = started.elapsed().as_secs();
+            let elapsed_text = if elapsed >= 60 {
+                format!("{}m {}s", elapsed / 60, elapsed % 60)
+            } else {
+                format!("{}s", elapsed)
+            };
+            let mut current = status.lock().await;
+            if current.error.is_some() || current.phase == "ready" {
+                return;
+            }
+            current.detail = format!("{} — {} elapsed, still working", operation, elapsed_text);
+        }
+    }))
+}
 
 // ---------------------------------------------------------------------------
 // Health-check helpers
@@ -840,6 +916,85 @@ async fn pull_model(model: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn model_download_layer_percent(completed: u64, total: u64) -> Option<u8> {
+    if total == 0 {
+        return None;
+    }
+    Some((completed.min(total).saturating_mul(100) / total) as u8)
+}
+
+async fn update_model_pull_status(
+    status: &SharedStatus,
+    value: &serde_json::Value,
+    model: &str,
+) -> Result<(), String> {
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    let message = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Downloading model...");
+    let mut s = status.lock().await;
+    if let (Some(completed), Some(total)) = (
+        value.get("completed").and_then(serde_json::Value::as_u64),
+        value.get("total").and_then(serde_json::Value::as_u64),
+    ) {
+        if let Some(percent) = model_download_layer_percent(completed, total) {
+            // Ollama reports progress for the active blob, and may reset the
+            // byte counters when it moves to the next layer. Show that exact
+            // layer percentage while keeping overall setup indeterminate.
+            s.progress_percent = None;
+            s.detail = format!("Downloading {} (current layer: {}%)", model, percent);
+            return Ok(());
+        }
+    }
+    s.progress_percent = None;
+    s.detail = format!("{} ({})", model, message);
+    Ok(())
+}
+
+/// Ollama's streaming pull protocol reports completed/total byte counts.
+/// Consume those reports for real model-download progress rather than
+/// estimating from elapsed time.
+async fn pull_model_with_progress(model: &str, status: &SharedStatus) -> Result<(), String> {
+    let url = format!("http://127.0.0.1:{}/api/pull", OLLAMA_PORT);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut response = client
+        .post(&url)
+        .json(&serde_json::json!({"name": model, "stream": true}))
+        .send()
+        .await
+        .map_err(|e| format!("Pull request failed: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("Pull returned status {}", response.status()));
+    }
+
+    let mut pending = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Reading model download progress failed: {}", e))?
+    {
+        pending.extend_from_slice(&chunk);
+        while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=newline).collect();
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
+                update_model_pull_status(status, &value, model).await?;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&pending) {
+            update_model_pull_status(status, &value, model).await?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // uv sync error formatting (pure helpers — unit-tested, see #331)
 // ---------------------------------------------------------------------------
@@ -904,10 +1059,11 @@ fn format_uv_sync_failure(root: &std::path::Path, exit_code: Option<i32>, stderr
 /// Fix: when we detect we're inside an AppImage (the AppImage runtime sets
 /// `$APPIMAGE` to the original image path), strip the leaked env vars before
 /// spawn. Conditional on `APPIMAGE` being set so regular Linux installs that
-/// legitimately use `LD_LIBRARY_PATH` are untouched. Linux-only — the
-/// `#[cfg]` makes this a no-op on macOS / Windows.
+/// legitimately use `LD_LIBRARY_PATH` are untouched. The AppImage environment
+/// cleanup is Linux-only; the Windows path also suppresses child console windows.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 fn prepare_subprocess_for_appimage(cmd: &mut tokio::process::Command) {
+    prepare_background_command(cmd);
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("APPIMAGE").is_some() {
@@ -1099,11 +1255,38 @@ async fn boot_backend(
     {
         let mut s = status.lock().await;
         *s = SetupStatus::starting(&cfg);
+        s.progress_percent = Some(3);
         s.source = match cfg.kind {
             SourceKind::Ollama => "ollama",
             SourceKind::Custom => "custom",
         }
         .into();
+    }
+
+    if let Ok(explicit_root) = std::env::var("OPENJARVIS_ROOT") {
+        let path = std::path::PathBuf::from(&explicit_root);
+        if !path.join("pyproject.toml").is_file() {
+            let mut s = status.lock().await;
+            s.error = Some(format!(
+                "OPENJARVIS_ROOT points to {}, which does not contain pyproject.toml. Choose the OpenJarvis source checkout or clear OPENJARVIS_ROOT.",
+                path.display()
+            ));
+            return;
+        }
+    }
+
+    let mut project_root = find_project_root();
+    let managed_target = backend_checkout_target(&std::path::PathBuf::from(home_dir()));
+    if project_root.is_none()
+        && managed_target.exists()
+        && !managed_target.join("pyproject.toml").is_file()
+    {
+        let mut s = status.lock().await;
+        s.error = Some(format!(
+            "{} exists but is not an OpenJarvis checkout. OpenJarvis left it untouched. Set OPENJARVIS_ROOT to an existing checkout, or inspect and move this incomplete managed folder before retrying.",
+            managed_target.display(),
+        ));
+        return;
     }
 
     // For the Ollama path, model resolution may fall back to FALLBACK_MODEL; we
@@ -1117,6 +1300,7 @@ async fn boot_backend(
             let mut s = status.lock().await;
             s.phase = "ollama".into();
             s.detail = "Starting inference engine...".into();
+            s.progress_percent = Some(8);
         }
 
         // Try the bundled sidecar first, fall back to system ollama
@@ -1141,7 +1325,10 @@ async fn boot_backend(
         }
 
         let ollama_url = format!("http://127.0.0.1:{}/api/tags", OLLAMA_PORT);
-        if !wait_for_url(&ollama_url, Duration::from_secs(30)).await {
+        let engine_progress = spawn_elapsed_status(status.clone(), "Starting inference engine");
+        let engine_ready = wait_for_url(&ollama_url, Duration::from_secs(30)).await;
+        engine_progress.abort();
+        if !engine_ready {
             let mut s = status.lock().await;
             s.error = Some("Could not start Ollama. Install it from https://ollama.com".into());
             return;
@@ -1151,6 +1338,7 @@ async fn boot_backend(
             let mut s = status.lock().await;
             s.ollama_ready = true;
             s.detail = "Inference engine ready.".into();
+            s.progress_percent = Some(18);
         }
 
         // Phase 2: Resolve one model to serve. Prefer an installed model on
@@ -1163,6 +1351,7 @@ async fn boot_backend(
             let mut s = status.lock().await;
             s.phase = "model".into();
             s.detail = format!("Checking for {}...", model);
+            s.progress_percent = Some(20);
         }
 
         let installed_models = ollama_model_names().await;
@@ -1174,8 +1363,9 @@ async fn boot_backend(
             {
                 let mut s = status.lock().await;
                 s.detail = format!("Downloading {}... (this may take a minute)", model);
+                s.progress_percent = Some(22);
             }
-            match pull_model(&model).await {
+            match pull_model_with_progress(&model, &status).await {
                 Ok(()) => model.clone(),
                 Err(e) => {
                     eprintln!("Warning: failed to pull {}: {}", model, e);
@@ -1192,7 +1382,7 @@ async fn boot_backend(
                             let mut s = status.lock().await;
                             s.detail = format!("Downloading {}...", FALLBACK_MODEL);
                         }
-                        if let Err(e2) = pull_model(FALLBACK_MODEL).await {
+                        if let Err(e2) = pull_model_with_progress(FALLBACK_MODEL, &status).await {
                             if let Some(installed) =
                                 preferred_installed_model(&ollama_model_names().await)
                             {
@@ -1232,6 +1422,7 @@ async fn boot_backend(
             let mut s = status.lock().await;
             s.model_ready = true;
             s.detail = "Model ready.".into();
+            s.progress_percent = Some(56);
         }
     } else {
         // Custom OpenAI-compatible endpoint: never start Ollama, never download.
@@ -1244,8 +1435,14 @@ async fn boot_backend(
             let mut s = status.lock().await;
             s.phase = "model".into();
             s.detail = format!("Connecting to {}...", host);
+            s.progress_percent = Some(12);
         }
-        if host.is_empty() || !endpoint_reachable(&host, Duration::from_secs(15)).await {
+        let endpoint_progress =
+            spawn_elapsed_status(status.clone(), "Connecting to inference server");
+        let endpoint_ready =
+            !host.is_empty() && endpoint_reachable(&host, Duration::from_secs(15)).await;
+        endpoint_progress.abort();
+        if !endpoint_ready {
             let mut s = status.lock().await;
             s.error = Some(format!(
                 "Could not reach your custom inference server at {}. \
@@ -1273,6 +1470,7 @@ async fn boot_backend(
             s.ollama_ready = true;
             s.model_ready = true;
             s.detail = "Connected to custom endpoint.".into();
+            s.progress_percent = Some(56);
         }
     }
 
@@ -1281,6 +1479,7 @@ async fn boot_backend(
         let mut s = status.lock().await;
         s.phase = "server".into();
         s.detail = "Starting API server...".into();
+        s.progress_percent = Some(58);
     }
 
     let uv_bin = resolve_bin("uv");
@@ -1315,7 +1514,11 @@ async fn boot_backend(
         return;
     }
 
-    let mut project_root = find_project_root();
+    {
+        let mut s = status.lock().await;
+        s.detail = "Finding the OpenJarvis backend...".into();
+        s.progress_percent = Some(60);
+    }
 
     if project_root.is_none() {
         // Auto-clone on first launch
@@ -1332,15 +1535,27 @@ async fn boot_backend(
             return;
         }
 
-        let target_path = std::path::PathBuf::from(home_dir()).join("OpenJarvis");
+        let target_path = backend_checkout_target(&std::path::PathBuf::from(home_dir()));
         let clone_target = target_path.display().to_string();
 
-        // If the directory exists but is not a valid project, don't overwrite
+        if let Some(parent) = target_path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                let mut s = status.lock().await;
+                s.error = Some(format!(
+                    "Could not prepare the OpenJarvis backend directory {}: {}",
+                    parent.display(),
+                    error
+                ));
+                return;
+            }
+        }
+
+        // Never overwrite or recommend deleting an existing directory that is
+        // not a checkout. Use an app-owned path and explain how to recover.
         if target_path.exists() && !target_path.join("pyproject.toml").exists() {
             let mut s = status.lock().await;
             s.error = Some(format!(
-                "{} exists but is not a valid OpenJarvis project. \
-                 Remove it and relaunch, or set OPENJARVIS_ROOT to the correct path.",
+                "{} exists but is not an OpenJarvis checkout. OpenJarvis left it untouched. Set OPENJARVIS_ROOT to an existing checkout, or inspect and move this incomplete managed folder before retrying.",
                 clone_target,
             ));
             return;
@@ -1349,6 +1564,7 @@ async fn boot_backend(
         {
             let mut s = status.lock().await;
             s.detail = "Downloading OpenJarvis (first launch)...".into();
+            s.progress_percent = Some(62);
         }
 
         let mut clone_cmd = tokio::process::Command::new(&git_bin);
@@ -1364,11 +1580,15 @@ async fn boot_backend(
             .stderr(std::process::Stdio::piped());
         prepare_subprocess_for_appimage(&mut clone_cmd);
         let clone_result = spawn_owned_child(&mut clone_cmd);
+        let clone_progress = spawn_elapsed_status(status.clone(), "Downloading backend source");
 
         match clone_result {
             Ok(child) => match child.wait_with_output().await {
                 Ok(output) if output.status.success() => {
+                    clone_progress.abort();
                     project_root = Some(target_path);
+                    let mut s = status.lock().await;
+                    s.progress_percent = Some(68);
                 }
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1493,6 +1713,7 @@ async fn boot_backend(
                     s.server_ready = true;
                     s.model_ready = true;
                     s.ollama_ready = true;
+                    s.progress_percent = Some(100);
                     return;
                 }
             }
@@ -1560,6 +1781,7 @@ async fn boot_backend(
     {
         let mut s = status.lock().await;
         s.detail = "Installing dependencies (uv sync — may take 1-2 min on first boot)...".into();
+        s.progress_percent = Some(70);
     }
     let mut sync_cmd = tokio::process::Command::new(&uv_bin);
     sync_cmd
@@ -1591,7 +1813,9 @@ async fn boot_backend(
     prepare_backend_python(&mut sync_cmd);
     add_cargo_bin_to_path(&mut sync_cmd);
     sync_cmd.kill_on_drop(true);
+    let sync_progress = spawn_elapsed_status(status.clone(), "Installing dependencies");
     let sync_output = sync_cmd.output().await;
+    sync_progress.abort();
     match sync_output {
         Ok(out) if !out.status.success() => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1610,8 +1834,12 @@ async fn boot_backend(
     {
         let mut s = status.lock().await;
         s.detail = "Verifying Rust extension (openjarvis_rust)...".into();
+        s.progress_percent = Some(84);
     }
-    if let Err(err) = verify_openjarvis_rust_extension(root, &uv_bin).await {
+    let extension_progress = spawn_elapsed_status(status.clone(), "Verifying native extension");
+    let extension_result = verify_openjarvis_rust_extension(root, &uv_bin).await;
+    extension_progress.abort();
+    if let Err(err) = extension_result {
         let mut s = status.lock().await;
         s.error = Some(err);
         return;
@@ -1620,6 +1848,7 @@ async fn boot_backend(
     {
         let mut s = status.lock().await;
         s.detail = format!("Starting API server from {}...", root.display());
+        s.progress_percent = Some(93);
     }
 
     let mut cmd = tokio::process::Command::new(&uv_bin);
@@ -1691,7 +1920,11 @@ async fn boot_backend(
     }
 
     let server_url = format!("http://127.0.0.1:{}/health", JARVIS_PORT);
-    match wait_for_jarvis_health(&server_url, Duration::from_secs(600), &backend).await {
+    let server_progress = spawn_elapsed_status(status.clone(), "Starting API server");
+    let server_result =
+        wait_for_jarvis_health(&server_url, Duration::from_secs(600), &backend).await;
+    server_progress.abort();
+    match server_result {
         JarvisStartResult::Ready => {}
         JarvisStartResult::ServiceUnavailable(body) => {
             let mut s = status.lock().await;
@@ -1775,6 +2008,7 @@ async fn boot_backend(
         s.native_approval_ready = approval_session.is_some();
         s.phase = "ready".into();
         s.detail = "All systems ready.".into();
+        s.progress_percent = Some(100);
     }
 
     // Phase 4: done. We intentionally do NOT auto-pull the rest of the
@@ -4156,13 +4390,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_server_auth, boot_plan, choose_pending_task_index, default_local_model,
-        discard_pending_inference_setup_at, format_extension_import_failure,
+        apply_server_auth, backend_checkout_target, boot_plan, choose_pending_task_index,
+        default_local_model, discard_pending_inference_setup_at, format_extension_import_failure,
         format_missing_rust_toolchain, format_port_unavailable, format_uv_sync_failure,
         format_uv_sync_spawn_error, managed_cloud_key_names, matching_installed_model,
-        model_names_match, normalize_host, openjarvis_config_path_from,
-        parse_configured_inference_config, parse_ollama_model_names, pending_task_choice_text,
-        persist_confirmed_inference_config_at, preferred_installed_model,
+        model_download_layer_percent, model_names_match, normalize_host,
+        openjarvis_config_path_from, parse_configured_inference_config, parse_ollama_model_names,
+        pending_task_choice_text, persist_confirmed_inference_config_at, preferred_installed_model,
         project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
         server_api_key_from_config, should_persist_resolved_model, spawn_owned_child,
         stage_pending_inference_config_at, startup_installed_model, upsert_engine_host,
@@ -4399,6 +4633,24 @@ mod tests {
         assert_eq!(project_root_near_executable(&exe), Some(bundled_checkout));
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn automatic_backend_checkout_uses_app_owned_directory() {
+        let home = Path::new("C:\\Users\\me");
+        assert_eq!(
+            backend_checkout_target(home),
+            Path::new("C:\\Users\\me\\.openjarvis\\source")
+        );
+        assert_ne!(backend_checkout_target(home), home.join("OpenJarvis"));
+    }
+
+    #[test]
+    fn model_download_layer_progress_is_bounded_to_current_blob() {
+        assert_eq!(model_download_layer_percent(0, 100), Some(0));
+        assert_eq!(model_download_layer_percent(50, 100), Some(50));
+        assert_eq!(model_download_layer_percent(150, 100), Some(100));
+        assert_eq!(model_download_layer_percent(1, 0), None);
     }
 
     #[test]
@@ -4659,6 +4911,7 @@ mod tests {
         assert!(status.requires_source);
         assert_eq!(status.phase, "awaiting_source");
         assert_eq!(status.source, "unconfigured");
+        assert_eq!(status.progress_percent, None);
         assert!(!status.ollama_ready);
         assert!(!status.model_ready);
         assert!(!status.server_ready);
@@ -4677,6 +4930,7 @@ mod tests {
         assert!(!status.requires_source);
         assert_eq!(status.phase, "starting");
         assert_eq!(status.source, "custom");
+        assert_eq!(status.progress_percent, Some(0));
     }
 
     #[test]
