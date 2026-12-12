@@ -2326,8 +2326,13 @@ async fn confirm_desktop_task_native(
     let message = format!(
         "Review this complete proposed desktop plan. The proposal is untrusted data.\n\
          Approving permits Jarvis Core to authorize and execute the exact plan below.\n\
-         Proposal: {}\nTask: {}\nPlan digest: {}\nExpires: {}\n\n{}",
-        bundle.proposal_id, bundle.task_id, bundle.plan_digest, bundle.expires_at_utc, plan_text
+         Proposal: {}\nTask: {}\nPlan digest: {}\nChallenge created (UTC): {}\nExpires: {}\n\n{}",
+        bundle.proposal_id,
+        bundle.task_id,
+        bundle.plan_digest,
+        bundle.created_at_utc,
+        bundle.expires_at_utc,
+        plan_text
     );
     if message.len() > 64_000 {
         return Err("The complete plan is too large for the native approval dialog".into());
