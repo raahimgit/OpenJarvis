@@ -153,6 +153,7 @@ class TestWindowsWorkerIsolationPhase1Unit(unittest.TestCase):
                     "PYTHONPATH": tmpdir,
                     "TEMP": r"C:\Temp",
                     "OPENAI_API_KEY": "sk-secret",
+                    "OPENJARVIS_API_KEY": "server-secret",
                     "AWS_SECRET_ACCESS_KEY": "aws-secret",
                     "JARVIS_SIGNING_SECRET": "hmac-secret",
                 }
@@ -162,6 +163,7 @@ class TestWindowsWorkerIsolationPhase1Unit(unittest.TestCase):
             self.assertNotIn("EvilUserWritable", env["PATH"])
             self.assertIn("PYTHONPATH", env)
             self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertNotIn("OPENJARVIS_API_KEY", env)
             self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
             self.assertNotIn("JARVIS_SIGNING_SECRET", env)
 

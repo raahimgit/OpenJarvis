@@ -60,6 +60,9 @@ class LocalTaskService:
     def list_pending(self, **kwargs):
         return ()
 
+    def list_owned(self, **kwargs):
+        return ()
+
     def get_status(self, **kwargs):
         return {"task": {"task_id": kwargs["task_id"], "state": "proposed"}, "actions": []}
 
@@ -120,6 +123,73 @@ def test_no_general_desktop_execution_endpoint_exists():
     )
 
 
+def test_every_desktop_task_route_uses_the_configured_server_auth_policy():
+    """Protect proposal, retrieval, challenge, and decision at HTTP middleware."""
+    pytest.importorskip("httpx")
+    from httpx import ASGITransport, AsyncClient
+    from openjarvis.server.auth_middleware import AuthMiddleware
+    from openjarvis.server.routes import router
+
+    cases = [
+        ("GET", "/v1/desktop/tasks/pending", None, 200),
+        ("GET", "/v1/desktop/tasks", None, 200),
+        ("GET", "/v1/desktop/tasks/task-1", None, 200),
+        ("GET", "/v1/desktop/tasks/task-1/status", None, 200),
+        ("POST", "/v1/desktop/tasks", {"window_title": "Notepad"}, 201),
+        ("POST", "/v1/desktop/tasks/task-1/approval-challenge", {}, 403),
+        (
+            "POST",
+            "/v1/desktop/tasks/task-1/approval-decision",
+            {"task_id": "wrong-task", "decision": "approve"},
+            400,
+        ),
+    ]
+    task_routes = [route for route in router.routes if route.path.startswith("/v1/desktop/tasks")]
+    assert task_routes
+    assert all(AuthMiddleware._requires_auth(route.path) for route in task_routes)
+
+    def make_app(api_key: str):
+        app = FastAPI()
+        app.state.jarvis_task_service = LocalTaskService()
+        app.include_router(router)
+        if api_key:
+            app.add_middleware(AuthMiddleware, api_key=api_key)
+        return app
+
+    async def exercise(app, *, headers, expected_codes):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            results = []
+            for (method, path, body, _), expected in zip(cases, expected_codes):
+                response = await client.request(method, path, json=body, headers=headers)
+                results.append(response.status_code)
+                assert response.status_code == expected, (method, path, response.text)
+            return results
+
+    protected = make_app("server-secret")
+    asyncio.run(exercise(protected, headers={}, expected_codes=[401] * len(cases)))
+    asyncio.run(
+        exercise(
+            protected,
+            headers={"Authorization": "Bearer invalid"},
+            expected_codes=[401] * len(cases),
+        )
+    )
+    asyncio.run(
+        exercise(
+            protected,
+            headers={"Authorization": "Bearer server-secret"},
+            expected_codes=[expected for _, _, _, expected in cases],
+        )
+    )
+    asyncio.run(
+        exercise(
+            make_app(""),
+            headers={},
+            expected_codes=[expected for _, _, _, expected in cases],
+        )
+    )
+
+
 def test_webview_cannot_request_approval_challenge_without_native_intent():
     service = LocalTaskService()
     from openjarvis.server.routes import create_desktop_approval_challenge
@@ -149,3 +219,16 @@ def test_native_decision_signer_is_not_registered_for_webview_ipc():
         ".invoke_handler(tauri::generate_handler![", 1
     )[1].split("])", 1)[0]
     assert "confirm_desktop_task_native" not in invoke_handler
+
+
+def test_native_api_key_loader_is_not_registered_for_webview_ipc():
+    from pathlib import Path
+
+    source = (Path(__file__).parents[2] / "frontend/src-tauri/src/lib.rs").read_text()
+    loader = source.index("fn configured_server_api_key")
+    assert source[:loader].rstrip().splitlines()[-1].strip() != "#[tauri::command]"
+    invoke_handler = source.split(
+        ".invoke_handler(tauri::generate_handler![", 1
+    )[1].split("])\n", 1)[0]
+    assert "configured_server_api_key" not in invoke_handler
+    assert "apply_server_auth" not in invoke_handler

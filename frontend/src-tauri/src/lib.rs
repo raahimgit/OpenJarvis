@@ -1795,6 +1795,86 @@ fn api_base() -> String {
     format!("http://127.0.0.1:{}", JARVIS_PORT)
 }
 
+/// Resolve the same server API key used by `jarvis serve`: environment first,
+/// then `[server.auth].api_key` from the OpenJarvis config directory. This
+/// function is native-only; the value is never returned through Tauri IPC.
+fn configured_server_api_key() -> Result<Option<String>, String> {
+    let env_key = std::env::var("OPENJARVIS_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty());
+    if env_key.is_some() {
+        return Ok(env_key);
+    }
+
+    let Some(path) = openjarvis_config_path() else {
+        return Ok(None);
+    };
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Could not read OpenJarvis server authentication config".into()),
+    };
+    server_api_key_from_config(&contents)
+}
+
+fn openjarvis_config_path() -> Option<std::path::PathBuf> {
+    openjarvis_config_path_from(
+        std::env::var("OPENJARVIS_HOME").ok().as_deref(),
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn openjarvis_config_path_from(
+    openjarvis_home: Option<&str>,
+    xdg_data_home: Option<&str>,
+    user_home: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let root = openjarvis_home
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            xdg_data_home
+                .filter(|value| !value.is_empty())
+                .map(|value| std::path::PathBuf::from(value).join("openjarvis"))
+        })
+        .or_else(|| {
+            user_home
+                .filter(|value| !value.is_empty())
+                .map(|value| std::path::PathBuf::from(value).join(".openjarvis"))
+        })?;
+    Some(root.join("config.toml"))
+}
+
+fn server_api_key_from_config(contents: &str) -> Result<Option<String>, String> {
+    let document = contents
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| "OpenJarvis server authentication config is invalid".to_string())?;
+    let Some(auth) = document.get("server").and_then(|server| server.get("auth")) else {
+        return Ok(None);
+    };
+    let Some(key) = auth.get("api_key") else {
+        return Ok(None);
+    };
+    let key = key
+        .as_str()
+        .ok_or_else(|| "OpenJarvis server auth api_key must be a string".to_string())?;
+    Ok((!key.is_empty()).then(|| key.to_string()))
+}
+
+fn apply_server_auth(
+    request: reqwest::RequestBuilder,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match api_key.filter(|key| !key.is_empty()) {
+        Some(key) => request.bearer_auth(key),
+        None => request,
+    }
+}
+
 #[tauri::command]
 async fn get_setup_status(state: tauri::State<'_, SharedStatus>) -> Result<SetupStatus, String> {
     Ok(state.lock().await.clone())
@@ -2182,10 +2262,16 @@ async fn review_pending_desktop_task(
     };
     let client = reqwest::Client::new();
     let base = api_base();
-    let pending = match client
-        .get(format!("{base}/v1/desktop/tasks/pending"))
-        .send()
-        .await
+    let api_key = match configured_server_api_key() {
+        Ok(api_key) => api_key,
+        Err(_) => return,
+    };
+    let pending = match apply_server_auth(
+        client.get(format!("{base}/v1/desktop/tasks/pending")),
+        api_key.as_deref(),
+    )
+    .send()
+    .await
     {
         Ok(response) if response.status().is_success() => response,
         _ => return,
@@ -2243,13 +2329,15 @@ async fn review_pending_desktop_task(
         Ok(intent) => intent,
         Err(_) => return,
     };
-    let prompt_response = match client
-        .post(format!(
+    let prompt_response = match apply_server_auth(
+        client.post(format!(
             "{base}/v1/desktop/tasks/{task_id}/approval-challenge"
-        ))
-        .json(&intent)
-        .send()
-        .await
+        )),
+        api_key.as_deref(),
+    )
+    .json(&intent)
+    .send()
+    .await
     {
         Ok(response) if response.status().is_success() => response,
         _ => return,
@@ -2271,13 +2359,15 @@ async fn review_pending_desktop_task(
         Ok(Some(proof)) => proof,
         _ => return,
     };
-    let _ = client
-        .post(format!(
+    let _ = apply_server_auth(
+        client.post(format!(
             "{base}/v1/desktop/tasks/{task_id}/approval-decision"
-        ))
-        .json(&proof)
-        .send()
-        .await;
+        )),
+        api_key.as_deref(),
+    )
+    .json(&proof)
+    .send()
+    .await;
 }
 
 #[tauri::command]
@@ -4068,14 +4158,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_plan, choose_pending_task_index, default_local_model,
+        apply_server_auth, boot_plan, choose_pending_task_index, default_local_model,
         discard_pending_inference_setup_at, format_extension_import_failure,
         format_missing_rust_toolchain, format_port_unavailable, format_uv_sync_failure,
         format_uv_sync_spawn_error, managed_cloud_key_names, matching_installed_model,
-        model_names_match, normalize_host, parse_configured_inference_config,
-        parse_ollama_model_names, pending_task_choice_text, persist_confirmed_inference_config_at,
-        preferred_installed_model, project_root_near_executable,
-        reload_cloud_keys_for_owned_backend_at, should_persist_resolved_model, spawn_owned_child,
+        model_names_match, normalize_host, openjarvis_config_path_from,
+        parse_configured_inference_config, parse_ollama_model_names, pending_task_choice_text,
+        persist_confirmed_inference_config_at, preferred_installed_model,
+        project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
+        server_api_key_from_config, should_persist_resolved_model, spawn_owned_child,
         stage_pending_inference_config_at, startup_installed_model, upsert_engine_host,
         uv_sync_stderr_tail, validate_jarvis_command_args, BackendManager, InferenceConfig,
         InferenceCredentialStore, NativeTaskChoice, PendingInferenceRollback, SetupStatus,
@@ -4084,6 +4175,90 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn desktop_server_auth_reads_the_configured_key_without_exposing_it_over_ipc() {
+        assert_eq!(
+            server_api_key_from_config("[server.auth]\napi_key = 'native-test-key'\n").unwrap(),
+            Some("native-test-key".to_string())
+        );
+        assert_eq!(
+            server_api_key_from_config("[server.auth]\napi_key = ''\n").unwrap(),
+            None
+        );
+        assert_eq!(server_api_key_from_config("[server]\n").unwrap(), None);
+        assert!(server_api_key_from_config("[server.auth\napi_key = 'bad'").is_err());
+        assert!(server_api_key_from_config("[server.auth]\napi_key = 123\n").is_err());
+    }
+
+    #[test]
+    fn desktop_server_config_path_matches_backend_precedence() {
+        assert_eq!(
+            openjarvis_config_path_from(Some("C:/explicit"), Some("C:/xdg"), Some("C:/user")),
+            Some(std::path::PathBuf::from("C:/explicit/config.toml"))
+        );
+        assert_eq!(
+            openjarvis_config_path_from(None, Some("C:/xdg"), Some("C:/user")),
+            Some(std::path::PathBuf::from("C:/xdg/openjarvis/config.toml"))
+        );
+        assert_eq!(
+            openjarvis_config_path_from(None, None, Some("C:/user")),
+            Some(std::path::PathBuf::from("C:/user/.openjarvis/config.toml"))
+        );
+        assert_eq!(openjarvis_config_path_from(None, None, None), None);
+    }
+
+    #[test]
+    fn native_task_requests_follow_enabled_invalid_missing_and_disabled_auth() {
+        let client = reqwest::Client::new();
+        let enabled = apply_server_auth(
+            client.get("http://127.0.0.1/v1/desktop/tasks/pending"),
+            Some("native-test-key"),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            enabled
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap(),
+            "Bearer native-test-key"
+        );
+
+        let missing = apply_server_auth(
+            client.get("http://127.0.0.1/v1/desktop/tasks/pending"),
+            None,
+        )
+        .build()
+        .unwrap();
+        assert!(!missing
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION));
+
+        let disabled = apply_server_auth(
+            client.get("http://127.0.0.1/v1/desktop/tasks/pending"),
+            Some(""),
+        )
+        .build()
+        .unwrap();
+        assert!(!disabled
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION));
+
+        let invalid = apply_server_auth(
+            client.get("http://127.0.0.1/v1/desktop/tasks/pending"),
+            Some("wrong-key"),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            invalid
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap(),
+            "Bearer wrong-key"
+        );
+    }
 
     #[test]
     fn atlas_cloud_key_is_loaded_with_managed_desktop_keys() {
