@@ -607,7 +607,7 @@ impl SetupStatus {
 
 type SharedStatus = Arc<Mutex<SetupStatus>>;
 
-struct CancelOnDropTask(tokio::task::JoinHandle<()>);
+struct CancelOnDropTask(tauri::async_runtime::JoinHandle<()>);
 
 impl CancelOnDropTask {
     fn abort(&self) {
