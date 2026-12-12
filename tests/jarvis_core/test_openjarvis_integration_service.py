@@ -36,6 +36,9 @@ class StateStore:
     def get_task(self, task_id):
         return self.task if self.task and self.task.task_id == task_id else None
 
+    def list_tasks(self):
+        return (self.task,) if self.task else ()
+
     def list_actions(self, task_id):
         return ()
 

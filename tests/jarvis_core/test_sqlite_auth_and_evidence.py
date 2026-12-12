@@ -168,7 +168,7 @@ class TestSqliteAuthAndEvidencePersistence(unittest.TestCase):
             )
             self.assertEqual(act_blk.state, ActionState.FAILED)
             assert att_blk.failure is not None
-            self.assertEqual(att_blk.failure.category, FailureCategory.APPROVAL_ALREADY_CONSUMED)
+            self.assertEqual(att_blk.failure.category, FailureCategory.SCOPE_MISMATCH)
         finally:
             store3.close()
 

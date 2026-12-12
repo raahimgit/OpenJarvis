@@ -1,0 +1,49 @@
+import { apiFetch, isTauri } from './api';
+
+export interface JarvisDesktopAction {
+  action_id: string;
+  sequence_index: number;
+  operation: string;
+  risk_class: string;
+  externally_consequential: boolean;
+  idempotency: string;
+  target: { semantic_locator: Record<string, unknown> };
+  arguments: Record<string, unknown>;
+  expected_effects: Array<{ predicate_id: string; parameters: Record<string, unknown> }>;
+}
+
+export interface JarvisDesktopTask {
+  task: { task_id: string; state: string; goal_summary: string; plan_digest: string };
+  actions: JarvisDesktopAction[];
+}
+
+async function readTasks(path: string): Promise<JarvisDesktopTask[]> {
+  const response = await apiFetch(path);
+  if (!response.ok) throw new Error(`Could not load desktop tasks (${response.status}).`);
+  const body: unknown = await response.json();
+  if (!Array.isArray(body)) throw new Error('The task service returned an invalid response.');
+  return body as JarvisDesktopTask[];
+}
+
+export async function listDesktopTasks(): Promise<JarvisDesktopTask[]> {
+  if (!isTauri()) return [];
+  return readTasks('/v1/desktop/tasks');
+}
+
+export async function createWindowActivationTask(windowTitle: string): Promise<JarvisDesktopTask> {
+  if (!isTauri()) throw new Error('Desktop tasks are available only in the native app.');
+  const response = await apiFetch('/v1/desktop/tasks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ window_title: windowTitle }),
+  });
+  if (!response.ok) throw new Error(`Could not create desktop task (${response.status}).`);
+  return response.json() as Promise<JarvisDesktopTask>;
+}
+
+export async function getDesktopTaskStatus(taskId: string): Promise<JarvisDesktopTask> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) throw new Error('Invalid desktop task ID.');
+  const response = await apiFetch(`/v1/desktop/tasks/${encodeURIComponent(taskId)}/status`);
+  if (!response.ok) throw new Error(`Could not load task status (${response.status}).`);
+  return response.json() as Promise<JarvisDesktopTask>;
+}

@@ -645,6 +645,12 @@ CREATE TABLE IF NOT EXISTS native_approval_challenges (
 CREATE INDEX IF NOT EXISTS idx_native_approval_task_state
     ON native_approval_challenges(task_id, state);
 
+CREATE TABLE IF NOT EXISTS native_review_intents (
+    nonce TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    consumed_at_utc TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS actions (
     action_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES tasks(task_id),
@@ -923,6 +929,14 @@ class SqliteJarvisStore:
             ).fetchone()
             return _task_from_json(row[0]) if row else None
 
+    def list_tasks(self) -> Sequence[TaskRecord]:
+        """Return persisted tasks in creation order for owner-filtered lifecycle APIs."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM tasks ORDER BY created_at_utc, task_id"
+            ).fetchall()
+            return [_task_from_json(row[0]) for row in rows]
+
     def save_action(self, action: ActionRecord) -> None:
         with self.transaction():
             if self.fail_on_save_action:
@@ -999,6 +1013,28 @@ class SqliteJarvisStore:
                     challenge.version,
                 ),
             )
+
+    def consume_native_review_intent(
+        self, *, nonce: str, task_id: str, consumed_at_utc: str
+    ) -> bool:
+        """Persistently reject replayed native task-selection requests."""
+        with self.transaction():
+            cutoff = (
+                datetime.fromisoformat(consumed_at_utc).astimezone(timezone.utc)
+                - timedelta(days=7)
+            ).isoformat()
+            self._conn.execute(
+                "DELETE FROM native_review_intents WHERE consumed_at_utc < ?",
+                (cutoff,),
+            )
+            try:
+                self._conn.execute(
+                    "INSERT INTO native_review_intents (nonce, task_id, consumed_at_utc) VALUES (?, ?, ?)",
+                    (nonce, task_id, consumed_at_utc),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            return True
 
     def get_native_approval_challenge(
         self, challenge_id: str

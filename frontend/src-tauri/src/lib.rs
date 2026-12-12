@@ -1838,6 +1838,38 @@ struct NativeApprovalProof {
     signature: String,
 }
 
+fn native_review_intent(
+    session: &ApprovalSession,
+    task_id: &str,
+    plan_digest: &str,
+) -> Result<serde_json::Value, String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let principal_id = windows_process_principal_id()?;
+    let issued_at_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "System clock is before the Unix epoch".to_string())?
+        .as_secs();
+    let mut random_nonce = [0u8; 32];
+    getrandom::fill(&mut random_nonce)
+        .map_err(|error| format!("Could not create native review nonce: {error}"))?;
+    let nonce = random_nonce
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut intent = serde_json::json!({
+        "purpose": "native-review",
+        "task_id": task_id,
+        "plan_digest": plan_digest,
+        "principal_id": principal_id,
+        "issued_at_epoch": issued_at_epoch,
+        "nonce": nonce,
+    });
+    let signature = approval_hmac(&session.key, &intent)?;
+    intent["signature"] = serde_json::Value::String(signature);
+    Ok(intent)
+}
+
 fn approval_hmac(key: &[u8], payload: &serde_json::Value) -> Result<String, String> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -1943,12 +1975,13 @@ fn windows_process_principal_id() -> Result<String, String> {
     Err("Native desktop approval is currently supported only on Windows".into())
 }
 
-#[tauri::command]
-async fn confirm_desktop_task(
-    window: tauri::WebviewWindow,
-    status: tauri::State<'_, SharedStatus>,
-    session: tauri::State<'_, SharedApprovalSession>,
+async fn confirm_desktop_task_native(
+    window: &tauri::WebviewWindow,
+    status: &SharedStatus,
+    session: &ApprovalSession,
     prompt: NativeApprovalPrompt,
+    selected_task_id: &str,
+    selected_plan_digest: &str,
 ) -> Result<Option<NativeApprovalProof>, String> {
     use tauri_plugin_dialog::{
         DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
@@ -1957,9 +1990,6 @@ async fn confirm_desktop_task(
     if !status.lock().await.native_approval_ready {
         return Err("The API server is not owned by this desktop approval session".into());
     }
-    let Some(session) = session.as_ref() else {
-        return Err("Native approval session could not be initialized".into());
-    };
     let principal_id = windows_process_principal_id()?;
     if !verify_approval_hmac_bytes(
         &session.key,
@@ -1970,8 +2000,14 @@ async fn confirm_desktop_task(
     }
     let bundle: NativeApprovalBundle = serde_json::from_str(&prompt.signed_payload)
         .map_err(|e| format!("Invalid signed approval plan: {e}"))?;
+    if bundle.task_id != selected_task_id || bundle.plan_digest != selected_plan_digest {
+        return Err("The selected task changed before native review; select it again".into());
+    }
     if bundle.principal_id != principal_id {
         return Err("Proposal principal does not match the Windows process user".into());
+    }
+    if bundle.expires_at_utc.is_empty() {
+        return Err("Approval challenge has no expiry".into());
     }
     let plan_text = serde_json::to_string_pretty(&bundle.plan)
         .map_err(|e| format!("Could not format approval plan: {e}"))?;
@@ -2026,6 +2062,222 @@ async fn confirm_desktop_task(
         decision: decision.into(),
         signature,
     }))
+}
+
+fn pending_task_choice_text(
+    entry: &serde_json::Value,
+    index: usize,
+    total: usize,
+) -> Result<(String, String, String), String> {
+    let task = entry
+        .get("task")
+        .ok_or_else(|| "Pending task response omitted task identity".to_string())?;
+    let task_id = task
+        .get("task_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        })
+        .ok_or_else(|| "Pending task response contained an invalid task ID".to_string())?;
+    let plan_digest = task
+        .get("plan_digest")
+        .and_then(serde_json::Value::as_str)
+        .filter(|digest| !digest.is_empty() && digest.len() <= 128)
+        .ok_or_else(|| "Pending task response omitted its plan digest".to_string())?;
+    let goal = task
+        .get("goal_summary")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("(no summary)");
+    let actions = entry
+        .get("actions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "Pending task response omitted its actions".to_string())?;
+    if actions.is_empty() {
+        return Err("An empty task plan cannot be reviewed".into());
+    }
+
+    let mut action_summaries = Vec::with_capacity(actions.len());
+    for action in actions {
+        let operation = action
+            .get("operation")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown operation");
+        let risk = action
+            .get("risk_class")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let target = action
+            .get("target")
+            .and_then(|target| target.get("semantic_locator"))
+            .map(|target| serde_json::to_string_pretty(target).unwrap_or_default())
+            .unwrap_or_else(|| "(no target details)".into());
+        let effects = action
+            .get("expected_effects")
+            .map(|effects| serde_json::to_string_pretty(effects).unwrap_or_default())
+            .unwrap_or_else(|| "(no expected effects)".into());
+        action_summaries.push(format!(
+            "Operation: {operation}\nRisk: {risk}\nTarget: {target}\nExpected effects: {effects}"
+        ));
+    }
+    let message = format!(
+        "Pending desktop task {}/{}\n\nTask: {}\nGoal: {}\nPlan digest: {}\n\n{}\n\nChoose ‘Review exact plan’ to select this task, ‘Next task’ to inspect another, or ‘Stop review’ to dismiss.",
+        index + 1,
+        total,
+        task_id,
+        goal,
+        plan_digest,
+        action_summaries.join("\n\n")
+    );
+    if message.len() > 24_000 {
+        return Err("Pending task summary is too large for native selection".into());
+    }
+    Ok((task_id.to_string(), plan_digest.to_string(), message))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeTaskChoice {
+    Select,
+    Next,
+    Dismiss,
+}
+
+fn choose_pending_task_index<T>(
+    tasks: &[T],
+    mut prompt: impl FnMut(usize, &T) -> NativeTaskChoice,
+) -> Option<usize> {
+    for (index, task) in tasks.iter().enumerate() {
+        match prompt(index, task) {
+            NativeTaskChoice::Select => return Some(index),
+            NativeTaskChoice::Next => continue,
+            NativeTaskChoice::Dismiss => return None,
+        }
+    }
+    None
+}
+
+/// Native tray-only lifecycle: show every eligible task as a native choice,
+/// challenge only the explicitly selected task, then display its signed plan.
+/// No webview command can invoke this signer.
+async fn review_pending_desktop_task(
+    app: tauri::AppHandle,
+    status: SharedStatus,
+    session: SharedApprovalSession,
+) {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+
+    let Some(session) = session.as_ref() else {
+        return;
+    };
+    if !status.lock().await.native_approval_ready {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let client = reqwest::Client::new();
+    let base = api_base();
+    let pending = match client
+        .get(format!("{base}/v1/desktop/tasks/pending"))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => return,
+    };
+    let tasks: Vec<serde_json::Value> = match pending.json().await {
+        Ok(tasks) => tasks,
+        Err(_) => return,
+    };
+    if tasks.is_empty() {
+        let _ = window
+            .dialog()
+            .message("There are no eligible pending desktop tasks.")
+            .title("OpenJarvis — Task review")
+            .kind(MessageDialogKind::Info)
+            .parent(&window)
+            .blocking_show_with_result();
+        return;
+    }
+
+    let selected_index = choose_pending_task_index(&tasks, |index, entry| {
+        let Ok((_, _, message)) = pending_task_choice_text(entry, index, tasks.len()) else {
+            return NativeTaskChoice::Dismiss;
+        };
+        let choice = window
+            .dialog()
+            .message(message)
+            .title("OpenJarvis — Select a desktop task")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                "Review exact plan".into(),
+                "Next task".into(),
+                "Stop review".into(),
+            ))
+            .parent(&window)
+            .blocking_show_with_result();
+        match choice {
+            MessageDialogResult::Custom(label) if label == "Review exact plan" => {
+                NativeTaskChoice::Select
+            }
+            MessageDialogResult::Yes => NativeTaskChoice::Select,
+            MessageDialogResult::Custom(label) if label == "Next task" => NativeTaskChoice::Next,
+            MessageDialogResult::No => NativeTaskChoice::Next,
+            _ => NativeTaskChoice::Dismiss,
+        }
+    });
+    let Some(selected_index) = selected_index else {
+        return;
+    };
+    let (task_id, selected_plan_digest, _) =
+        match pending_task_choice_text(&tasks[selected_index], selected_index, tasks.len()) {
+            Ok(choice) => choice,
+            Err(_) => return,
+        };
+    let intent = match native_review_intent(session, &task_id, &selected_plan_digest) {
+        Ok(intent) => intent,
+        Err(_) => return,
+    };
+    let prompt_response = match client
+        .post(format!(
+            "{base}/v1/desktop/tasks/{task_id}/approval-challenge"
+        ))
+        .json(&intent)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => return,
+    };
+    let prompt: NativeApprovalPrompt = match prompt_response.json().await {
+        Ok(prompt) => prompt,
+        Err(_) => return,
+    };
+    let proof = match confirm_desktop_task_native(
+        &window,
+        &status,
+        session,
+        prompt,
+        &task_id,
+        &selected_plan_digest,
+    )
+    .await
+    {
+        Ok(Some(proof)) => proof,
+        _ => return,
+    };
+    let _ = client
+        .post(format!(
+            "{base}/v1/desktop/tasks/{task_id}/approval-decision"
+        ))
+        .json(&proof)
+        .send()
+        .await;
 }
 
 #[tauri::command]
@@ -2241,6 +2493,7 @@ async fn fetch_models(api_url: String) -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
+    let is_serve = validate_jarvis_command_args(&args)?;
     let uv_bin = resolve_bin("uv");
 
     let mut cmd_args = vec!["run".to_string(), "jarvis".to_string()];
@@ -2256,8 +2509,6 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
     if let Some(ref root) = find_project_root() {
         cmd.current_dir(root);
     }
-
-    let is_serve = args.first().map(|a| a.as_str() == "serve").unwrap_or(false);
 
     if !is_serve {
         // Short-lived command (e.g. `stop`, `status`): wait for it and return
@@ -2325,6 +2576,22 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Limit this webview command to the two lifecycle operations used by the UI.
+/// It must not become a generic bridge to the full Jarvis CLI.
+fn validate_jarvis_command_args(args: &[String]) -> Result<bool, String> {
+    if args.len() == 1 && args[0] == "stop" {
+        return Ok(false);
+    }
+    if args.len() == 3
+        && args[0] == "serve"
+        && args[1] == "--port"
+        && args[2] == JARVIS_PORT.to_string()
+    {
+        return Ok(true);
+    }
+    Err("Unsupported desktop lifecycle command".into())
 }
 
 #[tauri::command]
@@ -3666,11 +3933,15 @@ pub fn run() {
             let health = MenuItemBuilder::with_id("health", "Health: starting...")
                 .enabled(false)
                 .build(app)?;
+            let review =
+                MenuItemBuilder::with_id("review_desktop_task", "Review pending desktop task")
+                    .build(app)?;
             let quit = MenuItemBuilder::with_id("quit", "Quit OpenJarvis").build(app)?;
 
             let menu = MenuBuilder::new(app)
                 .item(&show)
                 .separator()
+                .item(&review)
                 .item(&health)
                 .separator()
                 .item(&quit)
@@ -3680,21 +3951,32 @@ pub fn run() {
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("OpenJarvis")
                 .menu(&menu)
-                .on_menu_event(move |app, event| match event.id().as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            if window.is_visible().unwrap_or(false) {
-                                let _ = window.hide();
-                            } else {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                .on_menu_event({
+                    let approval_status = boot_status_ref.clone();
+                    let approval_session = boot_approval_ref.clone();
+                    move |app, event| match event.id().as_ref() {
+                        "show" => {
+                            if let Some(window) = app.get_webview_window("main") {
+                                if window.is_visible().unwrap_or(false) {
+                                    let _ = window.hide();
+                                } else {
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
                             }
                         }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        "review_desktop_task" => {
+                            tauri::async_runtime::spawn(review_pending_desktop_task(
+                                app.clone(),
+                                approval_status.clone(),
+                                approval_session.clone(),
+                            ));
+                        }
+                        _ => {}
                     }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
                 })
                 .build(app)?;
 
@@ -3738,7 +4020,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_setup_status,
             get_api_base,
-            confirm_desktop_task,
             start_backend,
             stop_backend,
             reset_inference_source,
@@ -3787,17 +4068,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_plan, default_local_model, discard_pending_inference_setup_at,
-        format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
-        format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
-        matching_installed_model, model_names_match, normalize_host,
-        parse_configured_inference_config, parse_ollama_model_names,
-        persist_confirmed_inference_config_at, preferred_installed_model,
-        project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
-        should_persist_resolved_model, spawn_owned_child, stage_pending_inference_config_at,
-        startup_installed_model, upsert_engine_host, uv_sync_stderr_tail, BackendManager,
-        InferenceConfig, InferenceCredentialStore, PendingInferenceRollback, SetupStatus,
-        SourceKind, DESKTOP_UV_SYNC_COMMAND, PENDING_INFERENCE_API_KEY,
+        boot_plan, choose_pending_task_index, default_local_model,
+        discard_pending_inference_setup_at, format_extension_import_failure,
+        format_missing_rust_toolchain, format_port_unavailable, format_uv_sync_failure,
+        format_uv_sync_spawn_error, managed_cloud_key_names, matching_installed_model,
+        model_names_match, normalize_host, parse_configured_inference_config,
+        parse_ollama_model_names, pending_task_choice_text, persist_confirmed_inference_config_at,
+        preferred_installed_model, project_root_near_executable,
+        reload_cloud_keys_for_owned_backend_at, should_persist_resolved_model, spawn_owned_child,
+        stage_pending_inference_config_at, startup_installed_model, upsert_engine_host,
+        uv_sync_stderr_tail, validate_jarvis_command_args, BackendManager, InferenceConfig,
+        InferenceCredentialStore, NativeTaskChoice, PendingInferenceRollback, SetupStatus,
+        SourceKind, DESKTOP_UV_SYNC_COMMAND, JARVIS_PORT, PENDING_INFERENCE_API_KEY,
     };
     use std::collections::HashMap;
     use std::path::Path;
@@ -3806,6 +4088,80 @@ mod tests {
     #[test]
     fn atlas_cloud_key_is_loaded_with_managed_desktop_keys() {
         assert!(managed_cloud_key_names().contains(&"ATLASCLOUD_API_KEY".to_string()));
+    }
+
+    #[test]
+    fn webview_jarvis_command_allows_only_fixed_server_lifecycle_operations() {
+        assert!(validate_jarvis_command_args(&[
+            "serve".into(),
+            "--port".into(),
+            JARVIS_PORT.to_string()
+        ])
+        .unwrap());
+        assert!(!validate_jarvis_command_args(&["stop".into()]).unwrap());
+        for args in [
+            vec!["ask".into(), "do anything".into()],
+            vec!["serve".into(), "--host".into(), "0.0.0.0".into()],
+            vec![
+                "serve".into(),
+                "--port".into(),
+                "8000".into(),
+                "--reload".into(),
+            ],
+            vec![
+                "config".into(),
+                "set".into(),
+                "server.host".into(),
+                "0.0.0.0".into(),
+            ],
+        ] {
+            assert!(
+                validate_jarvis_command_args(&args).is_err(),
+                "accepted {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_task_picker_requires_an_explicit_selection_and_honors_next_or_dismiss() {
+        let tasks = ["first", "second", "third"];
+        let selected = choose_pending_task_index(&tasks, |index, _| match index {
+            0 => NativeTaskChoice::Next,
+            1 => NativeTaskChoice::Select,
+            _ => NativeTaskChoice::Dismiss,
+        });
+        assert_eq!(selected, Some(1));
+
+        let dismissed = choose_pending_task_index(&tasks, |_, _| NativeTaskChoice::Dismiss);
+        assert_eq!(dismissed, None);
+        assert_eq!(
+            choose_pending_task_index::<&str>(&[], |_, _| NativeTaskChoice::Select),
+            None
+        );
+    }
+
+    #[test]
+    fn native_task_picker_summary_contains_identity_target_effect_and_risk() {
+        let entry = serde_json::json!({
+            "task": {
+                "task_id": "task-second",
+                "goal_summary": "Activate Notes",
+                "plan_digest": "sha256:plan-second"
+            },
+            "actions": [{
+                "operation": "ui.window_activate",
+                "risk_class": "medium",
+                "target": {"semantic_locator": {"title_exact": "Notes"}},
+                "expected_effects": [{"predicate_id": "ui.window_foreground"}]
+            }]
+        });
+        let (task_id, digest, message) = pending_task_choice_text(&entry, 1, 2).unwrap();
+        assert_eq!(task_id, "task-second");
+        assert_eq!(digest, "sha256:plan-second");
+        assert!(message.contains("Pending desktop task 2/2"));
+        assert!(message.contains("title_exact"));
+        assert!(message.contains("ui.window_foreground"));
+        assert!(message.contains("Risk: medium"));
     }
 
     #[derive(Default)]

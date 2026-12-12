@@ -134,6 +134,7 @@ class ActionRecord:
                     "target_id": e.target_id,
                     "parameters": e.parameters,
                     "required": e.required,
+                    "version": e.version,
                 }
                 for e in self.expected_effects
             ]
@@ -156,7 +157,24 @@ class ActionRecord:
                 "operation": self.operation,
                 "target_digest": self.target.canonical_digest(),
                 "arguments_digest": self.arguments_digest,
+                "risk_class": self.risk_class.value,
+                "idempotency": self.idempotency.value,
+                "required": self.required,
+                "externally_consequential": self.externally_consequential,
+                "preconditions": [
+                    {
+                        "predicate_id": item.predicate_id,
+                        "predicate_version": item.predicate_version,
+                        "target_id": item.target_id,
+                        "parameters": item.parameters,
+                        "version": item.version,
+                    }
+                    for item in self.preconditions
+                ],
                 "expected_effects_digest": self.expected_effects_digest(),
+                "timeout_ms": self.timeout_ms,
+                "max_attempts": self.max_attempts,
+                "version": self.version,
             }
         )
 
@@ -171,6 +189,23 @@ class ActionRecord:
                 "operation": self.operation,
                 "target_digest": self.target.canonical_digest(),
                 "arguments_digest": self.arguments_digest,
+                "risk_class": self.risk_class.value,
+                "idempotency": self.idempotency.value,
+                "required": self.required,
+                "externally_consequential": self.externally_consequential,
+                "preconditions": [
+                    {
+                        "predicate_id": item.predicate_id,
+                        "predicate_version": item.predicate_version,
+                        "target_id": item.target_id,
+                        "parameters": item.parameters,
+                        "version": item.version,
+                    }
+                    for item in self.preconditions
+                ],
                 "expected_effects_digest": self.expected_effects_digest(),
+                "timeout_ms": self.timeout_ms,
+                "max_attempts": self.max_attempts,
+                "version": self.version,
             }
         )

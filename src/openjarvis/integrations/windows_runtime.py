@@ -6,7 +6,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, MutableMapping
 
 from jarvis_core.lifecycle.coordinator import JarvisCoordinator
 from jarvis_core.lifecycle.policy import ApprovalPolicyEngine
@@ -32,6 +32,23 @@ class WindowsJarvisRuntime:
         self.state_store.close()
 
 
+def consume_tauri_approval_key(
+    environ: MutableMapping[str, str] | None = None,
+) -> bytes:
+    """Consume the launch key so subsequent child processes cannot inherit it."""
+    environment = os.environ if environ is None else environ
+    encoded_key = environment.pop("OPENJARVIS_TAURI_APPROVAL_KEY", "")
+    if not encoded_key:
+        raise ApprovalIdentityError("No Tauri-owned native approval session is present")
+    try:
+        session_key = bytes.fromhex(encoded_key)
+    except ValueError as exc:
+        raise ApprovalIdentityError("Native approval session key is malformed") from exc
+    if len(session_key) < 32:
+        raise ApprovalIdentityError("Native approval session key is too short")
+    return session_key
+
+
 def create_windows_jarvis_runtime(*, config_dir: Path | None = None) -> WindowsJarvisRuntime:
     """Build the actual Windows coordinator stack only for a Tauri-owned session.
 
@@ -41,15 +58,9 @@ def create_windows_jarvis_runtime(*, config_dir: Path | None = None) -> WindowsJ
     """
     if os.name != "nt":
         raise RuntimeError("The native Jarvis desktop runtime requires Windows")
-    encoded_key = os.environ.get("OPENJARVIS_TAURI_APPROVAL_KEY", "")
-    if not encoded_key:
-        raise ApprovalIdentityError("No Tauri-owned native approval session is present")
-    try:
-        session_key = bytes.fromhex(encoded_key)
-    except ValueError as exc:
-        raise ApprovalIdentityError("Native approval session key is malformed") from exc
-    if len(session_key) < 32:
-        raise ApprovalIdentityError("Native approval session key is too short")
+    # Consume the inherited launch secret immediately. The verifier keeps its
+    # own in-memory copy; child workers and later subprocesses won't inherit it.
+    session_key = consume_tauri_approval_key()
     principal_verifier = WindowsTokenPrincipalVerifier()
     principal_id = principal_verifier.principal_id(None)
     if not principal_id or not principal_id.startswith("S-1-"):

@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -46,6 +47,10 @@ class ConfirmationVerifier(Protocol):
 
 class ApprovalIdentityError(PermissionError):
     """Identity or confirmation was absent, invalid, or not bound to the plan."""
+
+
+class PendingTaskLimitError(ValueError):
+    """The principal must resolve existing proposals before creating more."""
 
 
 def windows_process_principal_id() -> str:
@@ -161,6 +166,48 @@ class NativeApprovalVerifier:
             hashlib.sha256,
         ).hexdigest()
 
+    def verify_review_intent(
+        self,
+        *,
+        task_id: str,
+        plan_digest: str,
+        principal_id: str,
+        intent: object,
+    ) -> bool:
+        """Accept a fresh, one-use native selection request before creating a challenge."""
+        if not isinstance(intent, Mapping):
+            return False
+        proof = dict(intent)
+        signature = proof.pop("signature", None)
+        nonce = proof.get("nonce")
+        issued_at = proof.get("issued_at_epoch")
+        if (
+            not isinstance(signature, str)
+            or len(signature) != 64
+            or any(character not in "0123456789abcdef" for character in signature)
+            or not isinstance(nonce, str)
+            or not 32 <= len(nonce) <= 128
+            or not isinstance(issued_at, int)
+            or isinstance(issued_at, bool)
+            or proof.get("purpose") != "native-review"
+            or proof.get("task_id") != task_id
+            or proof.get("plan_digest") != plan_digest
+            or proof.get("principal_id") != principal_id
+            or not hmac.compare_digest(signature, self.sign_prompt(proof))
+        ):
+            return False
+        now = datetime.now(timezone.utc)
+        if abs(int(now.timestamp()) - issued_at) > 30:
+            return False
+        consume = getattr(self._state_store, "consume_native_review_intent", None)
+        if not callable(consume):
+            return False
+        return bool(consume(
+            nonce=nonce,
+            task_id=task_id,
+            consumed_at_utc=now.isoformat(),
+        ))
+
     def verify(
         self,
         *,
@@ -176,7 +223,11 @@ class NativeApprovalVerifier:
             return False
         proof = dict(confirmation)
         signature = proof.pop("signature", None)
-        if not isinstance(signature, str):
+        if (
+            not isinstance(signature, str)
+            or len(signature) != 64
+            or any(character not in "0123456789abcdef" for character in signature)
+        ):
             return False
         expected = self.sign_prompt(proof)
         if not hmac.compare_digest(signature, expected):
@@ -247,6 +298,7 @@ class JarvisTaskService:
         self._state_store = state_store
         self._principal_verifier = principal_verifier
         self._confirmation_verifier = confirmation_verifier
+        self._proposal_lock = threading.Lock()
 
     def _principal_id(self, identity: object | None) -> str:
         verifier = self._principal_verifier
@@ -254,6 +306,10 @@ class JarvisTaskService:
         if not isinstance(principal_id, str) or not principal_id.strip():
             raise ApprovalIdentityError("An authenticated approval principal is required")
         return principal_id
+
+    def require_local_principal(self) -> None:
+        """Fail closed unless the configured OS-backed local principal is available."""
+        self._principal_id(None)
 
     def _require_confirmation(
         self,
@@ -292,20 +348,26 @@ class JarvisTaskService:
         expires_at_utc: str | None = None,
     ) -> TaskRecord:
         principal_id = self._principal_id(identity)
-        # Proposals are persisted by the coordinator but can never authorize or
-        # execute themselves.
-        return self._coordinator.propose_task(
-            task_id=task_id,
-            correlation_id=correlation_id,
-            trace_id=trace_id,
-            goal_summary=goal_summary,
-            initiated_by=principal_id,
-            actions=actions,
-            expires_at_utc=expires_at_utc,
-        )
+        # Bound proposal spam even when requests arrive concurrently. Proposals
+        # are persisted by the coordinator but can never authorize or execute.
+        with self._proposal_lock:
+            if len(self.list_pending(identity=identity)) >= 10:
+                raise PendingTaskLimitError(
+                    "Resolve a pending desktop task before creating another proposal"
+                )
+            return self._coordinator.propose_task(
+                task_id=task_id,
+                correlation_id=correlation_id,
+                trace_id=trace_id,
+                goal_summary=goal_summary,
+                initiated_by=principal_id,
+                actions=actions,
+                expires_at_utc=expires_at_utc,
+            )
 
     def create_native_approval_prompt(
         self, *, task_id: str, identity: object | None = None,
+        native_intent: object,
         lifetime_seconds: int = 120,
     ) -> dict[str, Any]:
         """Create a persisted one-time native confirmation challenge and signed plan."""
@@ -318,6 +380,14 @@ class JarvisTaskService:
             raise ValueError("Task plan changed while preparing native approval")
         if task.state != TaskState.PROPOSED:
             raise ValueError("Only a proposed task can request native approval")
+        intent_verifier = getattr(self._confirmation_verifier, "verify_review_intent", None)
+        if intent_verifier is None or not intent_verifier(
+            task_id=task.task_id,
+            plan_digest=task.plan_digest,
+            principal_id=principal_id,
+            intent=native_intent,
+        ):
+            raise ApprovalIdentityError("A fresh native selection for this exact task is required")
         now = datetime.now(timezone.utc)
         expiry = now + timedelta(seconds=lifetime_seconds)
         if task.expires_at_utc:
@@ -353,6 +423,7 @@ class JarvisTaskService:
             "expires_at_utc": expires_at,
             "plan": {
                 "goal_summary": task.goal_summary,
+                "risk_summary": self._risk_summary(actions),
                 "actions": [self._action_display(action) for action in actions],
             },
         }
@@ -368,7 +439,24 @@ class JarvisTaskService:
         return {
             "action_id": action.action_id,
             "sequence_index": action.sequence_index,
+            "version": action.version,
             "operation": action.operation,
+            "risk_class": action.risk_class.value,
+            "externally_consequential": action.externally_consequential,
+            "idempotency": action.idempotency.value,
+            "required": action.required,
+            "timeout_ms": action.timeout_ms,
+            "max_attempts": action.max_attempts,
+            "preconditions": [
+                {
+                    "predicate_id": item.predicate_id,
+                    "predicate_version": item.predicate_version,
+                    "target_id": item.target_id,
+                    "parameters": unfreeze_json_value(item.parameters),
+                    "version": item.version,
+                }
+                for item in action.preconditions
+            ],
             "target": {
                 "target_id": action.target.target_id,
                 "adapter_namespace": action.target.adapter_namespace,
@@ -381,13 +469,30 @@ class JarvisTaskService:
                 {
                     "effect_id": effect.effect_id,
                     "predicate_id": effect.predicate_id,
+                    "predicate_version": effect.predicate_version,
                     "target_id": effect.target_id,
                     "parameters": unfreeze_json_value(effect.parameters),
                     "required": effect.required,
+                    "version": effect.version,
                 }
                 for effect in action.expected_effects
             ],
         }
+
+    @staticmethod
+    def _risk_summary(actions: Sequence[ActionRecord]) -> str:
+        risk_order = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+        highest = max(
+            (action.risk_class.value for action in actions),
+            key=lambda risk: risk_order.get(risk, 4),
+            default="unknown",
+        )
+        if actions and all(action.operation == "ui.window_activate" for action in actions):
+            return (
+                f"{highest.title()} declared risk: changes which window is in the foreground. "
+                "This operation does not modify document contents."
+            )
+        return f"Highest declared operation risk: {highest}. Review each target and expected effect below."
 
     def approve(
         self,
@@ -517,6 +622,39 @@ class JarvisTaskService:
     def get_status(self, *, identity: object, task_id: str) -> TaskStatus:
         principal_id = self._principal_id(identity)
         return self._status(self._get_owned_task(task_id, principal_id))
+
+    def list_pending(self, *, identity: object) -> tuple[TaskStatus, ...]:
+        """List this principal's live proposals that can still be challenged."""
+        principal_id = self._principal_id(identity)
+        now = datetime.now(timezone.utc)
+
+        def eligible(task: TaskRecord) -> bool:
+            if task.initiated_by != principal_id or task.state != TaskState.PROPOSED:
+                return False
+            if not task.expires_at_utc:
+                return True
+            try:
+                expires = datetime.fromisoformat(task.expires_at_utc)
+            except ValueError:
+                return False
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            return expires > now
+
+        return tuple(
+            self._status(task)
+            for task in self._state_store.list_tasks()
+            if eligible(task)
+        )
+
+    def list_owned(self, *, identity: object) -> tuple[TaskStatus, ...]:
+        """List persisted task summaries belonging to the authenticated principal."""
+        principal_id = self._principal_id(identity)
+        return tuple(
+            self._status(task)
+            for task in self._state_store.list_tasks()
+            if task.initiated_by == principal_id
+        )
 
     def reconcile(self, *, identity: object, task_id: str) -> TaskStatus:
         principal_id = self._principal_id(identity)

@@ -34,6 +34,129 @@ from openjarvis.server.models import (
 router = APIRouter()
 
 
+def _local_jarvis_identity(service: Any) -> object:
+    """Resolve the local runtime principal from its OS identity, never API credentials."""
+    resolver = getattr(service, "require_local_principal", None)
+    if resolver is None:
+        raise HTTPException(status_code=503, detail="Trusted task principal is unavailable")
+    try:
+        resolver()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
+    return None
+
+
+@router.post("/v1/desktop/tasks", status_code=201)
+async def propose_desktop_task(request: Request):
+    """Create a narrow, explicit window-activation proposal; this never executes it."""
+    from jarvis_core.contracts.action import ActionRecord, ExpectedEffect, IdempotencyClass
+    from jarvis_core.contracts.common import RiskClass
+    from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
+
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid desktop task body") from exc
+    if not isinstance(body, dict) or set(body) != {"window_title"}:
+        raise HTTPException(status_code=400, detail="Only window_title is accepted")
+    title = body["window_title"]
+    if (
+        not isinstance(title, str) or not title or title != title.strip()
+        or len(title) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in title)
+    ):
+        raise HTTPException(status_code=400, detail="window_title must be an exact title of 1 to 256 printable characters")
+    identity = _local_jarvis_identity(service)
+    task_id = f"task-{uuid.uuid4().hex}"
+    action_id = f"action-{uuid.uuid4().hex}"
+    trace_id = uuid.uuid4().hex
+    selector = {"title_exact": title, "title_contains": title, "require_visible": True, "require_enabled": True}
+    action = ActionRecord(
+        action_id=action_id,
+        task_id=task_id,
+        sequence_index=0,
+        operation="ui.window_activate",
+        target=TargetIdentity(
+            target_id=f"window-title:{action_id}",
+            adapter_namespace="windows.ui",
+            strategy=LocatorStrategy.WINDOW_IDENTITY,
+            semantic_locator={"window_selector": selector, "title_contains": title},
+        ),
+        arguments={"window_selector": selector, "payload": {}},
+        risk_class=RiskClass.MEDIUM,
+        idempotency=IdempotencyClass.IDEMPOTENT,
+        externally_consequential=True,
+        expected_effects=(ExpectedEffect(
+            effect_id=f"foreground:{action_id}",
+            predicate_id="ui.window_foreground",
+            predicate_version="1.0",
+            target_id=f"window-title:{action_id}",
+            parameters={"expected": True},
+            required=True,
+        ),),
+        trace_id=trace_id,
+    )
+    try:
+        task = service.propose(
+            identity=identity,
+            task_id=task_id,
+            correlation_id=uuid.uuid4().hex,
+            trace_id=trace_id,
+            goal_summary=f"Activate the window titled {title!r}",
+            actions=(action,),
+        )
+        return jsonable_encoder(service.get_status(identity=identity, task_id=task.task_id))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
+    except ValueError as exc:
+        from openjarvis.integrations.jarvis_core import PendingTaskLimitError
+
+        if isinstance(exc, PendingTaskLimitError):
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        raise
+
+
+@router.get("/v1/desktop/tasks/pending")
+async def list_pending_desktop_tasks(request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    try:
+        return jsonable_encoder(service.list_pending(identity=identity))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
+
+
+@router.get("/v1/desktop/tasks")
+async def list_desktop_tasks(request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    try:
+        return jsonable_encoder(service.list_owned(identity=identity))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
+
+
+@router.get("/v1/desktop/tasks/{task_id}")
+@router.get("/v1/desktop/tasks/{task_id}/status")
+async def get_desktop_task(task_id: str, request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    try:
+        return jsonable_encoder(service.get_status(identity=identity, task_id=task_id))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Task is not owned by this local principal") from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Unknown Jarvis Core task") from exc
+
+
 def get_jarvis_task_context(request: Request) -> tuple[Any, object]:
     """Resolve the injected service and trusted request principal.
 
@@ -53,12 +176,19 @@ def get_jarvis_task_context(request: Request) -> tuple[Any, object]:
 
 @router.post("/v1/desktop/tasks/{task_id}/approval-challenge")
 async def create_desktop_approval_challenge(task_id: str, request: Request):
-    """Return a signed display bundle; this endpoint cannot authorize a task."""
+    """Create a challenge only for a fresh native selection of the exact plan."""
     service = getattr(request.app.state, "jarvis_task_service", None)
     if service is None:
         raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
     try:
-        return service.create_native_approval_prompt(task_id=task_id, identity=None)
+        native_intent = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Native selection proof is required") from exc
+    try:
+        identity = _local_jarvis_identity(service)
+        return service.create_native_approval_prompt(
+            task_id=task_id, identity=identity, native_intent=native_intent
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except KeyError as exc:
