@@ -112,11 +112,11 @@ export const authHeaders = (
 // that direct fetch() calls omitted the header and 401'd. `path` can be a
 // server-relative path or an absolute URL on the configured API server.
 // Never forward that server's credentials to another origin or app prefix.
-const resolveApiUrl = (path: string): string => {
+const resolveApiUrl = (path: string, baseUrl = getBase()): string => {
   if (path.startsWith('//') || path.includes('\\') || /[\u0000-\u001f\u007f]/.test(path) || path.trim() !== path) {
     throw new Error('Invalid API request URL');
   }
-  const base = getBase().replace(/\/+$/, '');
+  const base = baseUrl.replace(/\/+$/, '');
   const page = typeof window !== 'undefined' && window.location?.href
     ? window.location.href : 'http://localhost/';
   const boundary = new URL(base || '/', page);
@@ -148,6 +148,23 @@ export const apiFetch = async (
     (init.headers as Record<string, string> | undefined) ?? {},
   );
   return fetch(url, { ...init, headers });
+};
+
+/** Fetch a desktop-owned API route from the native backend. The base is
+ * obtained from native code rather than accepted from webview callers, so
+ * this cannot forward the configured API key to an arbitrary origin. */
+export const desktopApiFetch = async (
+  path: string,
+  init: RequestInit = {},
+): Promise<Response> => {
+  if (!isTauri()) throw new Error('The native API is available only in the desktop app.');
+  const { invoke } = await import('@tauri-apps/api/core');
+  const baseUrl = await invoke<string>('get_api_base');
+  const url = resolveApiUrl(path, baseUrl);
+  const headers = authHeaders(
+    (init.headers as Record<string, string> | undefined) ?? {},
+  );
+  return fetch(url, { ...init, redirect: 'error', headers });
 };
 
 async function tauriInvoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {

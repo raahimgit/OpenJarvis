@@ -703,6 +703,70 @@ enum JarvisStartResult {
     Timeout,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum DesktopTaskRouteStatus {
+    Ready,
+    Unauthorized,
+    MissingRoute,
+    ServiceUnavailable,
+    Unexpected(u16),
+}
+
+fn classify_desktop_task_route_status(status: u16) -> DesktopTaskRouteStatus {
+    match status {
+        200 => DesktopTaskRouteStatus::Ready,
+        401 | 403 => DesktopTaskRouteStatus::Unauthorized,
+        404 => DesktopTaskRouteStatus::MissingRoute,
+        503 => DesktopTaskRouteStatus::ServiceUnavailable,
+        other => DesktopTaskRouteStatus::Unexpected(other),
+    }
+}
+
+fn desktop_task_route_error(status: DesktopTaskRouteStatus) -> String {
+    match status {
+        DesktopTaskRouteStatus::Ready => String::new(),
+        DesktopTaskRouteStatus::Unauthorized => "The API server's task route rejected the configured authentication policy. Check OPENJARVIS_API_KEY and [server.auth].api_key, then restart the server.".into(),
+        DesktopTaskRouteStatus::MissingRoute => "The API server is responding, but GET /v1/desktop/tasks is missing (HTTP 404). It is an incompatible or outdated OpenJarvis server. Stop it and let this desktop app start the backend from its managed source directory.".into(),
+        DesktopTaskRouteStatus::ServiceUnavailable => "The API server has the desktop task route, but the Jarvis Core task service is unavailable (HTTP 503). Start a backend with the Jarvis Core integration configured.".into(),
+        DesktopTaskRouteStatus::Unexpected(code) => format!("The API server's desktop task route returned HTTP {code}; the backend is not ready for desktop tasks."),
+    }
+}
+
+/// Validate the task route and configured authentication against a listener
+/// before treating it as the desktop backend. `/health` alone is not a
+/// compatibility check: old or unrelated servers can also return 200 there.
+async fn verify_desktop_task_api(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let url = format!("{}/v1/desktop/tasks", base.trim_end_matches('/'));
+    if api_key.is_some() {
+        let unauthenticated =
+            client.get(&url).send().await.map_err(|_| {
+                "Could not reach the desktop task route on the API server".to_string()
+            })?;
+        match classify_desktop_task_route_status(unauthenticated.status().as_u16()) {
+            DesktopTaskRouteStatus::Unauthorized => {}
+            DesktopTaskRouteStatus::Ready => {
+                return Err("An API key is configured, but the server did not require it for GET /v1/desktop/tasks. Refusing to attach to a backend that does not enforce the configured authentication policy.".into());
+            }
+            other => return Err(desktop_task_route_error(other)),
+        }
+    }
+
+    let response = apply_server_auth(client.get(&url), api_key)
+        .send()
+        .await
+        .map_err(|_| "Could not reach the desktop task route on the API server".to_string())?;
+    let route_status = classify_desktop_task_route_status(response.status().as_u16());
+    if route_status == DesktopTaskRouteStatus::Ready {
+        Ok(())
+    } else {
+        Err(desktop_task_route_error(route_status))
+    }
+}
+
 /// Spawn a detached task that continuously drains `jarvis serve`'s
 /// stderr into a rolling tail buffer.
 ///
@@ -1633,8 +1697,9 @@ async fn boot_backend(
     // own, sometimes losing the race and hanging.
     //
     // New behaviour, by response shape:
-    //   * 2xx /health        — healthy jarvis serve. Attach to it; skip the
-    //                          uv-sync + spawn dance entirely. Done.
+    //   * 2xx /health        — candidate server. Require the desktop task
+    //                          route and the configured auth policy before
+    //                          attaching; health alone is insufficient.
     //   * 503                — server is up but engine isn't ready. Surface
     //                          an actionable message; don't kill (matches
     //                          our wait_for_jarvis_health 503 contract).
@@ -1643,12 +1708,12 @@ async fn boot_backend(
     //                          force-killing a foreign service.
     //   * Err (conn refused) — nothing is listening. Proceed to spawn.
     //
-    // TODO(#455 follow-up): validate /health response body before attaching
-    // so a multi-user host can't trivially spoof us. Also accept a port
-    // override from config instead of hard-coding JARVIS_PORT.
+    // The route/auth check below rejects stale OpenJarvis versions and
+    // unrelated services without killing the process that owns the port.
     {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
         match client
@@ -1696,6 +1761,30 @@ async fn boot_backend(
                             return;
                         }
                         Ok(false) => {}
+                    }
+                    let server_api_key = match configured_server_api_key() {
+                        Ok(key) => key,
+                        Err(error) => {
+                            let mut s = status.lock().await;
+                            s.error = Some(error);
+                            return;
+                        }
+                    };
+                    if let Err(error) = verify_desktop_task_api(
+                        &client,
+                        &format!("http://127.0.0.1:{}", JARVIS_PORT),
+                        server_api_key.as_deref(),
+                    )
+                    .await
+                    {
+                        let mut s = status.lock().await;
+                        s.error = Some(format!(
+                            "An API server is already running on port {}, but it cannot serve desktop tasks. {}\n\nTo identify it:\n  {}",
+                            JARVIS_PORT,
+                            error,
+                            port_owner_hint(),
+                        ));
+                        return;
                     }
                     // Attach to the existing healthy server. Mark every
                     // pre-spawn step done so the setup UI doesn't show a
@@ -1994,6 +2083,42 @@ async fn boot_backend(
             });
             return;
         }
+    }
+
+    let server_api_key = match configured_server_api_key() {
+        Ok(key) => key,
+        Err(error) => {
+            let mut s = status.lock().await;
+            s.error = Some(error);
+            return;
+        }
+    };
+    let task_api_client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            let mut s = status.lock().await;
+            s.error = Some(format!(
+                "Could not initialize desktop task route validation: {error}"
+            ));
+            return;
+        }
+    };
+    if let Err(error) = verify_desktop_task_api(
+        &task_api_client,
+        &format!("http://127.0.0.1:{}", JARVIS_PORT),
+        server_api_key.as_deref(),
+    )
+    .await
+    {
+        let mut s = status.lock().await;
+        s.error = Some(format!(
+            "Backend started, but desktop task routing is unavailable: {error}"
+        ));
+        return;
     }
 
     if let Err(err) = pending_rollback.confirm(&mut cfg) {
@@ -4495,6 +4620,113 @@ mod tests {
                 .unwrap(),
             "Bearer wrong-key"
         );
+    }
+
+    #[test]
+    fn desktop_backend_readiness_requires_the_task_route_and_rejects_incompatible_servers() {
+        assert_eq!(
+            classify_desktop_task_route_status(200),
+            DesktopTaskRouteStatus::Ready
+        );
+        assert_eq!(
+            classify_desktop_task_route_status(404),
+            DesktopTaskRouteStatus::MissingRoute
+        );
+        assert_eq!(
+            classify_desktop_task_route_status(401),
+            DesktopTaskRouteStatus::Unauthorized
+        );
+        assert_eq!(
+            classify_desktop_task_route_status(503),
+            DesktopTaskRouteStatus::ServiceUnavailable
+        );
+        assert!(
+            desktop_task_route_error(DesktopTaskRouteStatus::MissingRoute)
+                .contains("incompatible or outdated OpenJarvis server")
+        );
+        assert!(
+            desktop_task_route_error(DesktopTaskRouteStatus::ServiceUnavailable)
+                .contains("Jarvis Core task service is unavailable")
+        );
+    }
+
+    async fn mock_task_route(responses: Vec<(bool, u16)>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (expect_auth, status) in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                let has_auth = request.lines().any(|line| {
+                    line.trim()
+                        .eq_ignore_ascii_case("authorization: bearer test-key")
+                });
+                assert_eq!(has_auth, expect_auth);
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let body = "{}";
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (address, server)
+    }
+
+    #[tokio::test]
+    async fn desktop_backend_probe_checks_route_and_enforces_configured_auth() {
+        let (base, server) = mock_task_route(vec![(false, 200)]).await;
+        verify_desktop_task_api(&reqwest::Client::new(), &base, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let (base, server) = mock_task_route(vec![(false, 401), (true, 200)]).await;
+        verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let (base, server) = mock_task_route(vec![(false, 200)]).await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not require it"));
+        server.await.unwrap();
+
+        let (base, server) = mock_task_route(vec![(false, 404)]).await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("incompatible or outdated OpenJarvis server"));
+        server.await.unwrap();
+
+        let (base, server) = mock_task_route(vec![(false, 404)]).await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("incompatible or outdated OpenJarvis server"));
+        server.await.unwrap();
     }
 
     #[test]

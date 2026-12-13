@@ -37,6 +37,45 @@ def test_create_app_constructs_service_from_injected_coordinator_dependencies():
     assert app.state.jarvis_task_service._coordinator is coordinator
 
 
+def test_composed_application_registers_task_list_and_returns_empty_list():
+    pytest.importorskip("httpx")
+    from httpx import ASGITransport, AsyncClient
+
+    app = create_app(object(), "test-model", jarvis_task_service=LocalTaskService())
+    assert "/v1/desktop/tasks" in app.openapi()["paths"]
+
+    async def request_tasks():
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.get("/v1/desktop/tasks")
+
+    response = asyncio.run(request_tasks())
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_composed_application_reports_missing_task_service_as_503_not_404():
+    pytest.importorskip("httpx")
+    from httpx import ASGITransport, AsyncClient
+
+    app = FastAPI()
+    app.state.jarvis_task_service = None
+    from openjarvis.server.routes import router
+
+    app.include_router(router)
+
+    async def request_tasks():
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.get("/v1/desktop/tasks")
+
+    response = asyncio.run(request_tasks())
+    assert response.status_code == 503
+    assert "integration is not configured" in response.json()["detail"]
+
+
 def test_shared_api_key_does_not_supply_approval_identity():
     app = FastAPI()
     app.state.jarvis_task_service = object()

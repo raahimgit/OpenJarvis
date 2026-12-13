@@ -226,6 +226,32 @@ describe('apiFetch', () => {
   });
 });
 
+describe('desktopApiFetch', () => {
+  it('uses the native backend URL instead of the webview API URL', async () => {
+    const invoke = vi.fn().mockResolvedValue('http://127.0.0.1:8000');
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ apiUrl: 'https://unrelated.example', apiKey: 'local-key' }),
+    );
+    fetchMock.mockResolvedValue(new Response('[]', { status: 200 }));
+    try {
+      const { desktopApiFetch } = await freshApi();
+      await desktopApiFetch('/v1/desktop/tasks');
+
+      expect(invoke).toHaveBeenCalledWith('get_api_base');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8000/v1/desktop/tasks',
+        { redirect: 'error', headers: { Authorization: 'Bearer local-key' } },
+      );
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('managed agent channels', () => {
   beforeEach(() => {
     localStorage.setItem(

@@ -1,18 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { apiFetch } = vi.hoisted(() => ({ apiFetch: vi.fn() }));
-vi.mock('./api', () => ({ apiFetch: (...args: unknown[]) => apiFetch(...args), isTauri: () => true }));
+const { desktopApiFetch } = vi.hoisted(() => ({ desktopApiFetch: vi.fn() }));
+vi.mock('./api', () => ({
+  desktopApiFetch: (...args: unknown[]) => desktopApiFetch(...args),
+  isTauri: () => true,
+}));
 
-beforeEach(() => apiFetch.mockReset());
+beforeEach(() => desktopApiFetch.mockReset());
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Jarvis Core task API client', () => {
   it('creates only the bounded exact-title activation proposal', async () => {
     const result = { task: { task_id: 'task-1', state: 'proposed' }, actions: [] };
-    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify(result), { status: 201 }));
+    desktopApiFetch.mockResolvedValueOnce(new Response(JSON.stringify(result), { status: 201 }));
     const { createWindowActivationTask } = await import('./jarvis-tasks');
     await expect(createWindowActivationTask('Untitled - Notepad')).resolves.toEqual(result);
-    expect(apiFetch).toHaveBeenCalledWith('/v1/desktop/tasks', {
+    expect(desktopApiFetch).toHaveBeenCalledWith('/v1/desktop/tasks', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ window_title: 'Untitled - Notepad' }),
@@ -21,15 +24,15 @@ describe('Jarvis Core task API client', () => {
 
   it('gets authoritative owner-scoped status and has no approval or execution call', async () => {
     const status = { task: { task_id: 'task-1', state: 'verified' }, actions: [] };
-    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify(status), { status: 200 }));
+    desktopApiFetch.mockResolvedValueOnce(new Response(JSON.stringify(status), { status: 200 }));
     const { getDesktopTaskStatus } = await import('./jarvis-tasks');
     await expect(getDesktopTaskStatus('task-1')).resolves.toEqual(status);
-    expect(apiFetch).toHaveBeenCalledWith('/v1/desktop/tasks/task-1/status');
+    expect(desktopApiFetch).toHaveBeenCalledWith('/v1/desktop/tasks/task-1/status', {});
   });
 
   it('rejects malformed task IDs before making a request', async () => {
     const { getDesktopTaskStatus } = await import('./jarvis-tasks');
     await expect(getDesktopTaskStatus('../other')).rejects.toThrow('Invalid desktop task ID');
-    expect(apiFetch).not.toHaveBeenCalled();
+    expect(desktopApiFetch).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { apiFetch, isTauri } from './api';
+import { desktopApiFetch, isTauri } from './api';
 
 export interface JarvisDesktopAction {
   action_id: string;
@@ -18,11 +18,15 @@ export interface JarvisDesktopTask {
 }
 
 async function readTasks(path: string): Promise<JarvisDesktopTask[]> {
-  const response = await apiFetch(path);
+  const response = await taskApiFetch(path);
   if (!response.ok) throw new Error(`Could not load desktop tasks (${response.status}).`);
   const body: unknown = await response.json();
   if (!Array.isArray(body)) throw new Error('The task service returned an invalid response.');
   return body as JarvisDesktopTask[];
+}
+
+async function taskApiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  return desktopApiFetch(path, init);
 }
 
 export async function listDesktopTasks(): Promise<JarvisDesktopTask[]> {
@@ -32,7 +36,7 @@ export async function listDesktopTasks(): Promise<JarvisDesktopTask[]> {
 
 export async function createWindowActivationTask(windowTitle: string): Promise<JarvisDesktopTask> {
   if (!isTauri()) throw new Error('Desktop tasks are available only in the native app.');
-  const response = await apiFetch('/v1/desktop/tasks', {
+  const response = await taskApiFetch('/v1/desktop/tasks', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ window_title: windowTitle }),
@@ -43,7 +47,7 @@ export async function createWindowActivationTask(windowTitle: string): Promise<J
 
 export async function getDesktopTaskStatus(taskId: string): Promise<JarvisDesktopTask> {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) throw new Error('Invalid desktop task ID.');
-  const response = await apiFetch(`/v1/desktop/tasks/${encodeURIComponent(taskId)}/status`);
+  const response = await taskApiFetch(`/v1/desktop/tasks/${encodeURIComponent(taskId)}/status`);
   if (!response.ok) throw new Error(`Could not load task status (${response.status}).`);
   return response.json() as Promise<JarvisDesktopTask>;
 }
