@@ -11,6 +11,11 @@ from fastapi import FastAPI, HTTPException
 from openjarvis.integrations.jarvis_core import JarvisTaskService
 from openjarvis.server.app import create_app
 from openjarvis.server.routes import get_jarvis_task_context
+from jarvis_core.contracts.action import ActionRecord, ExpectedEffect, IdempotencyClass
+from jarvis_core.contracts.common import RiskClass
+from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
+from jarvis_core.contracts.task import TaskRecord
+from openjarvis.integrations.jarvis_core import TaskStatus
 
 
 class FakeCoordinator:
@@ -37,12 +42,15 @@ def test_create_app_constructs_service_from_injected_coordinator_dependencies():
     assert app.state.jarvis_task_service._coordinator is coordinator
 
 
-def test_composed_application_registers_task_list_and_returns_empty_list():
+def test_composed_application_registers_task_list_and_returns_empty_list(monkeypatch):
     pytest.importorskip("httpx")
     from httpx import ASGITransport, AsyncClient
 
+    monkeypatch.setenv("OPENJARVIS_TAURI_INSTANCE_ID", "test-desktop-instance")
     app = create_app(object(), "test-model", jarvis_task_service=LocalTaskService())
-    assert "/v1/desktop/tasks" in app.openapi()["paths"]
+    schema = app.openapi()
+    assert schema["info"]["title"] == "OpenJarvis API"
+    assert "/v1/desktop/tasks" in schema["paths"]
 
     async def request_tasks():
         async with AsyncClient(
@@ -53,6 +61,13 @@ def test_composed_application_registers_task_list_and_returns_empty_list():
     response = asyncio.run(request_tasks())
     assert response.status_code == 200
     assert response.json() == []
+    assert response.headers["x-openjarvis-desktop-task-api"] == "1"
+    assert response.headers["x-openjarvis-desktop-instance"] == "test-desktop-instance"
+
+    monkeypatch.delenv("OPENJARVIS_TAURI_INSTANCE_ID")
+    unowned_response = asyncio.run(request_tasks())
+    assert unowned_response.status_code == 200
+    assert "x-openjarvis-desktop-instance" not in unowned_response.headers
 
 
 def test_composed_application_reports_missing_task_service_as_503_not_404():
@@ -119,6 +134,94 @@ class RequestStub:
         if isinstance(self.body, Exception):
             raise self.body
         return self.body
+
+
+class ImmutableTaskResponseService:
+    def __init__(self):
+        task_id = "task-immutable"
+        action_id = "action-immutable"
+        self.task = TaskRecord(
+            task_id=task_id,
+            correlation_id="corr-immutable",
+            trace_id="trace-immutable",
+            goal_summary="Activate the exact Notes window",
+            initiated_by="principal-test",
+            action_ids=(action_id,),
+            plan_digest="sha256:immutable-plan",
+        )
+        self.action = ActionRecord(
+            action_id=action_id,
+            task_id=task_id,
+            sequence_index=0,
+            operation="ui.window_activate",
+            task_plan_digest="sha256:immutable-plan",
+            target=TargetIdentity(
+                target_id="target-immutable",
+                adapter_namespace="windows.ui",
+                strategy=LocatorStrategy.WINDOW_IDENTITY,
+                semantic_locator={"window_selector": {"title_exact": "Notes", "nested": {"ids": [1, 2]}}},
+            ),
+            arguments={"window_selector": {"title_exact": "Notes"}},
+            risk_class=RiskClass.MEDIUM,
+            idempotency=IdempotencyClass.IDEMPOTENT,
+            expected_effects=(ExpectedEffect(
+                effect_id="effect-immutable",
+                predicate_id="ui.window_foreground",
+                predicate_version="1.0",
+                target_id="target-immutable",
+                parameters={"expected": True, "details": {"title": "Notes"}},
+            ),),
+        )
+        self.status = TaskStatus(self.task, (self.action,), ())
+
+    def require_local_principal(self):
+        return None
+
+    def propose(self, **_kwargs):
+        return self.task
+
+    def get_status(self, **_kwargs):
+        return self.status
+
+    def list_owned(self, **_kwargs):
+        return (self.status,)
+
+    def list_pending(self, **_kwargs):
+        return (self.status,)
+
+
+def test_task_response_routes_preserve_nested_immutable_plan_fields():
+    service = ImmutableTaskResponseService()
+    request = RequestStub(service, {"window_title": "Notes"})
+    from openjarvis.server.routes import (
+        get_desktop_task,
+        list_desktop_tasks,
+        list_pending_desktop_tasks,
+        propose_desktop_task,
+    )
+
+    proposal = asyncio.run(propose_desktop_task(request))
+    owned = asyncio.run(list_desktop_tasks(request, SimpleNamespace(headers={})))
+    pending = asyncio.run(list_pending_desktop_tasks(request))
+    status = asyncio.run(get_desktop_task("task-immutable", request))
+
+    for response in (proposal, owned[0], pending[0], status):
+        assert response["task"]["task_id"] == "task-immutable"
+        assert response["task"]["plan_digest"] == "sha256:immutable-plan"
+        assert response["actions"][0]["task_id"] == "task-immutable"
+        assert response["actions"][0]["task_plan_digest"] == "sha256:immutable-plan"
+        assert response["actions"][0]["target"]["semantic_locator"] == {
+            "window_selector": {"title_exact": "Notes", "nested": {"ids": [1, 2]}}
+        }
+        assert response["actions"][0]["arguments"] == {
+            "window_selector": {"title_exact": "Notes"}
+        }
+        assert response["actions"][0]["expected_effects"][0]["parameters"] == {
+            "expected": True,
+            "details": {"title": "Notes"},
+        }
+        assert response["actions"][0]["risk_class"] == "medium"
+        assert response["actions"][0]["state"] == "proposed"
 
 
 def test_task_proposal_is_a_single_allowlisted_window_activation():

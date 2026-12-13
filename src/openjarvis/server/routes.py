@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import uuid
 import weakref
-from dataclasses import replace
-from typing import Any
+from dataclasses import fields, is_dataclass, replace
+from enum import Enum
+from typing import Any, Mapping
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
@@ -32,6 +34,7 @@ from openjarvis.server.models import (
 )
 
 router = APIRouter()
+DESKTOP_TASK_API_VERSION = "1"
 
 
 def _local_jarvis_identity(service: Any) -> object:
@@ -44,6 +47,30 @@ def _local_jarvis_identity(service: Any) -> object:
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
     return None
+
+
+def _serialize_task_response(value: Any) -> Any:
+    """Convert immutable Jarvis Core records to JSON without dataclasses.asdict.
+
+    ``asdict`` deep-copies values and cannot copy the MappingProxyType instances
+    used to freeze approval-relevant plan data. This explicit conversion keeps
+    every dataclass field and mapping entry intact while producing JSON arrays,
+    objects, and enum values for the existing API contract.
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _serialize_task_response(getattr(value, field.name))
+            for field in fields(value)
+        }
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Mapping):
+        return {key: _serialize_task_response(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_serialize_task_response(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TypeError(f"Unsupported Jarvis task response value: {type(value).__name__}")
 
 
 @router.post("/v1/desktop/tasks", status_code=201)
@@ -107,7 +134,7 @@ async def propose_desktop_task(request: Request):
             goal_summary=f"Activate the window titled {title!r}",
             actions=(action,),
         )
-        return jsonable_encoder(service.get_status(identity=identity, task_id=task.task_id))
+        return _serialize_task_response(service.get_status(identity=identity, task_id=task.task_id))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
     except ValueError as exc:
@@ -125,19 +152,25 @@ async def list_pending_desktop_tasks(request: Request):
         raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
     identity = _local_jarvis_identity(service)
     try:
-        return jsonable_encoder(service.list_pending(identity=identity))
+        return _serialize_task_response(service.list_pending(identity=identity))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
 
 
 @router.get("/v1/desktop/tasks")
-async def list_desktop_tasks(request: Request):
+async def list_desktop_tasks(request: Request, response: Response):
     service = getattr(request.app.state, "jarvis_task_service", None)
     if service is None:
         raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
     identity = _local_jarvis_identity(service)
     try:
-        return jsonable_encoder(service.list_owned(identity=identity))
+        response.headers["X-OpenJarvis-Desktop-Task-API"] = DESKTOP_TASK_API_VERSION
+        instance_id = os.environ.get("OPENJARVIS_TAURI_INSTANCE_ID")
+        if instance_id:
+            # Accidental startup-race marker only; this does not authenticate
+            # the server or defend against another process running as this user.
+            response.headers["X-OpenJarvis-Desktop-Instance"] = instance_id
+        return _serialize_task_response(service.list_owned(identity=identity))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Trusted local task principal unavailable") from exc
 
@@ -150,7 +183,7 @@ async def get_desktop_task(task_id: str, request: Request):
         raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
     identity = _local_jarvis_identity(service)
     try:
-        return jsonable_encoder(service.get_status(identity=identity, task_id=task_id))
+        return _serialize_task_response(service.get_status(identity=identity, task_id=task_id))
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Task is not owned by this local principal") from exc
     except KeyError as exc:

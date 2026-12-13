@@ -190,9 +190,12 @@ class JarvisCoordinator:
             raise ValueError("Multi-action task is missing its immutable plan digest")
         if task.plan_digest and self._compute_task_plan_digest(task.task_id, ordered) != task.plan_digest:
             raise ValueError("Task plan changed after proposal")
-        if len(ordered) > 1 and any(
-            action.task_plan_digest != task.plan_digest for action in ordered
+        if any(
+            action.task_plan_digest and action.task_plan_digest != task.plan_digest
+            for action in ordered
         ):
+            raise ValueError("Action is bound to a different immutable task plan")
+        if len(ordered) > 1 and any(not action.task_plan_digest for action in ordered):
             raise ValueError("Multi-action approvals are not bound to the complete task plan")
 
     def _emit_audit(
@@ -260,10 +263,12 @@ class JarvisCoordinator:
             if self._state_store.get_action(action.action_id) is not None:
                 raise ValueError(f"Action id {action.action_id!r} already exists")
         plan_digest = self._compute_task_plan_digest(task_id, ordered_actions)
-        if len(ordered_actions) > 1:
-            ordered_actions = tuple(
-                replace(action, task_plan_digest=plan_digest) for action in ordered_actions
-            )
+        # Bind every newly proposed action to the complete task plan. Older
+        # persisted single-action plans may have an empty field; validation
+        # retains that narrow compatibility while rejecting a conflicting digest.
+        ordered_actions = tuple(
+            replace(action, task_plan_digest=plan_digest) for action in ordered_actions
+        )
         now = utc_now_iso()
         task = TaskRecord(
             task_id=task_id,

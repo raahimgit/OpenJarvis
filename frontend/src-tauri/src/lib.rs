@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 
 const OLLAMA_PORT: u16 = 11434;
 const JARVIS_PORT: u16 = 8000;
+const DESKTOP_TASK_API_VERSION: &str = "1";
 #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 const DESKTOP_UV_SYNC_COMMAND: &str =
     "uv sync --extra desktop --extra inference-cloud --extra inference-google --group desktop-native --inexact";
@@ -120,7 +121,7 @@ struct BootPlan {
     /// e.g. `("lmstudio", "http://localhost:1234")`. Written into
     /// ~/.openjarvis/config.toml so `jarvis serve` picks it up.
     engine_host: Option<(String, String)>,
-    /// Args appended after `uv run jarvis serve --port <port>`.
+    /// Args appended after the desktop's fixed loopback host and port args.
     serve_args: Vec<String>,
 }
 
@@ -420,7 +421,18 @@ struct ChildHandle {
 
 impl ChildHandle {
     async fn kill(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(pid) = self.child.id() {
+            // `uv run` launches Python and the server as descendants. Killing
+            // only uv leaves those processes listening on port 8000, so stop
+            // the complete tree rooted at this app-owned child PID.
+            let mut command = tokio::process::Command::new("taskkill.exe");
+            command.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            prepare_background_command(&mut command);
+            let _ = command.output().await;
+        }
         let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
     }
 }
 
@@ -503,6 +515,13 @@ impl BackendManager {
 }
 
 type SharedBackend = Arc<Mutex<BackendManager>>;
+
+async fn stop_owned_jarvis_backend(backend: &SharedBackend) {
+    let child = backend.lock().await.jarvis.take();
+    if let Some(mut child) = child {
+        child.kill().await;
+    }
+}
 
 #[derive(Clone)]
 /// Per-launch MAC key shared only with the backend child started by this app.
@@ -739,6 +758,7 @@ async fn verify_desktop_task_api(
     client: &reqwest::Client,
     base: &str,
     api_key: Option<&str>,
+    expected_instance_id: Option<&str>,
 ) -> Result<(), String> {
     let url = format!("{}/v1/desktop/tasks", base.trim_end_matches('/'));
     if api_key.is_some() {
@@ -760,11 +780,150 @@ async fn verify_desktop_task_api(
         .await
         .map_err(|_| "Could not reach the desktop task route on the API server".to_string())?;
     let route_status = classify_desktop_task_route_status(response.status().as_u16());
-    if route_status == DesktopTaskRouteStatus::Ready {
-        Ok(())
-    } else {
-        Err(desktop_task_route_error(route_status))
+    if route_status != DesktopTaskRouteStatus::Ready {
+        return Err(desktop_task_route_error(route_status));
     }
+    let task_api_version = response
+        .headers()
+        .get("x-openjarvis-desktop-task-api")
+        .and_then(|value| value.to_str().ok());
+    if task_api_version != Some(DESKTOP_TASK_API_VERSION) {
+        return Err("The API server does not advertise the required desktop task API version; refusing to attach to a stale or unrelated service".into());
+    }
+    if let Some(expected) = expected_instance_id {
+        let actual = response
+            .headers()
+            .get("x-openjarvis-desktop-instance")
+            .and_then(|value| value.to_str().ok());
+        if actual != Some(expected) {
+            return Err("The task API responded, but it did not come from this desktop startup instance; refusing to claim backend ownership".into());
+        }
+    }
+
+    let task_list: serde_json::Value = response.json().await.map_err(|_| {
+        "The desktop task route did not return a JSON task list; refusing to attach to this server".to_string()
+    })?;
+    if !valid_desktop_task_list(&task_list) {
+        return Err("The desktop task route returned an incompatible task-list schema".into());
+    }
+
+    let openapi_url = format!("{}/openapi.json", base.trim_end_matches('/'));
+    let openapi_response = apply_server_auth(client.get(&openapi_url), api_key)
+        .send()
+        .await
+        .map_err(|_| "Could not validate the API server's OpenAPI identity".to_string())?;
+    if openapi_response.status() != reqwest::StatusCode::OK {
+        return Err(format!(
+            "The API server's OpenAPI document returned HTTP {}; refusing to attach to an unverified server",
+            openapi_response.status().as_u16()
+        ));
+    }
+    let openapi: serde_json::Value = openapi_response.json().await.map_err(|_| {
+        "The API server returned an invalid OpenAPI document; refusing to attach to it".to_string()
+    })?;
+    let has_task_route = openapi
+        .get("paths")
+        .and_then(|paths| paths.get("/v1/desktop/tasks"))
+        .and_then(|route| route.get("get"))
+        .is_some();
+    let title = openapi
+        .pointer("/info/title")
+        .and_then(serde_json::Value::as_str);
+    if title != Some("OpenJarvis API") || !has_task_route {
+        return Err("The server does not identify itself as the OpenJarvis API with the desktop task-list route in its OpenAPI schema; refusing to attach to an unrelated or incompatible service".into());
+    }
+    Ok(())
+}
+
+fn valid_desktop_task_list(value: &serde_json::Value) -> bool {
+    let Some(tasks) = value.as_array() else {
+        return false;
+    };
+    tasks.iter().all(|entry| {
+        let Some(task) = entry.get("task") else {
+            return false;
+        };
+        let task_id = task.get("task_id").and_then(serde_json::Value::as_str);
+        let plan_digest = task.get("plan_digest").and_then(serde_json::Value::as_str);
+        let task_fields_valid = task
+            .get("task_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+            && task
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && task
+                .get("goal_summary")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && task
+                .get("plan_digest")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|v| !v.is_empty());
+        let actions_valid = entry
+            .get("actions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|actions| {
+                actions.iter().all(|action| {
+                    let effects_valid = action
+                        .get("expected_effects")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|effects| {
+                            effects.iter().all(|effect| {
+                                effect
+                                    .get("predicate_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some()
+                                    && effect
+                                        .get("parameters")
+                                        .is_some_and(serde_json::Value::is_object)
+                            })
+                        });
+                    action
+                        .get("action_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                        && action.get("task_id").and_then(serde_json::Value::as_str) == task_id
+                        && action
+                            .get("task_plan_digest")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|digest| {
+                                Some(digest) == plan_digest
+                                    || (actions.len() == 1 && digest.is_empty())
+                            })
+                        && action
+                            .get("sequence_index")
+                            .and_then(serde_json::Value::as_u64)
+                            .is_some()
+                        && action
+                            .get("operation")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                        && action
+                            .get("risk_class")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                        && action
+                            .get("externally_consequential")
+                            .and_then(serde_json::Value::as_bool)
+                            .is_some()
+                        && action
+                            .get("idempotency")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                        && action
+                            .get("target")
+                            .and_then(|target| target.get("semantic_locator"))
+                            .is_some_and(serde_json::Value::is_object)
+                        && action
+                            .get("arguments")
+                            .is_some_and(serde_json::Value::is_object)
+                        && effects_valid
+                })
+            });
+        task_fields_valid && actions_valid
+    })
 }
 
 /// Spawn a detached task that continuously drains `jarvis serve`'s
@@ -1270,31 +1429,35 @@ async fn verify_openjarvis_rust_extension(
     }
 }
 
-fn port_owner_hint() -> String {
+fn port_owner_hint(port: u16) -> String {
     if cfg!(target_os = "windows") {
-        format!("netstat -ano | findstr :{}", JARVIS_PORT)
+        format!("netstat -ano | findstr :{}", port)
     } else {
-        format!("lsof -i :{}", JARVIS_PORT)
+        format!("lsof -i :{}", port)
     }
 }
 
 fn format_port_unavailable(port: u16, reason: &str) -> String {
     format!(
-        "Port {} is not available: {}. Stop the process using that port or \
-         change the OpenJarvis port, then relaunch.\n\nTo identify it:\n  {}",
+        "Port {} is not available: {}. The desktop backend uses the fixed listener 127.0.0.1:{}. Stop the process using that port, then relaunch.\n\nTo identify it:\n  {}",
         port,
         reason,
-        port_owner_hint(),
+        port,
+        port_owner_hint(port),
     )
 }
 
 fn check_jarvis_port_available() -> Result<(), String> {
-    match std::net::TcpListener::bind(("127.0.0.1", JARVIS_PORT)) {
+    check_port_available(JARVIS_PORT)
+}
+
+fn check_port_available(port: u16) -> Result<(), String> {
+    match std::net::TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => {
             drop(listener);
             Ok(())
         }
-        Err(err) => Err(format_port_unavailable(JARVIS_PORT, &err.to_string())),
+        Err(err) => Err(format_port_unavailable(port, &err.to_string())),
     }
 }
 
@@ -1313,6 +1476,14 @@ async fn boot_backend(
     let Some(mut cfg) = read_configured_inference_config() else {
         *status.lock().await = SetupStatus::default();
         return;
+    };
+    let instance_id = match new_backend_instance_id() {
+        Ok(id) => id,
+        Err(error) => {
+            let mut s = status.lock().await;
+            s.error = Some(error);
+            return;
+        }
     };
     let mut pending_rollback = PendingInferenceRollback::new(&cfg);
     let plan = boot_plan(&cfg, total_ram_gb());
@@ -1774,6 +1945,7 @@ async fn boot_backend(
                         &client,
                         &format!("http://127.0.0.1:{}", JARVIS_PORT),
                         server_api_key.as_deref(),
+                        None,
                     )
                     .await
                     {
@@ -1782,7 +1954,7 @@ async fn boot_backend(
                             "An API server is already running on port {}, but it cannot serve desktop tasks. {}\n\nTo identify it:\n  {}",
                             JARVIS_PORT,
                             error,
-                            port_owner_hint(),
+                            port_owner_hint(JARVIS_PORT),
                         ));
                         return;
                     }
@@ -1812,8 +1984,8 @@ async fn boot_backend(
                     "An API server is already running on port {} but its \
                      inference engine isn't ready (HTTP 503). If this is your \
                      `jarvis serve`, wait for it to finish loading and relaunch. \
-                     Otherwise, stop that service or change the port.",
-                    JARVIS_PORT,
+                     Otherwise stop that service; the desktop listener is fixed at 127.0.0.1:{}.",
+                    JARVIS_PORT, JARVIS_PORT,
                 ));
                 return;
             }
@@ -1824,11 +1996,12 @@ async fn boot_backend(
                 let mut s = status.lock().await;
                 s.error = Some(format!(
                     "Port {} is already in use by another service (it answered \
-                     /health with HTTP {}). Stop that service or change the \
-                     OpenJarvis port, then relaunch.\n\nTo identify it:\n  {}",
+                     /health with HTTP {}). Stop that service, then relaunch; \
+                     the desktop listener is fixed at 127.0.0.1:{};\n\nTo identify it:\n  {}",
                     JARVIS_PORT,
                     resp.status(),
-                    port_owner_hint(),
+                    JARVIS_PORT,
+                    port_owner_hint(JARVIS_PORT),
                 ));
                 return;
             }
@@ -1941,13 +2114,7 @@ async fn boot_backend(
     }
 
     let mut cmd = tokio::process::Command::new(&uv_bin);
-    let mut serve_argv: Vec<String> = vec![
-        "run".into(),
-        "jarvis".into(),
-        "serve".into(),
-        "--port".into(),
-        JARVIS_PORT.to_string(),
-    ];
+    let mut serve_argv = desktop_backend_serve_args();
     serve_argv.extend(plan.serve_args.iter().cloned());
     // If the Ollama pull fell back to a different tag than planned, serve the
     // tag that is actually present. boot_plan always emits `--model` followed
@@ -1969,6 +2136,7 @@ async fn boot_backend(
     if let Some(session) = approval_session.as_ref() {
         cmd.env("OPENJARVIS_TAURI_APPROVAL_KEY", session.key_hex());
     }
+    cmd.env("OPENJARVIS_TAURI_INSTANCE_ID", &instance_id);
     // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455) —
     // do this BEFORE cmd.env() calls below so our explicit cloud-key env
     // additions aren't accidentally stripped.
@@ -2016,17 +2184,18 @@ async fn boot_backend(
     match server_result {
         JarvisStartResult::Ready => {}
         JarvisStartResult::ServiceUnavailable(body) => {
+            stop_owned_jarvis_backend(&backend).await;
             let mut s = status.lock().await;
             s.error = Some(format!(
                 "Jarvis server is running but the inference engine is not available \
                  (HTTP 503). This usually means the configured model couldn't be loaded.\n\n\
-                 Check the server logs, or run 'uv run jarvis serve --port {}{}' \
+                 Check the server logs, or run 'uv run jarvis serve --host 127.0.0.1 --port {}{}' \
                  from {} to see the engine error.\n\n\
                  Server response:\n{}",
                 JARVIS_PORT,
-                // Show the args actually passed (after `serve --port <port>`),
+                // Show the args actually passed (after the fixed host/port),
                 // including any post-fallback `--model` override.
-                match serve_argv.get(5..) {
+                match serve_argv.get(7..) {
                     Some(rest) if !rest.is_empty() => format!(" {}", rest.join(" ")),
                     _ => String::new(),
                 },
@@ -2065,6 +2234,7 @@ async fn boot_backend(
         }
         JarvisStartResult::Timeout => {
             let stderr = read_jarvis_stderr_tail(&backend).await;
+            stop_owned_jarvis_backend(&backend).await;
             let mut s = status.lock().await;
             s.error = Some(if stderr.is_empty() {
                 format!(
@@ -2088,6 +2258,7 @@ async fn boot_backend(
     let server_api_key = match configured_server_api_key() {
         Ok(key) => key,
         Err(error) => {
+            stop_owned_jarvis_backend(&backend).await;
             let mut s = status.lock().await;
             s.error = Some(error);
             return;
@@ -2100,6 +2271,7 @@ async fn boot_backend(
     {
         Ok(client) => client,
         Err(error) => {
+            stop_owned_jarvis_backend(&backend).await;
             let mut s = status.lock().await;
             s.error = Some(format!(
                 "Could not initialize desktop task route validation: {error}"
@@ -2111,17 +2283,22 @@ async fn boot_backend(
         &task_api_client,
         &format!("http://127.0.0.1:{}", JARVIS_PORT),
         server_api_key.as_deref(),
+        Some(&instance_id),
     )
     .await
     {
+        stop_owned_jarvis_backend(&backend).await;
         let mut s = status.lock().await;
         s.error = Some(format!(
-            "Backend started, but desktop task routing is unavailable: {error}"
+            "Backend started, but desktop task routing is unavailable: {error}\n\nCheck whether another process owns port {}:\n  {}",
+            JARVIS_PORT,
+            port_owner_hint(JARVIS_PORT),
         ));
         return;
     }
 
     if let Err(err) = pending_rollback.confirm(&mut cfg) {
+        stop_owned_jarvis_backend(&backend).await;
         let mut s = status.lock().await;
         s.error = Some(format!("Could not confirm inference setup: {}", err));
         return;
@@ -2152,6 +2329,30 @@ async fn boot_backend(
 
 fn api_base() -> String {
     format!("http://127.0.0.1:{}", JARVIS_PORT)
+}
+
+fn new_backend_instance_id() -> Result<String, String> {
+    // This marker catches an accidental port race where another compatible
+    // server answers after this desktop process starts its child. It is sent
+    // over loopback and is not cryptographic server identity or protection
+    // against a malicious process running as the same user.
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| {
+        "Operating system random source unavailable for backend ownership check".to_string()
+    })?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn desktop_backend_serve_args() -> Vec<String> {
+    vec![
+        "run".into(),
+        "jarvis".into(),
+        "serve".into(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        JARVIS_PORT.to_string(),
+    ]
 }
 
 /// Resolve the same server API key used by `jarvis serve`: environment first,
@@ -4506,7 +4707,10 @@ pub fn run() {
         .run(move |_app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let b = backend.clone();
-                tauri::async_runtime::spawn(async move {
+                // RunEvent::ExitRequested is the last reliable point to stop
+                // desktop-owned children. Spawning cleanup here lets the run
+                // loop exit before the future is polled, orphaning the server.
+                tauri::async_runtime::block_on(async move {
                     b.lock().await.stop_all().await;
                 });
             }
@@ -4520,23 +4724,55 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_server_auth, backend_checkout_target, boot_plan, choose_pending_task_index,
-        default_local_model, discard_pending_inference_setup_at, format_extension_import_failure,
-        format_missing_rust_toolchain, format_port_unavailable, format_uv_sync_failure,
-        format_uv_sync_spawn_error, managed_cloud_key_names, matching_installed_model,
-        model_download_layer_percent, model_names_match, normalize_host,
-        openjarvis_config_path_from, parse_configured_inference_config, parse_ollama_model_names,
-        pending_task_choice_text, persist_confirmed_inference_config_at, preferred_installed_model,
+        api_base, apply_server_auth, backend_checkout_target, boot_plan, check_port_available,
+        choose_pending_task_index, classify_desktop_task_route_status, default_local_model,
+        desktop_backend_serve_args, desktop_task_route_error, discard_pending_inference_setup_at,
+        format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
+        format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
+        matching_installed_model, model_download_layer_percent, model_names_match,
+        new_backend_instance_id, normalize_host, openjarvis_config_path_from,
+        parse_configured_inference_config, parse_ollama_model_names, pending_task_choice_text,
+        persist_confirmed_inference_config_at, preferred_installed_model,
         project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
         server_api_key_from_config, should_persist_resolved_model, spawn_owned_child,
         stage_pending_inference_config_at, startup_installed_model, upsert_engine_host,
-        uv_sync_stderr_tail, validate_jarvis_command_args, BackendManager, InferenceConfig,
+        uv_sync_stderr_tail, valid_desktop_task_list, validate_jarvis_command_args,
+        verify_desktop_task_api, BackendManager, DesktopTaskRouteStatus, InferenceConfig,
         InferenceCredentialStore, NativeTaskChoice, PendingInferenceRollback, SetupStatus,
         SourceKind, DESKTOP_UV_SYNC_COMMAND, JARVIS_PORT, PENDING_INFERENCE_API_KEY,
     };
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    #[test]
+    fn desktop_task_list_accepts_legacy_single_action_digest_but_binds_new_digest() {
+        let mut single = serde_json::json!([{
+            "task": {"task_id":"task-1", "state":"proposed", "goal_summary":"Open Notes", "plan_digest":"sha256:plan"},
+            "actions": [{
+                "action_id":"action-1", "task_id":"task-1", "task_plan_digest":"",
+                "sequence_index":0, "operation":"ui.window_activate", "risk_class":"medium",
+                "externally_consequential":true, "idempotency":"idempotent",
+                "target":{"semantic_locator":{}}, "arguments":{},
+                "expected_effects":[{"predicate_id":"ui.window_foreground", "parameters":{}}]
+            }]
+        }]);
+        assert!(valid_desktop_task_list(&single));
+
+        single[0]["actions"][0]["task_plan_digest"] = serde_json::json!("sha256:plan");
+        assert!(valid_desktop_task_list(&single));
+
+        single[0]["actions"][0]["task_plan_digest"] = serde_json::json!("sha256:other");
+        assert!(!valid_desktop_task_list(&single));
+
+        single[0]["actions"][0]["task_plan_digest"] = serde_json::json!("sha256:plan");
+        let mut second = single[0]["actions"][0].clone();
+        second["task_plan_digest"] = serde_json::json!("");
+        second["sequence_index"] = serde_json::json!(1);
+        single[0]["actions"].as_array_mut().unwrap().push(second);
+        assert!(!valid_desktop_task_list(&single));
+    }
 
     #[test]
     fn desktop_server_auth_reads_the_configured_key_without_exposing_it_over_ipc() {
@@ -4650,13 +4886,53 @@ mod tests {
         );
     }
 
-    async fn mock_task_route(responses: Vec<(bool, u16)>) -> (String, tokio::task::JoinHandle<()>) {
+    #[test]
+    fn managed_backend_bind_and_native_api_base_use_the_same_loopback_port() {
+        assert_eq!(api_base(), "http://127.0.0.1:8000");
+        assert_eq!(
+            desktop_backend_serve_args()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "run",
+                "jarvis",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8000",
+            ]
+        );
+    }
+
+    #[test]
+    fn port_conflicts_are_reported_without_claiming_or_killing_the_listener() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let error = check_port_available(port).unwrap_err();
+        assert!(error.contains(&format!("127.0.0.1:{port}")));
+        assert!(error.contains("netstat -ano") || error.contains("lsof -i"));
+        assert!(listener.local_addr().is_ok());
+    }
+
+    #[test]
+    fn each_desktop_startup_gets_a_distinct_backend_instance_marker() {
+        let first = new_backend_instance_id().unwrap();
+        let second = new_backend_instance_id().unwrap();
+        assert_eq!(first.len(), 32);
+        assert_ne!(first, second);
+    }
+
+    async fn mock_task_route(
+        responses: Vec<(bool, &'static str, u16, &'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for (expect_auth, status) in responses {
+            for (expect_auth, expected_path, status, body, task_api_version) in responses {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut request = String::new();
@@ -4672,15 +4948,34 @@ mod tests {
                         .eq_ignore_ascii_case("authorization: bearer test-key")
                 });
                 assert_eq!(has_auth, expect_auth);
+                let request_path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1));
+                assert_eq!(request_path, Some(expected_path));
                 let reason = match status {
                     200 => "OK",
                     401 => "Unauthorized",
                     404 => "Not Found",
                     _ => "Error",
                 };
-                let body = "{}";
+                let task_api_header = if status == 200
+                    && expected_path == "/v1/desktop/tasks"
+                    && !task_api_version.is_empty()
+                {
+                    format!(
+                        "X-OpenJarvis-Desktop-Task-API: {task_api_version}\r\n{}",
+                        if task_api_version == "1" {
+                            "X-OpenJarvis-Desktop-Instance: instance-a\r\n"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    String::new()
+                };
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\n{task_api_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream
@@ -4695,38 +4990,140 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_backend_probe_checks_route_and_enforces_configured_auth() {
-        let (base, server) = mock_task_route(vec![(false, 200)]).await;
-        verify_desktop_task_api(&reqwest::Client::new(), &base, None)
+        const OPENAPI_GOOD: &str =
+            r#"{"info":{"title":"OpenJarvis API"},"paths":{"/v1/desktop/tasks":{"get":{}}}}"#;
+        let (base, server) = mock_task_route(vec![
+            (false, "/v1/desktop/tasks", 200, "[]", "1"),
+            (false, "/openapi.json", 200, OPENAPI_GOOD, ""),
+        ])
+        .await;
+        verify_desktop_task_api(&reqwest::Client::new(), &base, None, None)
             .await
             .unwrap();
         server.await.unwrap();
 
-        let (base, server) = mock_task_route(vec![(false, 401), (true, 200)]).await;
-        verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"))
+        let (base, server) = mock_task_route(vec![
+            (false, "/v1/desktop/tasks", 200, "[]", "1"),
+            (false, "/openapi.json", 200, OPENAPI_GOOD, ""),
+        ])
+        .await;
+        verify_desktop_task_api(&reqwest::Client::new(), &base, None, Some("instance-a"))
             .await
             .unwrap();
         server.await.unwrap();
 
-        let (base, server) = mock_task_route(vec![(false, 200)]).await;
-        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"))
+        for header_version in ["", "2"] {
+            let (base, server) = mock_task_route(vec![(
+                false,
+                "/v1/desktop/tasks",
+                200,
+                "[]",
+                header_version,
+            )])
+            .await;
+            let error = verify_desktop_task_api(&reqwest::Client::new(), &base, None, None)
+                .await
+                .unwrap_err();
+            assert!(error.contains("desktop task API version"));
+            server.await.unwrap();
+        }
+
+        let valid_task = r#"[{"task":{"task_id":"task-1","state":"proposed","goal_summary":"Open Notes","plan_digest":"sha256:plan"},"actions":[{"action_id":"action-1","task_id":"task-1","task_plan_digest":"sha256:plan","sequence_index":0,"operation":"ui.window_activate","risk_class":"medium","externally_consequential":true,"idempotency":"idempotent","target":{"semantic_locator":{}},"arguments":{},"expected_effects":[{"predicate_id":"ui.window_foreground","parameters":{}}]}]}]"#;
+        let (base, server) = mock_task_route(vec![
+            (false, "/v1/desktop/tasks", 200, valid_task, "1"),
+            (false, "/openapi.json", 200, OPENAPI_GOOD, ""),
+        ])
+        .await;
+        verify_desktop_task_api(&reqwest::Client::new(), &base, None, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let malformed_task = r#"[{"task":{"task_id":"task-1","state":"proposed","goal_summary":"Open Notes","plan_digest":"sha256:plan"},"actions":"bad"}]"#;
+        let (base, server) =
+            mock_task_route(vec![(false, "/v1/desktop/tasks", 200, malformed_task, "1")]).await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("task-list schema"));
+        server.await.unwrap();
+
+        let (base, server) = mock_task_route(vec![
+            (false, "/v1/desktop/tasks", 401, "{}", ""),
+            (true, "/v1/desktop/tasks", 200, "[]", "1"),
+            (true, "/openapi.json", 200, OPENAPI_GOOD, ""),
+        ])
+        .await;
+        verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"), None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let (base, server) =
+            mock_task_route(vec![(false, "/v1/desktop/tasks", 200, "[]", "1")]).await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"), None)
             .await
             .unwrap_err();
         assert!(error.contains("did not require it"));
         server.await.unwrap();
 
-        let (base, server) = mock_task_route(vec![(false, 404)]).await;
-        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, None)
+        let (base, server) =
+            mock_task_route(vec![(false, "/v1/desktop/tasks", 404, "{}", "")]).await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, None, None)
             .await
             .unwrap_err();
         assert!(error.contains("incompatible or outdated OpenJarvis server"));
         server.await.unwrap();
 
-        let (base, server) = mock_task_route(vec![(false, 404)]).await;
-        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"))
+        let (base, server) =
+            mock_task_route(vec![(false, "/v1/desktop/tasks", 404, "{}", "")]).await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, Some("test-key"), None)
             .await
             .unwrap_err();
         assert!(error.contains("incompatible or outdated OpenJarvis server"));
         server.await.unwrap();
+
+        let (base, server) = mock_task_route(vec![
+            (false, "/v1/desktop/tasks", 200, "[]", "1"),
+            (
+                false,
+                "/openapi.json",
+                200,
+                r#"{"info":{"title":"Unrelated API"},"paths":{"/v1/desktop/tasks":{"get":{}}}}"#,
+                "",
+            ),
+        ])
+        .await;
+        let error = verify_desktop_task_api(&reqwest::Client::new(), &base, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("unrelated or incompatible service"));
+        server.await.unwrap();
+
+        let (base, server) =
+            mock_task_route(vec![(false, "/v1/desktop/tasks", 200, "[]", "1")]).await;
+        let error =
+            verify_desktop_task_api(&reqwest::Client::new(), &base, None, Some("instance-b"))
+                .await
+                .unwrap_err();
+        assert!(error.contains("did not come from this desktop startup instance"));
+        server.await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unavailable_base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = verify_desktop_task_api(
+            &reqwest::Client::builder()
+                .timeout(Duration::from_millis(100))
+                .build()
+                .unwrap(),
+            &unavailable_base,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Could not reach the desktop task route"));
     }
 
     #[test]

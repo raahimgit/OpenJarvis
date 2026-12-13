@@ -203,6 +203,18 @@ class TestCoordinatorAndVerification(unittest.TestCase):
             initiated_by="user:local",
             actions=[act],
         )
+        persisted_action = self.coordinator._state_store.get_action(act.action_id)
+        self.assertIsNotNone(persisted_action)
+        self.assertEqual(persisted_action.task_plan_digest, task.plan_digest)
+        # A previously persisted one-action record may predate task digest
+        # propagation; it remains readable, but conflicting digests do not.
+        self.coordinator._validate_task_plan(
+            task, [replace(persisted_action, task_plan_digest="")]
+        )
+        with self.assertRaisesRegex(ValueError, "different immutable task plan"):
+            self.coordinator._validate_task_plan(
+                task, [replace(persisted_action, task_plan_digest="sha256:wrong")]
+            )
         act, decision, err = self.coordinator.authorize_action(
             task=task, action=act, reason="Save file", expires_at_utc=_future_iso()
         )
