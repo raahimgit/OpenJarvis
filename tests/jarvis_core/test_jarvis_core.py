@@ -206,8 +206,15 @@ class TestCoordinatorAndVerification(unittest.TestCase):
         persisted_action = self.coordinator._state_store.get_action(act.action_id)
         self.assertIsNotNone(persisted_action)
         self.assertEqual(persisted_action.task_plan_digest, task.plan_digest)
+        self.coordinator._validate_task_plan(task, [persisted_action])
         # A previously persisted one-action record may predate task digest
         # propagation; it remains readable, but conflicting digests do not.
+        with self.assertRaisesRegex(ValueError, "missing its immutable plan digest"):
+            self.coordinator._validate_task_plan(replace(task, plan_digest=""), [persisted_action])
+        with self.assertRaisesRegex(ValueError, "Task plan changed after proposal"):
+            self.coordinator._validate_task_plan(
+                replace(task, plan_digest="sha256:wrong"), [persisted_action]
+            )
         self.coordinator._validate_task_plan(
             task, [replace(persisted_action, task_plan_digest="")]
         )
@@ -1278,6 +1285,24 @@ class TestCoordinatorAndVerification(unittest.TestCase):
             ),
         )
         task = self._propose_multi("multi", actions)
+        persisted_actions = tuple(self.state_store.list_actions(task.task_id))
+        self.assertTrue(
+            all(action.task_plan_digest == task.plan_digest for action in persisted_actions)
+        )
+        self.coordinator._validate_task_plan(task, persisted_actions)
+        with self.assertRaisesRegex(ValueError, "complete task plan"):
+            self.coordinator._validate_task_plan(
+                task,
+                (replace(persisted_actions[0], task_plan_digest=""), *persisted_actions[1:]),
+            )
+        with self.assertRaisesRegex(ValueError, "different immutable task plan"):
+            self.coordinator._validate_task_plan(
+                task,
+                (
+                    replace(persisted_actions[0], task_plan_digest="sha256:wrong"),
+                    *persisted_actions[1:],
+                ),
+            )
         task, decisions, failure = self.coordinator.authorize_task(
             task=task, reason="approved complete plan", expires_at_utc=_future_iso()
         )

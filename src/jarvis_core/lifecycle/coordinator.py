@@ -186,9 +186,9 @@ class JarvisCoordinator:
         ordered = self._ordered_actions(task.task_id, actions)
         if tuple(action.action_id for action in ordered) != task.action_ids:
             raise ValueError("Persisted task action list differs from its proposed order")
-        if len(ordered) > 1 and not task.plan_digest:
-            raise ValueError("Multi-action task is missing its immutable plan digest")
-        if task.plan_digest and self._compute_task_plan_digest(task.task_id, ordered) != task.plan_digest:
+        if not task.plan_digest:
+            raise ValueError("Task is missing its immutable plan digest")
+        if self._compute_task_plan_digest(task.task_id, ordered) != task.plan_digest:
             raise ValueError("Task plan changed after proposal")
         if any(
             action.task_plan_digest and action.task_plan_digest != task.plan_digest

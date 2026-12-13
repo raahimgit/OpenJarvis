@@ -4768,9 +4768,14 @@ mod tests {
 
         single[0]["actions"][0]["task_plan_digest"] = serde_json::json!("sha256:plan");
         let mut second = single[0]["actions"][0].clone();
-        second["task_plan_digest"] = serde_json::json!("");
         second["sequence_index"] = serde_json::json!(1);
         single[0]["actions"].as_array_mut().unwrap().push(second);
+        assert!(valid_desktop_task_list(&single));
+
+        single[0]["actions"][1]["task_plan_digest"] = serde_json::json!("");
+        assert!(!valid_desktop_task_list(&single));
+
+        single[0]["actions"][1]["task_plan_digest"] = serde_json::json!("sha256:other");
         assert!(!valid_desktop_task_list(&single));
     }
 

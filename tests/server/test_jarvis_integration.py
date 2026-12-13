@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, fields
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -138,6 +140,7 @@ class RequestStub:
 
 class ImmutableTaskResponseService:
     def __init__(self):
+        self.proposal_persisted = False
         task_id = "task-immutable"
         action_id = "action-immutable"
         self.task = TaskRecord(
@@ -178,9 +181,12 @@ class ImmutableTaskResponseService:
         return None
 
     def propose(self, **_kwargs):
+        self.proposal_persisted = True
         return self.task
 
     def get_status(self, **_kwargs):
+        if not self.proposal_persisted:
+            raise AssertionError("proposal status requested before persistence")
         return self.status
 
     def list_owned(self, **_kwargs):
@@ -222,6 +228,156 @@ def test_task_response_routes_preserve_nested_immutable_plan_fields():
         }
         assert response["actions"][0]["risk_class"] == "medium"
         assert response["actions"][0]["state"] == "proposed"
+
+
+def test_authenticated_fastapi_task_routes_serialize_persisted_nonempty_task(tmp_path):
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from jarvis_core.adapters.fake import (
+        FakeDesktopAdapter,
+        FakeIndependentObserver,
+        FakeWorldState,
+        InMemoryApprovalProvider,
+        InMemoryEvidenceStore,
+    )
+    from jarvis_core.lifecycle.coordinator import JarvisCoordinator
+    from jarvis_core.lifecycle.policy import ApprovalPolicyEngine
+    from jarvis_core.persistence.sqlite_store import SqliteJarvisStore
+    from openjarvis.integrations.jarvis_core import JarvisTaskService
+    from openjarvis.server.auth_middleware import AuthMiddleware
+    from openjarvis.server.routes import router
+
+    world = FakeWorldState()
+    evidence_store = InMemoryEvidenceStore()
+    state_store = SqliteJarvisStore(tmp_path / "task-api.sqlite3")
+    audit_outbox = state_store
+    coordinator = JarvisCoordinator(
+        executor=FakeDesktopAdapter(world),
+        observer=FakeIndependentObserver(world, evidence_store),
+        approval_provider=InMemoryApprovalProvider(signing_key=b"test-only-signing-key-32-bytes"),
+        evidence_store=evidence_store,
+        state_store=state_store,
+        audit_outbox=audit_outbox,
+        policy_engine=ApprovalPolicyEngine(b"test-only-signing-key-32-bytes"),
+    )
+
+    class LocalPrincipalVerifier:
+        def principal_id(self, identity):
+            return "principal-test" if identity is None else None
+
+    service = JarvisTaskService(
+        coordinator=coordinator,
+        state_store=state_store,
+        principal_verifier=LocalPrincipalVerifier(),
+    )
+    app = FastAPI()
+    app.state.jarvis_task_service = service
+    app.include_router(router)
+    app.add_middleware(AuthMiddleware, api_key="test-only-api-key")
+    headers = {"Authorization": "Bearer test-only-api-key"}
+
+    async def exercise_routes():
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            proposal = await client.post(
+                "/v1/desktop/tasks",
+                json={"window_title": "Notes"},
+                headers=headers,
+            )
+            owned = await client.get("/v1/desktop/tasks", headers=headers)
+            pending = await client.get(
+                "/v1/desktop/tasks/pending", headers=headers
+            )
+            task_id = proposal.json()["task"]["task_id"]
+            status = await client.get(
+                f"/v1/desktop/tasks/{task_id}/status", headers=headers
+            )
+            unauthorized = await client.get("/v1/desktop/tasks")
+            return proposal, owned, pending, status, unauthorized, task_id
+
+    try:
+        proposal, owned, pending, status, unauthorized, task_id = asyncio.run(exercise_routes())
+        assert proposal.status_code == 201
+        proposal_payload = proposal.json()
+        persisted_task = state_store.get_task(task_id)
+        persisted_actions = state_store.list_actions(task_id)
+        persisted_events = state_store.list_events(task_id)
+        assert persisted_task is not None
+        assert persisted_task.plan_digest == proposal_payload["task"]["plan_digest"]
+        assert len(persisted_actions) == 1
+        assert persisted_actions[0].task_plan_digest == persisted_task.plan_digest
+        assert [event.event_type for event in persisted_events] == ["task_proposed"]
+    finally:
+        state_store.close()
+
+    assert proposal.status_code == 201
+    assert owned.status_code == pending.status_code == status.status_code == 200
+    assert unauthorized.status_code == 401
+    responses = (
+        proposal_payload,
+        owned.json()[0],
+        pending.json()[0],
+        status.json(),
+    )
+    for response in responses:
+        assert set(response) == {"task", "actions", "attempts"}
+        assert set(response["task"]) == {field.name for field in fields(persisted_task)}
+        assert set(response["actions"][0]) == {
+            field.name for field in fields(persisted_actions[0])
+        }
+        assert response["task"]["task_id"] == task_id
+        assert response["task"]["plan_digest"] == persisted_task.plan_digest
+        assert response["actions"][0]["task_plan_digest"] == persisted_task.plan_digest
+        assert response["actions"][0]["target"]["semantic_locator"] == {
+            "window_selector": {
+                "title_exact": "Notes",
+                "title_contains": "Notes",
+                "require_visible": True,
+                "require_enabled": True,
+            },
+            "title_contains": "Notes",
+        }
+        assert response["actions"][0]["arguments"] == {
+            "window_selector": {
+                "title_exact": "Notes",
+                "title_contains": "Notes",
+                "require_visible": True,
+                "require_enabled": True,
+            },
+            "payload": {},
+        }
+        assert response["actions"][0]["expected_effects"][0]["parameters"] == {"expected": True}
+
+
+def test_task_response_serializer_formats_dates_and_rejects_unknown_values():
+    from openjarvis.server.routes import _serialize_task_response
+
+    @dataclass(frozen=True)
+    class TemporalPayload:
+        created_at: datetime
+        due_date: date
+        nested: object
+
+    nested = {"values": ("one", {"two": True})}
+    payload = TemporalPayload(
+        created_at=datetime(2026, 12, 13, 12, 30, tzinfo=timezone.utc),
+        due_date=date(2026, 12, 14),
+        nested=nested,
+    )
+    encoded = _serialize_task_response(payload)
+    assert encoded == {
+        "created_at": "2026-12-13T12:30:00+00:00",
+        "due_date": "2026-12-14",
+        "nested": {"values": ["one", {"two": True}]},
+    }
+    assert nested == {"values": ("one", {"two": True})}
+    with pytest.raises(TypeError, match="Unsupported Jarvis task response value"):
+        _serialize_task_response(object())
+    with pytest.raises(TypeError, match="mapping keys must be strings"):
+        _serialize_task_response({1: "invalid JSON key"})
 
 
 def test_task_proposal_is_a_single_allowlisted_window_activation():

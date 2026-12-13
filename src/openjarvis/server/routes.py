@@ -9,6 +9,7 @@ import threading
 import uuid
 import weakref
 from dataclasses import fields, is_dataclass, replace
+from datetime import date, datetime
 from enum import Enum
 from typing import Any, Mapping
 
@@ -64,8 +65,15 @@ def _serialize_task_response(value: Any) -> Any:
         }
     if isinstance(value, Enum):
         return value.value
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
     if isinstance(value, Mapping):
-        return {key: _serialize_task_response(item) for key, item in value.items()}
+        serialized = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("Jarvis task response mapping keys must be strings")
+            serialized[key] = _serialize_task_response(item)
+        return serialized
     if isinstance(value, (tuple, list)):
         return [_serialize_task_response(item) for item in value]
     if value is None or isinstance(value, (str, int, float, bool)):
