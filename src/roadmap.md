@@ -526,3 +526,69 @@ Then, secure business/global deployment.
 Finally, equivalent macOS support.
 
 Build the product. Prove it works. Move forward.
+
+## Jarvis JCS V2 implementation track — 2026-12-14
+
+**Status: IN PROGRESS.** Milestones 1–3 (strict V2 registry/schema foundation, RFC 8785 JCS implementation & qualification, and shared conformance corpus in Python `src/jarvis_core/contracts/jcs_v2.py` and Rust `rust/crates/openjarvis-jcs-v2`) are implemented and passing on Linux (`pytest tests/jarvis_core/test_jcs_v2_schema_and_corpus.py`: 10 passed, 22 subtests; `pytest tests/jarvis_core -q`: 197 passed, 35 skipped, 85 subtests; `cargo +stable test --offline -p openjarvis-jcs-v2`: 2 passed, 0 failed). Persistence/SQLite provenance migration, V2 approval challenge/HMAC integration (awaiting deferred protocol decisions), trusted worker freshness, and native Windows end-to-end acceptance remain open.
+
+Selected contract: `jarvis-jcs-sha256-v2`, RFC 8785 JCS, SHA-256, explicit digest domains/envelopes, strict duplicate-aware parsing, V1 historical verification, and independent Python/Rust verification. The initial production registry is `window_identity@1.0`, `ui.window_activate@1.0`, and `ui.window_foreground@1.0`; other strategies, operations, and predicates remain unavailable pending separate production-path review.
+
+**Document authority:** [`docs/security/JARVIS_JCS_V2.md`](docs/security/JARVIS_JCS_V2.md) is the normative frozen V2 contract. This file, `src/roadmap.md`, is the canonical implementation roadmap. Root-level `roadmap.md` is an existing untracked legacy roadmap snapshot and is not authoritative for JCS V2; preserve it until its disposition is explicitly reviewed.
+
+### Ordered implementation work
+
+1. **Normative specification and schema foundation**
+   - Keep the V2 contract version-controlled in `docs/security/JARVIS_JCS_V2.md`; implementation changes must conform to that document. Contract changes require a reviewed versioned amendment before code changes.
+   - Add versioned V2 target, operation, predicate, action, task, digest-envelope, and approval schemas.
+   - Use only `action_digest` in V2 task references; reject V1 aliases and unknown fields in V2.
+   - Enforce the frozen numeric, locator, structural, payload, timeout, retry, freshness-TTL, and 1 MiB worker-request limits at proposal, persistence, authorization, Rust, coordinator, and worker boundaries.
+   - Add explicit trusted V1 provenance and migration markers. Preserve original persisted records and proof bytes; never infer V1 from missing metadata or reinterpret V1 as V2.
+
+2. **Independent JCS library qualification**
+   - Select pinned, maintained Python and Rust RFC 8785 implementations after reviewing license, supported platforms, offline/build behavior, and duplicate-key parsing options.
+   - Verify each implementation against independently generated RFC 8785 vectors, not merely against the other implementation.
+   - Keep V1 digest and HMAC reconstruction functions byte-for-byte unchanged.
+
+3. **Shared vectors and parser parity**
+   - Commit one language-independent corpus before trusting either implementation’s outputs.
+   - Cover canonical valid vectors, numeric token class, negative zero, safe-integer limits, duplicate and escaped-duplicate keys, invalid Unicode/UTF-8, every resource boundary, unknown/missing envelope fields, and invalid domain/scheme cases.
+   - Include complete target, action, task, and approval-binding examples plus same-wrong-digest replacement attacks.
+
+4. **Python implementation and persistence**
+   - Add dedicated V2 canonicalization/digest functions; do not change global `canonical_json_dumps` or historical signing serializers.
+   - Persist scheme/domain/digest envelopes consistently for target, arguments, expected effects, action, task, and approval binding.
+   - Make provenance migration transactional, idempotent, restart-safe, and fail-closed for partial/conflicting/unknown provenance. Preserve original V1 record and proof bytes for historical verification.
+
+5. **Rust verification and approval integration**
+   - Implement independent V2 parsing, schema validation, digest recomputation, and strict envelope validation in Rust.
+   - Keep V1 approval HMAC reconstruction unchanged. Version V2 approval-binding and HMAC payloads separately; bind the exact authorized intent to challenge, proof, and decision.
+   - Prove Rust rejects modified plans even when task and all action digests are replaced with the same incorrect digest.
+
+6. **Trusted target identity and worker freshness**
+   - Obtain the identity shown during approval only from the trusted native resolver; reject caller-supplied identity fields and worker telemetry as identity sources.
+   - Have the independent observer independently establish the complete HWND/PID/process-creation-time/executable/class identity tuple and target ID; compare it with the approval-bound tuple. Do not reuse worker-reported identity as the observer’s evidence.
+   - Require real native preflight and final resolution inside the mutation worker. Synthetic supervisor generation/timestamp fallback must never satisfy V2.
+   - Enforce action-bound TTL using one worker-local monotonic clock from final resolution to mutation; discard timing evidence on restart and resolve again.
+   - Minimize the gap between final native identity checks and mutation. Ordinary UI Automation cannot make check and mutation perfectly atomic; fail closed on any detected replacement, mismatch, unavailable identity, resolver error, or TTL expiry, and document the residual TOCTOU interval.
+
+7. **Atomic attempt accounting and recovery**
+   - Persist three distinct lifecycle states: `AUTHORIZED_ATTEMPT_COMMITTED`, `WORKER_DISPATCHED`, and `ATTEMPT_TERMINAL`. Authorization commit MUST NOT be represented as worker dispatch.
+   - Atomically commit one-time authorization consumption with `AUTHORIZED_ATTEMPT_COMMITTED`. Record `WORKER_DISPATCHED` only at the supervised worker handoff. Record `ATTEMPT_TERMINAL` only after a terminal result or explicit conservative recovery classification.
+   - Test crashes before commit, after commit but before dispatch, after dispatch but before result, and during terminal persistence. Recovery MUST preserve the distinction, MUST NOT restore consumed authorization, and MUST represent uncertain dispatch/results as indeterminate rather than fabricate a transition.
+   - Every retry requires a new one-time authorization and approval binding; enforce `max_attempts` over committed `AUTHORIZED_ATTEMPT_COMMITTED` events, separately tracking actual dispatches.
+
+8. **Acceptance and platform validation**
+   - Pass shared Python/Rust golden vectors and mutation/adversarial tests.
+   - Verify SQLite migration, rollback/restart/crash recovery, approval replay, modified-plan rejection, unknown scheme/provenance rejection, and byte-for-byte historical V1 digest/HMAC verification.
+   - On native Windows, demonstrate trusted identity acquisition for approval, in-worker fresh resolution and mutation, and a separately sourced observer identity plus foreground verification. Test delayed IPC, target replacement, resolver failure, TTL expiration, and process restart.
+   - Do not claim cross-language compatibility or complete the track until executable conformance tests and the native Windows end-to-end path pass. macOS preparation follows only after the Windows contract passes; it must implement the same contract with a separately reviewed native resolver and observer.
+
+### Required evidence gates
+
+- **Library gate:** pinned libraries pass independently generated RFC 8785 vectors on supported Python/Rust targets, including Windows and macOS compatibility checks and offline build evaluation.
+- **Digest gate:** Python and Rust produce the same expected canonical bytes and digests from committed independent vectors; all invalid vectors reject in the same category.
+- **Approval gate:** the displayed identity is resolver-derived; challenge/proof/decision bind the exact approval-binding envelope; historical V1 proof bytes still verify unchanged.
+- **Observer gate:** observer independently resolves and reports the full identity tuple and rejects a foreground window belonging to another target.
+- **Execution gate:** atomic attempt consumption/recovery behaves as specified; every retry requires new approval; worker freshness and fail-closed behavior pass adversarial tests.
+- **Migration gate:** original V1 records and proof bytes are retained and verifiable; migration is atomic/restart-safe; missing or ambiguous provenance never defaults to V1 or V2.
+- **Release gate:** native Windows end-to-end acceptance passes; only then may this track be marked COMPLETE. No implementation status is inferred from this specification or from source-level review alone.

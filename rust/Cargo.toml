@@ -18,6 +18,7 @@ members = [
     "crates/openjarvis-templates",
     "crates/openjarvis-a2a",
     "crates/openjarvis-scheduler",
+    "crates/openjarvis-jcs-v2",
 ]
 
 # uuid 1.27 requires Rust 1.89; keep this aligned with rust-toolchain.toml.

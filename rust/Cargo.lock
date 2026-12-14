@@ -1126,6 +1126,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openjarvis-jcs-v2"
+version = "0.1.0"
+dependencies = [
+ "ryu",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "openjarvis-learning"
 version = "0.1.0"
 dependencies = [

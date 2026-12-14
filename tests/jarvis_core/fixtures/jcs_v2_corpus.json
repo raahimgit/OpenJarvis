@@ -1,0 +1,116 @@
+{
+  "rfc8785": [
+    {
+      "name": "empty_obj",
+      "raw": "{}",
+      "expected": "{}"
+    },
+    {
+      "name": "empty_arr",
+      "raw": "[]",
+      "expected": "[]"
+    },
+    {
+      "name": "key_order_ascii",
+      "raw": "{\"b\":1,\"a\":2}",
+      "expected": "{\"a\":2,\"b\":1}"
+    },
+    {
+      "name": "key_order_utf16_vs_utf8",
+      "raw": "{\"\\ufffd\":1,\"\\ud83d\\ude00\":2}",
+      "expected": "{\"😀\":2,\"�\":1}"
+    },
+    {
+      "name": "unicode_no_nfc_norm",
+      "raw": "{\"e_nfc\":\"\\u00e9\",\"e_nfd\":\"e\\u0301\"}",
+      "expected": "{\"e_nfc\":\"é\",\"e_nfd\":\"é\"}"
+    },
+    {
+      "name": "escapes_and_slash",
+      "raw": "{\"s\":\"a/b\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001f\"}",
+      "expected": "{\"s\":\"a/b\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001f\"}"
+    },
+    {
+      "name": "numbers_int_and_neg_zero",
+      "raw": "[0,-0,-0.0,1.0,1e0,1e20,1e21,1e-6,1e-7,9007199254740991,-9007199254740991]",
+      "expected": "[0,0,0,1,1,100000000000000000000,1e+21,0.000001,1e-7,9007199254740991,-9007199254740991]"
+    },
+    {
+      "name": "numbers_float_extremes",
+      "raw": "[5e-324,1.7976931348623157e+308,-0.5]",
+      "expected": "[5e-324,1.7976931348623157e+308,-0.5]"
+    }
+  ],
+  "v2_domains": [
+    {
+      "domain": "target",
+      "raw": "{\"adapter_namespace\":\"windows.ui\",\"semantic_locator\":{\"window_selector\":{\"require_enabled\":true,\"require_visible\":true,\"title_exact\":\"Untitled - Notepad\"}},\"strategy\":\"window_identity\",\"target_id\":\"tgt-1\",\"version\":\"1.0\"}",
+      "expected_canonical": "{\"adapter_namespace\":\"windows.ui\",\"semantic_locator\":{\"window_selector\":{\"require_enabled\":true,\"require_visible\":true,\"title_exact\":\"Untitled - Notepad\"}},\"strategy\":\"window_identity\",\"target_id\":\"tgt-1\",\"version\":\"1.0\"}",
+      "expected_digest": "sha256:0e15e0e45122c8b1cdcb9e73d1711ae3bde2d6774387d3707965898816acac76"
+    },
+    {
+      "domain": "arguments",
+      "raw": "{\"payload\":{\"require_visible\":true}}",
+      "expected_canonical": "{\"payload\":{\"require_visible\":true}}",
+      "expected_digest": "sha256:c44edf7a5870bbf4615687ec59819c57e382c3e5746b689b319b97aafa283470"
+    },
+    {
+      "domain": "expected_effects",
+      "raw": "[{\"effect_id\":\"eff-1\",\"parameters\":{\"expected\":true},\"predicate_id\":\"ui.window_foreground\",\"predicate_version\":\"1.0\",\"required\":true,\"target_id\":\"tgt-1\",\"version\":\"1.0\"}]",
+      "expected_canonical": "[{\"effect_id\":\"eff-1\",\"parameters\":{\"expected\":true},\"predicate_id\":\"ui.window_foreground\",\"predicate_version\":\"1.0\",\"required\":true,\"target_id\":\"tgt-1\",\"version\":\"1.0\"}]",
+      "expected_digest": "sha256:56abf8e3821d80beb8a9324a12753ab60bbc5c36380bddda71cff1f01cadcdd5"
+    },
+    {
+      "domain": "action",
+      "raw": "{\"action_id\":\"act-1\",\"arguments_digest\":{\"digest\":\"sha256:c44edf7a5870bbf4615687ec59819c57e382c3e5746b689b319b97aafa283470\",\"digest_domain\":\"arguments\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"depends_on\":[],\"expected_effects_digest\":{\"digest\":\"sha256:56abf8e3821d80beb8a9324a12753ab60bbc5c36380bddda71cff1f01cadcdd5\",\"digest_domain\":\"expected_effects\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"externally_consequential\":false,\"idempotency\":\"idempotent\",\"max_attempts\":1,\"operation\":\"ui.window_activate\",\"operation_version\":\"1.0\",\"preconditions\":[],\"required\":true,\"risk_class\":\"low\",\"sequence_index\":0,\"target_digest\":{\"digest\":\"sha256:0e15e0e45122c8b1cdcb9e73d1711ae3bde2d6774387d3707965898816acac76\",\"digest_domain\":\"target\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"target_freshness_ttl_ms\":5000,\"task_id\":\"task-1\",\"timeout_ms\":5000,\"version\":\"1.0\"}",
+      "expected_canonical": "{\"action_id\":\"act-1\",\"arguments_digest\":{\"digest\":\"sha256:c44edf7a5870bbf4615687ec59819c57e382c3e5746b689b319b97aafa283470\",\"digest_domain\":\"arguments\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"depends_on\":[],\"expected_effects_digest\":{\"digest\":\"sha256:56abf8e3821d80beb8a9324a12753ab60bbc5c36380bddda71cff1f01cadcdd5\",\"digest_domain\":\"expected_effects\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"externally_consequential\":false,\"idempotency\":\"idempotent\",\"max_attempts\":1,\"operation\":\"ui.window_activate\",\"operation_version\":\"1.0\",\"preconditions\":[],\"required\":true,\"risk_class\":\"low\",\"sequence_index\":0,\"target_digest\":{\"digest\":\"sha256:0e15e0e45122c8b1cdcb9e73d1711ae3bde2d6774387d3707965898816acac76\",\"digest_domain\":\"target\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"target_freshness_ttl_ms\":5000,\"task_id\":\"task-1\",\"timeout_ms\":5000,\"version\":\"1.0\"}",
+      "expected_digest": "sha256:1589d73a981bf4c87321e5f3fbd361b7bcacf186a66b8d42c65d943a9fd180d7"
+    },
+    {
+      "domain": "task",
+      "raw": "{\"actions\":[{\"action_digest\":{\"digest\":\"sha256:1589d73a981bf4c87321e5f3fbd361b7bcacf186a66b8d42c65d943a9fd180d7\",\"digest_domain\":\"action\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"action_id\":\"act-1\",\"depends_on\":[],\"sequence_index\":0}],\"task_id\":\"task-1\"}",
+      "expected_canonical": "{\"actions\":[{\"action_digest\":{\"digest\":\"sha256:1589d73a981bf4c87321e5f3fbd361b7bcacf186a66b8d42c65d943a9fd180d7\",\"digest_domain\":\"action\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"action_id\":\"act-1\",\"depends_on\":[],\"sequence_index\":0}],\"task_id\":\"task-1\"}",
+      "expected_digest": "sha256:abe37de18a4dfd8b48668060439e25b8d46fd0abb24ee80f6b824962fe70d201"
+    },
+    {
+      "domain": "approval_binding",
+      "raw": "{\"action_digest\":{\"digest\":\"sha256:1589d73a981bf4c87321e5f3fbd361b7bcacf186a66b8d42c65d943a9fd180d7\",\"digest_domain\":\"action\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"action_id\":\"act-1\",\"authorized_target_identity\":{\"class_name\":\"Notepad\",\"executable_name\":\"notepad.exe\",\"hwnd\":\"0x1a2b\",\"process_created_at_utc\":\"2026-12-14T18:00:00.123456Z\",\"process_id\":1234},\"one_time\":true,\"task_digest\":{\"digest\":\"sha256:abe37de18a4dfd8b48668060439e25b8d46fd0abb24ee80f6b824962fe70d201\",\"digest_domain\":\"task\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"task_id\":\"task-1\"}",
+      "expected_canonical": "{\"action_digest\":{\"digest\":\"sha256:1589d73a981bf4c87321e5f3fbd361b7bcacf186a66b8d42c65d943a9fd180d7\",\"digest_domain\":\"action\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"action_id\":\"act-1\",\"authorized_target_identity\":{\"class_name\":\"Notepad\",\"executable_name\":\"notepad.exe\",\"hwnd\":\"0x1a2b\",\"process_created_at_utc\":\"2026-12-14T18:00:00.123456Z\",\"process_id\":1234},\"one_time\":true,\"task_digest\":{\"digest\":\"sha256:abe37de18a4dfd8b48668060439e25b8d46fd0abb24ee80f6b824962fe70d201\",\"digest_domain\":\"task\",\"digest_scheme\":\"jarvis-jcs-sha256-v2\"},\"task_id\":\"task-1\"}",
+      "expected_digest": "sha256:4bf5c6e2357afd204edac81627e7ba3d8bef6526e4041421241b95d908dd779d"
+    }
+  ],
+  "invalid_raw_json": [
+    {
+      "name": "duplicate_key",
+      "raw": "{\"a\":1,\"a\":2}"
+    },
+    {
+      "name": "escaped_duplicate_key",
+      "raw": "{\"a\":1,\"\\u0061\":2}"
+    },
+    {
+      "name": "lone_high_surrogate",
+      "raw": "{\"a\":\"\\ud800\"}"
+    },
+    {
+      "name": "lone_low_surrogate",
+      "raw": "{\"a\":\"\\udc00\"}"
+    },
+    {
+      "name": "unsafe_int_pos",
+      "raw": "9007199254740992"
+    },
+    {
+      "name": "unsafe_int_neg",
+      "raw": "-9007199254740992"
+    },
+    {
+      "name": "nan_literal",
+      "raw": "NaN"
+    },
+    {
+      "name": "inf_literal",
+      "raw": "Infinity"
+    }
+  ]
+}

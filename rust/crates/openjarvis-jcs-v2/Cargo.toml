@@ -1,0 +1,9 @@
+[package]
+name = "openjarvis-jcs-v2"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ryu = "1"
+sha2 = { workspace = true }
+thiserror = { workspace = true }
