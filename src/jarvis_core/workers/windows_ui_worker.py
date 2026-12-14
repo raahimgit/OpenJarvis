@@ -618,6 +618,179 @@ def execute_worker_request(
     }
 
 
+def execute_v2_window_activate(
+    req: WorkerExecuteRequest,
+    *,
+    native_handle_token: str,
+    target_freshness_ttl_ms: int,
+    interactor: Optional[Any] = None,
+    clock: Any = time.monotonic,
+) -> Dict[str, Any]:
+    """V2 worker execution with fresh native resolution, full identity match, and monotonic TTL."""
+    from jarvis_core.adapters.windows_uia_interactor import UIInteractionError
+    from jarvis_core.contracts.common import unfreeze_json_value
+    from jarvis_core.contracts.jcs_v2 import (
+        JcsV2Error,
+        MAX_FRESHNESS_TTL_MS,
+        MIN_FRESHNESS_TTL_MS,
+        validate_v2_arguments_payload,
+        validate_v2_locator,
+    )
+
+    started_at = utc_now_iso()
+    t0 = clock()
+
+    def _fail(cat: FailureCategory, code: str, msg: str, *, recon: bool = False) -> Dict[str, Any]:
+        return _failure_response(
+            req,
+            started_at=started_at,
+            duration_ms=max(0, int((clock() - t0) * 1000)),
+            category=cat,
+            code=code,
+            message=msg,
+            requires_reconciliation=recon,
+        )
+
+    if (
+        isinstance(target_freshness_ttl_ms, bool)
+        or not isinstance(target_freshness_ttl_ms, int)
+        or target_freshness_ttl_ms < MIN_FRESHNESS_TTL_MS
+        or target_freshness_ttl_ms > MAX_FRESHNESS_TTL_MS
+    ):
+        return _fail(
+            FailureCategory.TARGET_STALE,
+            "invalid_freshness_ttl",
+            f"target_freshness_ttl_ms={target_freshness_ttl_ms!r} out of [1, 60000]",
+        )
+
+    if req.operation != "ui.window_activate":
+        return _fail(
+            FailureCategory.POLICY_DENIED,
+            "unregistered_v2_operation",
+            f"Operation {req.operation!r} is not in V2 registry",
+        )
+
+    try:
+        v2_ws = validate_v2_locator(unfreeze_json_value(req.semantic_locator))
+        v2_args = validate_v2_arguments_payload(unfreeze_json_value(req.arguments))
+    except JcsV2Error as exc:
+        return _fail(FailureCategory.TARGET_NOT_FOUND, "v2_schema_invalid", str(exc))
+
+    try:
+        bound_win, bound_ctrl = _parse_preflight_token(native_handle_token)
+    except UIWorkerValidationError as exc:
+        return _fail(exc.category, exc.code, exc.message)
+
+    if (
+        bound_win is None
+        or bound_ctrl is not None
+        or not bound_win.hwnd
+        or not bound_win.process_id
+        or not bound_win.process_created_at_utc
+        or not bound_win.executable_name
+        or not bound_win.class_name
+    ):
+        return _fail(
+            FailureCategory.TARGET_STALE,
+            "incomplete_bound_identity",
+            "V2 approval-bound identity missing required hwnd/pid/created_at/executable/class",
+        )
+
+    ws = WindowSelector(
+        title_exact=v2_ws.title_exact,
+        require_visible=v2_ws.require_visible and bool(v2_args["payload"]["require_visible"]),
+        require_enabled=v2_ws.require_enabled,
+    )
+    active_interactor = interactor or WindowsUIInteractor()
+    try:
+        live_win = active_interactor.resolve_window(
+            ws, timeout_ms=min(req.timeout_ms, target_freshness_ttl_ms)
+        )
+    except UIInteractionError as exc:
+        return _fail(exc.category, exc.code, exc.message, recon=exc.requires_reconciliation)
+    except Exception as exc:
+        return _fail(FailureCategory.TARGET_NOT_FOUND, "resolver_failed", str(exc))
+
+    # Start worker-local monotonic freshness clock immediately after final successful resolution
+    resolved_mono = clock()
+
+    if (
+        not live_win.hwnd
+        or not live_win.process_id
+        or not live_win.process_created_at_utc
+        or not live_win.executable_name
+        or not live_win.class_name
+    ):
+        return _fail(
+            FailureCategory.TARGET_STALE,
+            "live_identity_incomplete",
+            "Live native resolution missing required identity field",
+        )
+
+    if (
+        int(live_win.hwnd, 0) != int(bound_win.hwnd, 0)
+        or live_win.process_id != bound_win.process_id
+        or live_win.process_created_at_utc != bound_win.process_created_at_utc
+        or live_win.executable_name.lower() != bound_win.executable_name.lower()
+        or live_win.class_name != bound_win.class_name
+    ):
+        return _fail(
+            FailureCategory.TARGET_STALE,
+            "bound_identity_mismatch",
+            "Live window identity does not match approval-bound identity tuple",
+        )
+
+    elapsed_since_resolve_ms = (clock() - resolved_mono) * 1000.0
+    if elapsed_since_resolve_ms > target_freshness_ttl_ms:
+        return _fail(
+            FailureCategory.TARGET_STALE,
+            "target_freshness_expired",
+            f"Worker freshness TTL exceeded ({elapsed_since_resolve_ms:.1f}ms > {target_freshness_ttl_ms}ms)",
+        )
+
+    ui_req = UIInteractionRequest(
+        op=UIInteractionOp.WINDOW_ACTIVATE,
+        window_selector=ws,
+        control_selector=None,
+        payload=WindowActivatePayload(),
+        fallback_policy=FallbackPolicy(),
+        risk_class=RiskClass.MEDIUM,
+        timeout_ms=req.timeout_ms,
+        expected_window=bound_win,
+        expected_control=None,
+    )
+    res = active_interactor.execute_interaction(ui_req)
+    ended_at = utc_now_iso()
+    failure_dict: Optional[Dict[str, Any]] = None
+    if res.failure is not None:
+        failure_dict = {
+            "category": res.failure.category.value,
+            "code": res.failure.code,
+            "message": res.failure.message,
+            "retryable": res.failure.retryable,
+            "requires_reconciliation": res.failure.requires_reconciliation,
+        }
+    return {
+        "protocol_version": IPC_PROTOCOL_VERSION,
+        "worker_id": req.worker_id,
+        "attempt_id": req.attempt_id,
+        "execution_result_id": f"exec-{req.attempt_id}",
+        "adapter_id": WORKER_ADAPTER_ID,
+        "adapter_reported_success": res.worker_reported_success,
+        "reported_effects": [
+            {
+                "description": f"ui:{res.op.value} stage={res.stage} method={res.method_used}",
+                "claimed_success": res.worker_reported_success,
+                "raw_adapter_code": res.method_used,
+            }
+        ],
+        "started_at_utc": started_at,
+        "ended_at_utc": ended_at,
+        "duration_ms": res.elapsed_ms,
+        "failure": failure_dict,
+    }
+
+
 def main() -> int:
     raw = sys.stdin.buffer.read(MAX_IPC_MESSAGE_BYTES + 1)
     try:

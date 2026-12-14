@@ -349,6 +349,16 @@ class WindowsUIInteractor:
                         message="Owning PID creation timestamp changed",
                         category=FailureCategory.TARGET_STALE,
                     )
+        if window.class_name and sys.platform == "win32" and hasattr(self._user32, "GetClassNameW"):
+            cls_buf = ctypes.create_unicode_buffer(256)
+            cls_len = self._user32.GetClassNameW(hwnd_int, cls_buf, 256)
+            if cls_len <= 0 or cls_buf.value != window.class_name:
+                raise UIInteractionError(
+                    stage=stage,
+                    code="window_class_mismatch",
+                    message=f"HWND {window.hwnd} class changed ({cls_buf.value!r} != {window.class_name!r})",
+                    category=FailureCategory.TARGET_STALE,
+                )
         return hwnd_int
 
     def _collect_matching_controls(

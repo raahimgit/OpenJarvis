@@ -245,6 +245,64 @@ class WindowsObserverAdapter:
             args.extend(["--title-contains", str(title_contains)])
         return self._invoke_helper(args, eff_timeout)
 
+    def _verify_v2_observed_identity(
+        self,
+        *,
+        action: ActionRecord,
+        raw: Dict[str, Any],
+        selected: Dict[str, Any],
+        foreground_hwnd: Optional[int],
+    ) -> None:
+        token_raw = action.target.native_handle_token
+        if not token_raw:
+            selected["is_foreground"] = False
+            raw["error_code"] = "bound_identity_missing"
+            raw["error_message"] = "V2 target missing approval-bound native_handle_token"
+            return
+        try:
+            bound = json.loads(token_raw).get("window") or {}
+        except Exception as exc:
+            selected["is_foreground"] = False
+            raw["error_code"] = "bound_identity_invalid"
+            raw["error_message"] = f"Invalid native_handle_token: {exc}"
+            return
+
+        req_fields = ("hwnd", "process_id", "process_created_at_utc", "executable_name", "class_name")
+        if any(not bound.get(k) for k in req_fields):
+            selected["is_foreground"] = False
+            raw["error_code"] = "bound_identity_incomplete"
+            raw["error_message"] = "Approval-bound identity missing required fields"
+            return
+
+        if not action.expected_effects or action.expected_effects[0].target_id != action.target.target_id:
+            selected["is_foreground"] = False
+            raw["error_code"] = "observer_target_id_mismatch"
+            raw["error_message"] = "Expected effect target_id does not match action.target.target_id"
+            return
+
+        try:
+            obs_hwnd = int(str(selected.get("hwnd", "")), 0)
+            exp_hwnd = int(str(bound["hwnd"]), 0)
+            obs_pid = int(selected.get("process_id", 0))
+            exp_pid = int(bound["process_id"])
+        except (TypeError, ValueError):
+            selected["is_foreground"] = False
+            raw["error_code"] = "observer_identity_mismatch"
+            raw["error_message"] = "Invalid observed HWND or PID"
+            return
+
+        if (
+            obs_hwnd != exp_hwnd
+            or obs_pid != exp_pid
+            or selected.get("process_created_at_utc") != bound["process_created_at_utc"]
+            or str(selected.get("executable_name", "")).lower() != str(bound["executable_name"]).lower()
+            or selected.get("class_name") != bound["class_name"]
+            or foreground_hwnd != exp_hwnd
+        ):
+            selected["is_foreground"] = False
+            raw["error_code"] = "observer_identity_mismatch"
+            raw["error_message"] = "Observed target identity or foreground HWND does not match approval-bound target"
+
     def observe(
         self,
         *,
@@ -257,24 +315,45 @@ class WindowsObserverAdapter:
         """Observe target window/desktop state and map to ObservationRecord + EvidenceRef."""
         t0 = time.perf_counter()
         loc: Mapping[str, Any] = action.target.semantic_locator
-        mode = str(loc.get("mode", "")).lower()
-        hwnd = loc.get("hwnd")
-        pid = loc.get("process_id")
-        proc_name = loc.get("process_name")
-        title_contains = loc.get("title_contains") or loc.get("title") or loc.get("window_key")
+        is_v2 = getattr(action, "digest_scheme", None) == "jarvis-jcs-sha256-v2"
 
-        if mode == "enumerate" or not any([hwnd, pid, proc_name, title_contains]):
-            raw = self.enumerate_windows(timeout_ms=action.timeout_ms)
+        if is_v2:
+            if set(loc.keys()) != {"window_selector"} or not isinstance(loc.get("window_selector"), Mapping):
+                raw = {
+                    "status": "error",
+                    "completeness": "unavailable",
+                    "observed_at_utc": utc_now_iso(),
+                    "error_code": "invalid_v2_locator",
+                    "error_message": "V2 observer requires strict nested window_selector",
+                }
+            else:
+                ws = loc["window_selector"]
+                title_exact = ws.get("title_exact")
+                raw = self.inspect_window(
+                    title_contains=str(title_exact) if title_exact else None,
+                    max_depth=1,
+                    max_nodes=1,
+                    timeout_ms=min(action.timeout_ms, self._default_timeout_ms),
+                )
         else:
-            raw = self.inspect_window(
-                hwnd=str(hwnd) if hwnd else None,
-                process_id=int(pid) if pid is not None else None,
-                process_name=str(proc_name) if proc_name else None,
-                title_contains=str(title_contains) if title_contains else None,
-                max_depth=int(loc.get("max_depth", 4)),
-                max_nodes=int(loc.get("max_nodes", 250)),
-                timeout_ms=min(action.timeout_ms, self._default_timeout_ms),
-            )
+            mode = str(loc.get("mode", "")).lower()
+            hwnd = loc.get("hwnd")
+            pid = loc.get("process_id")
+            proc_name = loc.get("process_name")
+            title_contains = loc.get("title_contains") or loc.get("title") or loc.get("window_key")
+
+            if mode == "enumerate" or not any([hwnd, pid, proc_name, title_contains]):
+                raw = self.enumerate_windows(timeout_ms=action.timeout_ms)
+            else:
+                raw = self.inspect_window(
+                    hwnd=str(hwnd) if hwnd else None,
+                    process_id=int(pid) if pid is not None else None,
+                    process_name=str(proc_name) if proc_name else None,
+                    title_contains=str(title_contains) if title_contains else None,
+                    max_depth=int(loc.get("max_depth", 4)),
+                    max_nodes=int(loc.get("max_nodes", 250)),
+                    timeout_ms=min(action.timeout_ms, self._default_timeout_ms),
+                )
 
         if action.operation == "ui.window_activate" and self._foreground_window_reader:
             selected = raw.get("selected_window")
@@ -295,6 +374,16 @@ class WindowsObserverAdapter:
                         foreground_hwnd is not None
                         and int(str(selected["hwnd"]), 0) == foreground_hwnd
                     )
+                    if is_v2:
+                        self._verify_v2_observed_identity(
+                            action=action,
+                            raw=raw,
+                            selected=selected,
+                            foreground_hwnd=foreground_hwnd,
+                        )
+            elif is_v2 and "error_code" not in raw:
+                raw["error_code"] = "observer_target_missing"
+                raw["error_message"] = "V2 observer did not resolve a selected_window"
 
         elapsed_ms = max(0, int((time.perf_counter() - t0) * 1000))
         return self._map_response_to_record(

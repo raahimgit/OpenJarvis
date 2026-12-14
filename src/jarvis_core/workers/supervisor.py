@@ -8,7 +8,7 @@ import sys
 import threading
 import uuid
 from dataclasses import replace
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 from jarvis_core.contracts.action import ActionRecord
 from jarvis_core.contracts.attempt import AttemptRecord
@@ -104,6 +104,23 @@ def resolve_windows_ui_target(
             else None
         ),
     }
+    # For V2 window_identity@1.0 locators, fail closed if any required identity field is missing
+    if (
+        isinstance(loc, Mapping)
+        and set(loc.keys()) == {"window_selector"}
+        and isinstance(loc.get("window_selector"), Mapping)
+        and "title_exact" in loc["window_selector"]
+    ):
+        missing = [
+            k
+            for k in ("hwnd", "process_id", "process_created_at_utc", "executable_name", "class_name")
+            if not token_payload["window"].get(k)
+        ]
+        if missing:
+            raise TargetResolutionError(
+                FailureCategory.TARGET_NOT_FOUND,
+                f"Trusted resolver missing required V2 identity fields: {missing}",
+            )
     return replace(
         target,
         native_handle_token=json.dumps(token_payload, sort_keys=True, separators=(",", ":")),
@@ -186,6 +203,17 @@ class SupervisedWorkerExecutor:
             return self._target_resolver(target)
         if self._preflight_ui_resolution and target.adapter_namespace == "windows.ui":
             return resolve_windows_ui_target(target)
+        loc = target.semantic_locator
+        if (
+            isinstance(loc, Mapping)
+            and set(loc.keys()) == {"window_selector"}
+            and isinstance(loc.get("window_selector"), Mapping)
+            and set(loc["window_selector"].keys()) == {"title_exact", "require_visible", "require_enabled"}
+        ):
+            raise TargetResolutionError(
+                FailureCategory.TARGET_NOT_FOUND,
+                "V2 targets require real native preflight resolution; synthetic resolution is forbidden",
+            )
         return replace(
             target,
             generation=target.generation + 1,

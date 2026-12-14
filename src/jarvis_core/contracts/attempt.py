@@ -20,6 +20,14 @@ class AttemptState(str, Enum):
     CANCELLED = "cancelled"
 
 
+class AttemptLifecycleStage(str, Enum):
+    """Normative V2 three-state durable attempt lifecycle (JARVIS_JCS_V2.md §9)."""
+
+    AUTHORIZED_ATTEMPT_COMMITTED = "AUTHORIZED_ATTEMPT_COMMITTED"
+    WORKER_DISPATCHED = "WORKER_DISPATCHED"
+    ATTEMPT_TERMINAL = "ATTEMPT_TERMINAL"
+
+
 @dataclass(frozen=True, slots=True)
 class AttemptRecord:
     attempt_id: str

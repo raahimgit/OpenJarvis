@@ -7,10 +7,6 @@ pub mod verify;
 
 pub use jcs::{compute_v2_digest, format_jcs_number, jcs_canonicalize};
 pub use parser::{parse_v2_json_bytes, RawJsonValue};
-pub use verify::{
-    compute_v2_decision_hmac, verify_v2_action_bundle, verify_v2_approval_binding,
-    verify_v2_decision_hmac, verify_v2_task_plan, V2_HMAC_DECISION_VERSION,
-};
 pub use schema::{
     discriminate_record_version, parse_and_digest_v2, validate_v2_action_payload,
     validate_v2_approval_binding_payload, validate_v2_arguments_payload,

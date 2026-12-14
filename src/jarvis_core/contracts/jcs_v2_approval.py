@@ -20,10 +20,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Optional, Tuple, Union
 
+from jarvis_core.contracts.attempt import AttemptLifecycleStage
 from jarvis_core.contracts.jcs_v2 import (
+    JCS_V2_SCHEME,
     JcsV2SchemaError,
     V2DigestEnvelope,
+    compute_v2_digest,
     jcs_canonicalize,
+    validate_v2_approval_binding_payload,
     validate_v2_digest_envelope,
 )
 from jarvis_core.contracts.permission import KeyStatus
@@ -295,6 +299,47 @@ def verify_v2_decision(
         raise V2ApprovalError("Decision has expired")
 
 
+def build_v2_approval_binding_from_target(
+    *,
+    task_id: str,
+    action_id: str,
+    task_digest: V2DigestEnvelope,
+    action_digest: V2DigestEnvelope,
+    native_handle_token: Optional[str],
+) -> Tuple[Dict[str, Any], V2DigestEnvelope]:
+    """Build and digest V2 approval_binding strictly from trusted native resolver output."""
+    if not native_handle_token:
+        raise V2ApprovalError("Trusted native resolution required before approval binding")
+    try:
+        win = json.loads(native_handle_token).get("window")
+    except Exception as exc:
+        raise V2ApprovalError(f"Malformed native_handle_token: {exc}") from exc
+    if not isinstance(win, dict):
+        raise V2ApprovalError("native_handle_token missing 'window' identity")
+    binding = validate_v2_approval_binding_payload(
+        {
+            "task_id": task_id,
+            "action_id": action_id,
+            "task_digest": task_digest.to_dict(),
+            "action_digest": action_digest.to_dict(),
+            "authorized_target_identity": {
+                "hwnd": win.get("hwnd"),
+                "process_id": win.get("process_id"),
+                "process_created_at_utc": win.get("process_created_at_utc"),
+                "executable_name": win.get("executable_name"),
+                "class_name": win.get("class_name"),
+            },
+            "one_time": True,
+        }
+    )
+    env = V2DigestEnvelope(
+        JCS_V2_SCHEME,
+        "approval_binding",
+        compute_v2_digest("approval_binding", binding),
+    )
+    return binding, env
+
+
 _V2_APPROVAL_DDL = """
 CREATE TABLE IF NOT EXISTS v2_approval_challenges (
     challenge_id TEXT PRIMARY KEY,
@@ -315,7 +360,42 @@ CREATE TABLE IF NOT EXISTS v2_approval_decisions (
     hmac_signature TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS v2_attempt_lifecycle (
+    attempt_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    challenge_id TEXT NOT NULL UNIQUE REFERENCES v2_approval_challenges(challenge_id),
+    permission_decision_id TEXT NOT NULL,
+    approval_binding_digest TEXT NOT NULL,
+    attempt_number INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    worker_pid INTEGER,
+    terminal_outcome TEXT,
+    failure_reason TEXT,
+    committed_at_utc TEXT NOT NULL,
+    dispatched_at_utc TEXT,
+    terminal_at_utc TEXT
+);
 """
+
+
+@dataclass(frozen=True, slots=True)
+class V2AttemptLifecycleRecord:
+    attempt_id: str
+    task_id: str
+    action_id: str
+    challenge_id: str
+    permission_decision_id: str
+    approval_binding_digest: str
+    attempt_number: int
+    stage: AttemptLifecycleStage
+    worker_pid: Optional[int]
+    terminal_outcome: Optional[str]
+    failure_reason: Optional[str]
+    committed_at_utc: str
+    dispatched_at_utc: Optional[str]
+    terminal_at_utc: Optional[str]
 
 
 class SqliteV2ApprovalStore:
@@ -533,3 +613,272 @@ class SqliteV2ApprovalStore:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def get_attempt_lifecycle(self, attempt_id: str) -> Optional[V2AttemptLifecycleRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT attempt_id, task_id, action_id, challenge_id, permission_decision_id,
+                       approval_binding_digest, attempt_number, stage, worker_pid,
+                       terminal_outcome, failure_reason, committed_at_utc,
+                       dispatched_at_utc, terminal_at_utc
+                FROM v2_attempt_lifecycle WHERE attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return V2AttemptLifecycleRecord(
+                attempt_id=row[0],
+                task_id=row[1],
+                action_id=row[2],
+                challenge_id=row[3],
+                permission_decision_id=row[4],
+                approval_binding_digest=row[5],
+                attempt_number=int(row[6]),
+                stage=AttemptLifecycleStage(row[7]),
+                worker_pid=row[8],
+                terminal_outcome=row[9],
+                failure_reason=row[10],
+                committed_at_utc=row[11],
+                dispatched_at_utc=row[12],
+                terminal_at_utc=row[13],
+            )
+
+    def commit_authorized_attempt(
+        self,
+        *,
+        attempt_id: str,
+        challenge_id: str,
+        max_attempts: int,
+        expected_task_digest: V2DigestEnvelope,
+        expected_action_digest: V2DigestEnvelope,
+        expected_binding_digest: V2DigestEnvelope,
+        key_provider: SigningKeyProviderPort,
+        policy: V2ApprovalLifetimePolicy,
+        now_utc: Optional[datetime] = None,
+        _fail_before_commit: bool = False,
+    ) -> V2AttemptLifecycleRecord:
+        """Atomically consume one-time approval and persist AUTHORIZED_ATTEMPT_COMMITTED."""
+        if not attempt_id or not attempt_id.strip():
+            raise V2ApprovalError("attempt_id must be non-empty")
+        if max_attempts < 1 or max_attempts > 3:
+            raise V2ApprovalError("max_attempts must be in [1, 3]")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                ch = self.get_challenge(challenge_id)
+                if ch is None:
+                    raise V2ApprovalError("Unknown challenge_id")
+                if ch.state != V2ChallengeState.APPROVED:
+                    raise V2ApprovalError(f"Challenge {challenge_id!r} is not APPROVED ({ch.state.value})")
+                if (
+                    ch.task_digest != expected_task_digest
+                    or ch.action_digest != expected_action_digest
+                    or ch.approval_binding_digest != expected_binding_digest
+                ):
+                    raise V2ApprovalError("Challenge digest bindings do not match execution intent")
+                committed_cnt = self._conn.execute(
+                    "SELECT COUNT(*) FROM v2_attempt_lifecycle WHERE task_id = ? AND action_id = ?",
+                    (ch.task_id, ch.action_id),
+                ).fetchone()[0]
+                if committed_cnt >= max_attempts:
+                    raise V2ApprovalError(f"max_attempts ({max_attempts}) exhausted for action {ch.action_id!r}")
+
+                row = self._conn.execute(
+                    "SELECT hmac_signature, payload_json FROM v2_approval_decisions WHERE challenge_id = ?",
+                    (challenge_id,),
+                ).fetchone()
+                if row is None:
+                    raise V2ApprovalError("Missing decision record for approved challenge")
+                dec = V2ApprovalDecisionPayload(**json.loads(row[1]))
+                if dec.outcome != "approved":
+                    raise V2ApprovalError("Denied decision cannot be consumed")
+                verify_v2_decision(
+                    challenge=ch,
+                    payload=dec,
+                    signature=row[0],
+                    key_provider=key_provider,
+                    policy=policy,
+                    now_utc=now_utc,
+                )
+
+                cur = self._conn.execute(
+                    """
+                    UPDATE v2_approval_challenges
+                    SET state = 'consumed', consumed_attempt_id = ?
+                    WHERE challenge_id = ? AND state = 'approved' AND consumed_attempt_id IS NULL
+                    """,
+                    (attempt_id, challenge_id),
+                )
+                if cur.rowcount != 1:
+                    raise V2ApprovalError("Challenge already consumed or concurrently modified")
+
+                now_str = utc_rfc3339(now_utc)
+                self._conn.execute(
+                    """
+                    INSERT INTO v2_attempt_lifecycle
+                    (attempt_id, task_id, action_id, challenge_id, permission_decision_id,
+                     approval_binding_digest, attempt_number, stage, worker_pid,
+                     terminal_outcome, failure_reason, committed_at_utc, dispatched_at_utc, terminal_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)
+                    """,
+                    (
+                        attempt_id,
+                        ch.task_id,
+                        ch.action_id,
+                        challenge_id,
+                        dec.permission_decision_id,
+                        ch.approval_binding_digest.digest,
+                        committed_cnt + 1,
+                        AttemptLifecycleStage.AUTHORIZED_ATTEMPT_COMMITTED.value,
+                        now_str,
+                    ),
+                )
+                if _fail_before_commit:
+                    raise V2ApprovalError("Simulated crash before attempt-commit")
+                self._conn.execute("COMMIT")
+                return self.get_attempt_lifecycle(attempt_id)  # type: ignore[return-value]
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_worker_dispatched(
+        self,
+        attempt_id: str,
+        *,
+        worker_pid: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
+        _fail_before_commit: bool = False,
+    ) -> V2AttemptLifecycleRecord:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    UPDATE v2_attempt_lifecycle
+                    SET stage = ?, worker_pid = ?, dispatched_at_utc = ?
+                    WHERE attempt_id = ? AND stage = ?
+                    """,
+                    (
+                        AttemptLifecycleStage.WORKER_DISPATCHED.value,
+                        worker_pid,
+                        utc_rfc3339(now_utc),
+                        attempt_id,
+                        AttemptLifecycleStage.AUTHORIZED_ATTEMPT_COMMITTED.value,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise V2ApprovalError(f"Attempt {attempt_id!r} cannot transition to WORKER_DISPATCHED")
+                if _fail_before_commit:
+                    raise V2ApprovalError("Simulated crash between handoff and dispatch commit")
+                self._conn.execute("COMMIT")
+                return self.get_attempt_lifecycle(attempt_id)  # type: ignore[return-value]
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_attempt_terminal(
+        self,
+        attempt_id: str,
+        *,
+        terminal_outcome: str,
+        failure_reason: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+        _fail_before_commit: bool = False,
+    ) -> V2AttemptLifecycleRecord:
+        if terminal_outcome not in {
+            "success",
+            "failure",
+            "timeout",
+            "cancelled",
+            "indeterminate_pre_dispatch",
+            "indeterminate_post_dispatch",
+        }:
+            raise V2ApprovalError(f"Invalid terminal_outcome: {terminal_outcome!r}")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    UPDATE v2_attempt_lifecycle
+                    SET stage = ?, terminal_outcome = ?, failure_reason = ?, terminal_at_utc = ?
+                    WHERE attempt_id = ? AND stage IN (?, ?)
+                    """,
+                    (
+                        AttemptLifecycleStage.ATTEMPT_TERMINAL.value,
+                        terminal_outcome,
+                        failure_reason,
+                        utc_rfc3339(now_utc),
+                        attempt_id,
+                        AttemptLifecycleStage.AUTHORIZED_ATTEMPT_COMMITTED.value,
+                        AttemptLifecycleStage.WORKER_DISPATCHED.value,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise V2ApprovalError(f"Attempt {attempt_id!r} cannot transition to ATTEMPT_TERMINAL")
+                if _fail_before_commit:
+                    raise V2ApprovalError("Simulated crash during terminal persistence")
+                self._conn.execute("COMMIT")
+                return self.get_attempt_lifecycle(attempt_id)  # type: ignore[return-value]
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def recover_incomplete_attempts(
+        self,
+        *,
+        now_utc: Optional[datetime] = None,
+    ) -> list[V2AttemptLifecycleRecord]:
+        """Conservatively classify incomplete attempts as indeterminate; never restore approval."""
+        now_str = utc_rfc3339(now_utc)
+        recovered: list[V2AttemptLifecycleRecord] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT attempt_id, stage FROM v2_attempt_lifecycle WHERE stage IN (?, ?)",
+                    (
+                        AttemptLifecycleStage.AUTHORIZED_ATTEMPT_COMMITTED.value,
+                        AttemptLifecycleStage.WORKER_DISPATCHED.value,
+                    ),
+                ).fetchall()
+                for aid, st in rows:
+                    outcome = (
+                        "indeterminate_pre_dispatch"
+                        if st == AttemptLifecycleStage.AUTHORIZED_ATTEMPT_COMMITTED.value
+                        else "indeterminate_post_dispatch"
+                    )
+                    reason = (
+                        "Crash before durable dispatch marker; side effects cannot be excluded"
+                        if outcome == "indeterminate_pre_dispatch"
+                        else "Crash after worker dispatch before terminal outcome"
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE v2_attempt_lifecycle
+                        SET stage = ?, terminal_outcome = ?, failure_reason = ?, terminal_at_utc = ?
+                        WHERE attempt_id = ? AND stage = ?
+                        """,
+                        (
+                            AttemptLifecycleStage.ATTEMPT_TERMINAL.value,
+                            outcome,
+                            reason,
+                            now_str,
+                            aid,
+                            st,
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            for aid, _ in rows:
+                rec = self.get_attempt_lifecycle(aid)
+                if rec is not None:
+                    recovered.append(rec)
+        return recovered
