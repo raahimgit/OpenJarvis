@@ -13,6 +13,16 @@ from jarvis_core.contracts.common import (
     RiskClass,
     freeze_json_mapping,
     sha256_canonical,
+    unfreeze_json_value,
+)
+from jarvis_core.contracts.jcs_v2 import (
+    JCS_V2_SCHEME,
+    V2DigestEnvelope,
+    compute_v2_digest,
+    validate_v2_action_payload,
+    validate_v2_arguments_payload,
+    validate_v2_expected_effects_payload,
+    validate_v2_target_payload,
 )
 from jarvis_core.contracts.target import TargetIdentity
 
@@ -100,6 +110,13 @@ class ActionRecord:
     trace_id: str = ""
     version: str = SCHEMA_VERSION
     task_plan_digest: str = ""
+    digest_scheme: Optional[str] = None
+    operation_version: str = "1.0"
+    target_freshness_ttl_ms: Optional[int] = None
+    v2_target_digest: Optional[V2DigestEnvelope] = None
+    v2_arguments_digest: Optional[V2DigestEnvelope] = None
+    v2_expected_effects_digest: Optional[V2DigestEnvelope] = None
+    v2_action_digest: Optional[V2DigestEnvelope] = None
 
     @property
     def all_attempt_ids(self) -> Tuple[str, ...]:
@@ -122,6 +139,95 @@ class ActionRecord:
             raise ValueError("arguments_digest does not match canonical arguments")
         if not self.arguments_digest:
             object.__setattr__(self, "arguments_digest", computed_digest)
+
+        has_any_v2_env = any(
+            x is not None
+            for x in (
+                self.v2_target_digest,
+                self.v2_arguments_digest,
+                self.v2_expected_effects_digest,
+                self.v2_action_digest,
+                self.target_freshness_ttl_ms,
+            )
+        )
+        if self.digest_scheme is None:
+            if has_any_v2_env:
+                raise ValueError("V2 envelope/TTL fields require digest_scheme='jarvis-jcs-sha256-v2'")
+        else:
+            if self.digest_scheme != JCS_V2_SCHEME:
+                raise ValueError(f"Unsupported ActionRecord digest_scheme: {self.digest_scheme!r}")
+            self._validate_and_bind_v2()
+
+    def _validate_and_bind_v2(self) -> None:
+        if self.target_freshness_ttl_ms is None:
+            raise ValueError("V2 ActionRecord requires target_freshness_ttl_ms")
+        target_payload = validate_v2_target_payload(
+            {
+                "target_id": self.target.target_id,
+                "adapter_namespace": self.target.adapter_namespace,
+                "strategy": self.target.strategy.value,
+                "semantic_locator": unfreeze_json_value(self.target.semantic_locator),
+                "version": self.target.version,
+            }
+        )
+        t_env = V2DigestEnvelope(JCS_V2_SCHEME, "target", compute_v2_digest("target", target_payload))
+        if self.v2_target_digest is not None and self.v2_target_digest != t_env:
+            raise ValueError("v2_target_digest mismatch")
+        object.__setattr__(self, "v2_target_digest", t_env)
+
+        args_payload = validate_v2_arguments_payload(unfreeze_json_value(self.arguments))
+        a_env = V2DigestEnvelope(JCS_V2_SCHEME, "arguments", compute_v2_digest("arguments", args_payload))
+        if self.v2_arguments_digest is not None and self.v2_arguments_digest != a_env:
+            raise ValueError("v2_arguments_digest mismatch")
+        object.__setattr__(self, "v2_arguments_digest", a_env)
+
+        eff_payload = validate_v2_expected_effects_payload(
+            [
+                {
+                    "effect_id": e.effect_id,
+                    "predicate_id": e.predicate_id,
+                    "predicate_version": e.predicate_version,
+                    "target_id": e.target_id,
+                    "parameters": unfreeze_json_value(e.parameters),
+                    "required": e.required,
+                    "version": e.version,
+                }
+                for e in self.expected_effects
+            ]
+        )
+        e_env = V2DigestEnvelope(
+            JCS_V2_SCHEME, "expected_effects", compute_v2_digest("expected_effects", eff_payload)
+        )
+        if self.v2_expected_effects_digest is not None and self.v2_expected_effects_digest != e_env:
+            raise ValueError("v2_expected_effects_digest mismatch")
+        object.__setattr__(self, "v2_expected_effects_digest", e_env)
+
+        action_payload = validate_v2_action_payload(
+            {
+                "task_id": self.task_id,
+                "action_id": self.action_id,
+                "sequence_index": self.sequence_index,
+                "depends_on": list(self.depends_on),
+                "operation": self.operation,
+                "operation_version": self.operation_version,
+                "target_digest": t_env.to_dict(),
+                "arguments_digest": a_env.to_dict(),
+                "risk_class": self.risk_class.value,
+                "idempotency": self.idempotency.value,
+                "required": self.required,
+                "externally_consequential": self.externally_consequential,
+                "preconditions": list(self.preconditions),
+                "expected_effects_digest": e_env.to_dict(),
+                "timeout_ms": self.timeout_ms,
+                "max_attempts": self.max_attempts,
+                "target_freshness_ttl_ms": self.target_freshness_ttl_ms,
+                "version": self.version,
+            }
+        )
+        act_env = V2DigestEnvelope(JCS_V2_SCHEME, "action", compute_v2_digest("action", action_payload))
+        if self.v2_action_digest is not None and self.v2_action_digest != act_env:
+            raise ValueError("v2_action_digest mismatch")
+        object.__setattr__(self, "v2_action_digest", act_env)
 
     def expected_effects_digest(self) -> str:
         """Compute canonical digest of expected effects for approval binding."""

@@ -19,6 +19,12 @@ from jarvis_core.contracts.common import (
     sha256_canonical,
     utc_now_iso,
 )
+from jarvis_core.contracts.jcs_v2 import (
+    JCS_V2_SCHEME,
+    V2DigestEnvelope,
+    compute_v2_digest,
+    validate_v2_task_payload,
+)
 from jarvis_core.contracts.permission import PermissionDecision, PermissionRequest
 from jarvis_core.contracts.target import TargetIdentity
 from jarvis_core.contracts.task import TaskRecord, TaskState
@@ -182,12 +188,46 @@ class JarvisCoordinator:
             }
         )
 
+    def _compute_v2_task_envelope(
+        self, task_id: str, ordered: Sequence[ActionRecord]
+    ) -> V2DigestEnvelope:
+        for action in ordered:
+            if action.digest_scheme != JCS_V2_SCHEME or action.v2_action_digest is None:
+                raise ValueError("V2 task requires all actions to have V2 digest envelopes")
+            action._validate_and_bind_v2()
+        payload = validate_v2_task_payload(
+            {
+                "task_id": task_id,
+                "actions": [
+                    {
+                        "action_id": action.action_id,
+                        "sequence_index": action.sequence_index,
+                        "depends_on": list(action.depends_on),
+                        "action_digest": action.v2_action_digest.to_dict(),  # type: ignore[union-attr]
+                    }
+                    for action in ordered
+                ],
+            }
+        )
+        return V2DigestEnvelope(JCS_V2_SCHEME, "task", compute_v2_digest("task", payload))
+
     def _validate_task_plan(self, task: TaskRecord, actions: Sequence[ActionRecord]) -> None:
         ordered = self._ordered_actions(task.task_id, actions)
         if tuple(action.action_id for action in ordered) != task.action_ids:
             raise ValueError("Persisted task action list differs from its proposed order")
         if not task.plan_digest:
             raise ValueError("Task is missing its immutable plan digest")
+        if task.digest_scheme == JCS_V2_SCHEME:
+            if task.v2_task_digest is None:
+                raise ValueError("V2 task missing v2_task_digest envelope")
+            recomputed = self._compute_v2_task_envelope(task.task_id, ordered)
+            if recomputed != task.v2_task_digest or task.plan_digest != recomputed.digest:
+                raise ValueError("V2 task plan changed or digest tampered after proposal")
+            if any(action.task_plan_digest != recomputed.digest for action in ordered):
+                raise ValueError("V2 action is bound to a different immutable task plan")
+            return
+        if any(action.digest_scheme is not None for action in ordered):
+            raise ValueError("V1 task cannot contain V2 actions")
         if self._compute_task_plan_digest(task.task_id, ordered) != task.plan_digest:
             raise ValueError("Task plan changed after proposal")
         if any(
@@ -258,11 +298,27 @@ class JarvisCoordinator:
             replace(action, task_id=task_id) if action.task_id != task_id else action
             for action in actions
         )
+        schemes = {action.digest_scheme for action in bound_actions}
+        if not schemes:
+            task_scheme: Optional[str] = None
+        elif schemes == {None}:
+            task_scheme = None
+        elif schemes == {JCS_V2_SCHEME}:
+            task_scheme = JCS_V2_SCHEME
+        else:
+            raise ValueError(f"Mixed or unsupported digest_scheme in task actions: {schemes!r}")
+
         ordered_actions = self._ordered_actions(task_id, bound_actions, require_proposed=True)
         for action in ordered_actions:
             if self._state_store.get_action(action.action_id) is not None:
                 raise ValueError(f"Action id {action.action_id!r} already exists")
-        plan_digest = self._compute_task_plan_digest(task_id, ordered_actions)
+
+        v2_task_env: Optional[V2DigestEnvelope] = None
+        if task_scheme == JCS_V2_SCHEME:
+            v2_task_env = self._compute_v2_task_envelope(task_id, ordered_actions)
+            plan_digest = v2_task_env.digest
+        else:
+            plan_digest = self._compute_task_plan_digest(task_id, ordered_actions)
         # Bind every newly proposed action to the complete task plan. Older
         # persisted single-action plans may have an empty field; validation
         # retains that narrow compatibility while rejecting a conflicting digest.
@@ -282,6 +338,8 @@ class JarvisCoordinator:
             created_at_utc=now,
             updated_at_utc=now,
             expires_at_utc=expires_at_utc,
+            digest_scheme=task_scheme,
+            v2_task_digest=v2_task_env,
         )
         if not ordered_actions:
             failure = FailureRecord(

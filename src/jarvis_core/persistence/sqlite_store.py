@@ -35,6 +35,12 @@ from jarvis_core.contracts.common import (
     utc_now_iso,
 )
 from jarvis_core.contracts.execution import ExecutionResult, ReportedEffect
+from jarvis_core.contracts.jcs_v2 import (
+    JCS_V2_SCHEME,
+    JcsV2Error,
+    V2DigestEnvelope,
+    validate_v2_digest_envelope,
+)
 from jarvis_core.contracts.observation import (
     ObservationCompleteness,
     ObservationMethod,
@@ -188,6 +194,49 @@ def _task_to_json(t: TaskRecord) -> str:
     )
 
 
+def _task_from_row(raw: str, schema_provenance: Optional[str], v2_env_json: Optional[str]) -> TaskRecord:
+    if schema_provenance is None:
+        raise StatePersistenceError("Unmigrated task missing schema_provenance; never infer V1")
+    d = json.loads(raw)
+    if schema_provenance == "v1_legacy_provenance":
+        if v2_env_json is not None or "digest_scheme" in d:
+            raise StatePersistenceError("Conflicting V1 task provenance with V2 metadata")
+        return _task_from_json(raw)
+    if schema_provenance == JCS_V2_SCHEME:
+        if not v2_env_json:
+            raise StatePersistenceError("V2 task missing v2_task_envelope_json")
+        try:
+            env = validate_v2_digest_envelope(json.loads(v2_env_json), expected_domain="task")
+        except (json.JSONDecodeError, JcsV2Error, ValueError) as exc:
+            raise StatePersistenceError(f"Invalid V2 task envelope: {exc}") from exc
+        t = _task_from_json(raw)
+        if t.plan_digest and t.plan_digest != env.digest:
+            raise StatePersistenceError("V2 task plan_digest conflicts with v2_task_envelope_json")
+        return TaskRecord(
+            task_id=t.task_id,
+            correlation_id=t.correlation_id,
+            trace_id=t.trace_id,
+            goal_summary=t.goal_summary,
+            initiated_by=t.initiated_by,
+            state=t.state,
+            aggregation_policy=t.aggregation_policy,
+            action_ids=t.action_ids,
+            plan_digest=t.plan_digest,
+            created_at_utc=t.created_at_utc,
+            updated_at_utc=t.updated_at_utc,
+            expires_at_utc=t.expires_at_utc,
+            cancellation_requested=t.cancellation_requested,
+            has_unverified_side_effects=t.has_unverified_side_effects,
+            optional_failures=t.optional_failures,
+            optional_unverified=t.optional_unverified,
+            failure=t.failure,
+            version=t.version,
+            digest_scheme=JCS_V2_SCHEME,
+            v2_task_digest=env,
+        )
+    raise StatePersistenceError(f"Unknown task schema_provenance: {schema_provenance!r}")
+
+
 def _task_from_json(raw: str) -> TaskRecord:
     d = json.loads(raw)
     return TaskRecord(
@@ -261,6 +310,70 @@ def _action_to_json(a: ActionRecord) -> str:
         },
         sort_keys=True,
     )
+
+
+def _action_from_row(
+    raw: str, schema_provenance: Optional[str], v2_envs_json: Optional[str]
+) -> ActionRecord:
+    if schema_provenance is None:
+        raise StatePersistenceError("Unmigrated action missing schema_provenance; never infer V1")
+    d = json.loads(raw)
+    if schema_provenance == "v1_legacy_provenance":
+        if v2_envs_json is not None or "digest_scheme" in d:
+            raise StatePersistenceError("Conflicting V1 action provenance with V2 metadata")
+        return _action_from_json(raw)
+    if schema_provenance == JCS_V2_SCHEME:
+        if not v2_envs_json:
+            raise StatePersistenceError("V2 action missing v2_envelopes_json")
+        try:
+            envs = json.loads(v2_envs_json)
+            t_env = validate_v2_digest_envelope(envs.get("target_digest"), expected_domain="target")
+            a_env = validate_v2_digest_envelope(envs.get("arguments_digest"), expected_domain="arguments")
+            e_env = validate_v2_digest_envelope(
+                envs.get("expected_effects_digest"), expected_domain="expected_effects"
+            )
+            act_env = validate_v2_digest_envelope(envs.get("action_digest"), expected_domain="action")
+            ttl = envs.get("target_freshness_ttl_ms")
+            op_ver = envs.get("operation_version", "1.0")
+        except (json.JSONDecodeError, JcsV2Error, ValueError, AttributeError) as exc:
+            raise StatePersistenceError(f"Invalid V2 action envelopes: {exc}") from exc
+        base = _action_from_json(raw)
+        try:
+            return ActionRecord(
+                action_id=base.action_id,
+                task_id=base.task_id,
+                sequence_index=base.sequence_index,
+                operation=base.operation,
+                target=base.target,
+                arguments=base.arguments,
+                arguments_digest=base.arguments_digest,
+                depends_on=base.depends_on,
+                task_plan_digest=base.task_plan_digest,
+                risk_class=base.risk_class,
+                idempotency=base.idempotency,
+                required=base.required,
+                externally_consequential=base.externally_consequential,
+                preconditions=base.preconditions,
+                expected_effects=base.expected_effects,
+                timeout_ms=base.timeout_ms,
+                max_attempts=base.max_attempts,
+                state=base.state,
+                active_permission_decision_id=base.active_permission_decision_id,
+                attempt_ids=base.attempt_ids,
+                rejected_attempt_ids=base.rejected_attempt_ids,
+                trace_id=base.trace_id,
+                version=base.version,
+                digest_scheme=JCS_V2_SCHEME,
+                operation_version=op_ver,
+                target_freshness_ttl_ms=ttl,
+                v2_target_digest=t_env,
+                v2_arguments_digest=a_env,
+                v2_expected_effects_digest=e_env,
+                v2_action_digest=act_env,
+            )
+        except (JcsV2Error, ValueError) as exc:
+            raise StatePersistenceError(f"V2 action integrity check failed on load: {exc}") from exc
+    raise StatePersistenceError(f"Unknown action schema_provenance: {schema_provenance!r}")
 
 
 def _action_from_json(raw: str) -> ActionRecord:
@@ -618,6 +731,13 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at_utc TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS provenance_migrations (
+    migration_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    started_at_utc TEXT NOT NULL,
+    completed_at_utc TEXT
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
     correlation_id TEXT NOT NULL,
@@ -815,8 +935,26 @@ class SqliteJarvisStore:
                     self._conn.execute(
                         "ALTER TABLE permission_decisions ADD COLUMN key_id TEXT NOT NULL DEFAULT 'legacy-default'"
                     )
+                task_cols = {
+                    r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()
+                }
+                adding_provenance = "schema_provenance" not in task_cols
+                if "schema_provenance" not in task_cols:
+                    self._conn.execute("ALTER TABLE tasks ADD COLUMN schema_provenance TEXT")
+                if "v2_task_envelope_json" not in task_cols:
+                    self._conn.execute("ALTER TABLE tasks ADD COLUMN v2_task_envelope_json TEXT")
+                act_cols = {
+                    r[1] for r in self._conn.execute("PRAGMA table_info(actions)").fetchall()
+                }
+                if "schema_provenance" not in act_cols:
+                    adding_provenance = True
+                    self._conn.execute("ALTER TABLE actions ADD COLUMN schema_provenance TEXT")
+                if "v2_envelopes_json" not in act_cols:
+                    self._conn.execute("ALTER TABLE actions ADD COLUMN v2_envelopes_json TEXT")
                 if self._fail_migration_for_test:
                     raise StatePersistenceError("Simulated schema migration failure")
+                if adding_provenance:
+                    self.migrate_legacy_v1_provenance()
                 row = self._conn.execute(
                     "SELECT version FROM schema_migrations WHERE version = ?",
                     (CURRENT_SCHEMA_VERSION,),
@@ -899,15 +1037,27 @@ class SqliteJarvisStore:
         with self.transaction():
             if self.fail_on_save_task:
                 raise StatePersistenceError("Simulated save_task failure")
+            if task.digest_scheme is None:
+                prov = "v1_legacy_provenance"
+                v2_json = None
+            elif task.digest_scheme == JCS_V2_SCHEME:
+                if task.v2_task_digest is None:
+                    raise StatePersistenceError("V2 TaskRecord missing v2_task_digest envelope")
+                prov = JCS_V2_SCHEME
+                v2_json = json.dumps(task.v2_task_digest.to_dict(), sort_keys=True)
+            else:
+                raise StatePersistenceError(f"Unsupported TaskRecord digest_scheme: {task.digest_scheme!r}")
             try:
                 self._conn.execute(
                     """
-                    INSERT INTO tasks (task_id, correlation_id, trace_id, state, created_at_utc, updated_at_utc, payload_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO tasks (task_id, correlation_id, trace_id, state, created_at_utc, updated_at_utc, payload_json, schema_provenance, v2_task_envelope_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(task_id) DO UPDATE SET
                         state = excluded.state,
                         updated_at_utc = excluded.updated_at_utc,
-                        payload_json = excluded.payload_json
+                        payload_json = excluded.payload_json,
+                        schema_provenance = excluded.schema_provenance,
+                        v2_task_envelope_json = excluded.v2_task_envelope_json
                     """,
                     (
                         task.task_id,
@@ -917,6 +1067,8 @@ class SqliteJarvisStore:
                         task.created_at_utc,
                         task.updated_at_utc,
                         _task_to_json(task),
+                        prov,
+                        v2_json,
                     ),
                 )
             except sqlite3.Error as exc:
@@ -925,31 +1077,59 @@ class SqliteJarvisStore:
     def get_task(self, task_id: str) -> Optional[TaskRecord]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT payload_json FROM tasks WHERE task_id = ?", (task_id,)
+                "SELECT payload_json, schema_provenance, v2_task_envelope_json FROM tasks WHERE task_id = ?",
+                (task_id,),
             ).fetchone()
-            return _task_from_json(row[0]) if row else None
+            return _task_from_row(row[0], row[1], row[2]) if row else None
 
     def list_tasks(self) -> Sequence[TaskRecord]:
         """Return persisted tasks in creation order for owner-filtered lifecycle APIs."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT payload_json FROM tasks ORDER BY created_at_utc, task_id"
+                "SELECT payload_json, schema_provenance, v2_task_envelope_json FROM tasks ORDER BY created_at_utc, task_id"
             ).fetchall()
-            return [_task_from_json(row[0]) for row in rows]
+            return [_task_from_row(r[0], r[1], r[2]) for r in rows]
 
     def save_action(self, action: ActionRecord) -> None:
         with self.transaction():
             if self.fail_on_save_action:
                 raise StatePersistenceError("Simulated save_action failure")
+            if action.digest_scheme is None:
+                prov = "v1_legacy_provenance"
+                v2_json = None
+            elif action.digest_scheme == JCS_V2_SCHEME:
+                if (
+                    action.v2_target_digest is None
+                    or action.v2_arguments_digest is None
+                    or action.v2_expected_effects_digest is None
+                    or action.v2_action_digest is None
+                ):
+                    raise StatePersistenceError("V2 ActionRecord missing required V2 digest envelopes")
+                prov = JCS_V2_SCHEME
+                v2_json = json.dumps(
+                    {
+                        "operation_version": action.operation_version,
+                        "target_freshness_ttl_ms": action.target_freshness_ttl_ms,
+                        "target_digest": action.v2_target_digest.to_dict(),
+                        "arguments_digest": action.v2_arguments_digest.to_dict(),
+                        "expected_effects_digest": action.v2_expected_effects_digest.to_dict(),
+                        "action_digest": action.v2_action_digest.to_dict(),
+                    },
+                    sort_keys=True,
+                )
+            else:
+                raise StatePersistenceError(f"Unsupported ActionRecord digest_scheme: {action.digest_scheme!r}")
             try:
                 self._conn.execute(
                     """
-                    INSERT INTO actions (action_id, task_id, sequence_index, state, active_permission_decision_id, payload_json)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO actions (action_id, task_id, sequence_index, state, active_permission_decision_id, payload_json, schema_provenance, v2_envelopes_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(action_id) DO UPDATE SET
                         state = excluded.state,
                         active_permission_decision_id = excluded.active_permission_decision_id,
-                        payload_json = excluded.payload_json
+                        payload_json = excluded.payload_json,
+                        schema_provenance = excluded.schema_provenance,
+                        v2_envelopes_json = excluded.v2_envelopes_json
                     """,
                     (
                         action.action_id,
@@ -958,6 +1138,8 @@ class SqliteJarvisStore:
                         action.state.value,
                         action.active_permission_decision_id,
                         _action_to_json(action),
+                        prov,
+                        v2_json,
                     ),
                 )
             except sqlite3.Error as exc:
@@ -966,17 +1148,68 @@ class SqliteJarvisStore:
     def get_action(self, action_id: str) -> Optional[ActionRecord]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT payload_json FROM actions WHERE action_id = ?", (action_id,)
+                "SELECT payload_json, schema_provenance, v2_envelopes_json FROM actions WHERE action_id = ?",
+                (action_id,),
             ).fetchone()
-            return _action_from_json(row[0]) if row else None
+            return _action_from_row(row[0], row[1], row[2]) if row else None
 
     def list_actions(self, task_id: str) -> Sequence[ActionRecord]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT payload_json FROM actions WHERE task_id = ? ORDER BY sequence_index ASC",
+                "SELECT payload_json, schema_provenance, v2_envelopes_json FROM actions WHERE task_id = ? ORDER BY sequence_index ASC",
                 (task_id,),
             ).fetchall()
-            return [_action_from_json(r[0]) for r in rows]
+            return [_action_from_row(r[0], r[1], r[2]) for r in rows]
+
+    def migrate_legacy_v1_provenance(self, *, _fail_after_tasks: bool = False) -> Dict[str, int]:
+        """Transactional, idempotent, restart-safe backfill of explicit V1 provenance markers."""
+        mig_id = "v1_provenance_backfill_v1"
+        with self.transaction():
+            existing = self._conn.execute(
+                "SELECT status FROM provenance_migrations WHERE migration_id = ?",
+                (mig_id,),
+            ).fetchone()
+            null_tasks = self._conn.execute(
+                "SELECT task_id, payload_json, v2_task_envelope_json FROM tasks WHERE schema_provenance IS NULL"
+            ).fetchall()
+            null_actions = self._conn.execute(
+                "SELECT action_id, payload_json, v2_envelopes_json FROM actions WHERE schema_provenance IS NULL"
+            ).fetchall()
+            if existing and existing[0] == "completed" and not null_tasks and not null_actions:
+                return {"tasks_migrated": 0, "actions_migrated": 0, "already_completed": 1}
+
+            now = utc_now_iso()
+            self._conn.execute(
+                """
+                INSERT INTO provenance_migrations (migration_id, status, started_at_utc, completed_at_utc)
+                VALUES (?, 'in_progress', ?, NULL)
+                ON CONFLICT(migration_id) DO UPDATE SET
+                    status = 'in_progress',
+                    started_at_utc = excluded.started_at_utc,
+                    completed_at_utc = NULL
+                """,
+                (mig_id, now),
+            )
+            for tid, pjson, v2_env in null_tasks:
+                if v2_env is not None or "digest_scheme" in json.loads(pjson):
+                    raise StatePersistenceError(f"Conflicting V2 metadata in unmigrated task {tid}")
+            for aid, pjson, v2_env in null_actions:
+                if v2_env is not None or "digest_scheme" in json.loads(pjson):
+                    raise StatePersistenceError(f"Conflicting V2 metadata in unmigrated action {aid}")
+
+            t_cnt = self._conn.execute(
+                "UPDATE tasks SET schema_provenance = 'v1_legacy_provenance' WHERE schema_provenance IS NULL"
+            ).rowcount
+            if _fail_after_tasks:
+                raise StatePersistenceError("Simulated interruption after tasks provenance migration")
+            a_cnt = self._conn.execute(
+                "UPDATE actions SET schema_provenance = 'v1_legacy_provenance' WHERE schema_provenance IS NULL"
+            ).rowcount
+            self._conn.execute(
+                "UPDATE provenance_migrations SET status = 'completed', completed_at_utc = ? WHERE migration_id = ?",
+                (utc_now_iso(), mig_id),
+            )
+            return {"tasks_migrated": int(t_cnt), "actions_migrated": int(a_cnt), "already_completed": 0}
 
     def create_native_approval_challenge(
         self, challenge: NativeApprovalChallenge

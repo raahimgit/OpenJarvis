@@ -171,6 +171,20 @@ class TestJcsV2RegistryAndSchemas(unittest.TestCase):
         with self.assertRaises(JcsV2ResourceLimitError):
             parse_v2_json_bytes(b"[" + b" " * MAX_RAW_JSON_BYTES + b"]")
 
+        # Object members: 1024 ok, 1025 rejected
+        ok_obj = "{" + ",".join(f'"k{i}":1' for i in range(1024)) + "}"
+        parse_v2_json_bytes(ok_obj.encode("utf-8"))
+        bad_obj = "{" + ",".join(f'"k{i}":1' for i in range(1025)) + "}"
+        with self.assertRaises(JcsV2ResourceLimitError):
+            parse_v2_json_bytes(bad_obj.encode("utf-8"))
+
+        # Array elements: 4096 ok, 4097 rejected
+        ok_arr = "[" + ",".join("1" for _ in range(4096)) + "]"
+        parse_v2_json_bytes(ok_arr.encode("utf-8"))
+        bad_arr = "[" + ",".join("1" for _ in range(4097)) + "]"
+        with self.assertRaises(JcsV2ResourceLimitError):
+            parse_v2_json_bytes(bad_arr.encode("utf-8"))
+
     def test_same_wrong_digest_replacement_rejected(self) -> None:
         corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
         task_obj = json.loads(next(v["raw"] for v in corpus["v2_domains"] if v["domain"] == "task"))

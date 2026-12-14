@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Optional, Tuple
 
 from jarvis_core.contracts.common import SCHEMA_VERSION, FailureRecord
+from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME, V2DigestEnvelope
 
 
 class TaskState(str, Enum):
@@ -46,7 +47,17 @@ class TaskRecord:
     failure: Optional[FailureRecord] = None
     version: str = SCHEMA_VERSION
     plan_digest: str = ""
+    digest_scheme: Optional[str] = None
+    v2_task_digest: Optional[V2DigestEnvelope] = None
 
     def __post_init__(self) -> None:
         if not self.task_id or not self.trace_id or not self.correlation_id:
             raise ValueError("task_id, trace_id, and correlation_id must be non-empty")
+        if self.digest_scheme is None:
+            if self.v2_task_digest is not None:
+                raise ValueError("v2_task_digest requires digest_scheme='jarvis-jcs-sha256-v2'")
+        else:
+            if self.digest_scheme != JCS_V2_SCHEME:
+                raise ValueError(f"Unsupported TaskRecord digest_scheme: {self.digest_scheme!r}")
+            if self.v2_task_digest is not None and self.v2_task_digest.digest_domain != "task":
+                raise ValueError("v2_task_digest must have digest_domain='task'")

@@ -112,6 +112,30 @@ fn test_numeric_token_distinction_limits_and_registry() {
         Err(JcsV2Error::ResourceLimit(_))
     ));
 
+    // Same-wrong-digest replacement attack in Rust
+    let task_raw = dom_vecs
+        .iter()
+        .find(|v| as_str(get_field(v, "domain")) == "task")
+        .map(|v| as_str(get_field(v, "raw")))
+        .unwrap();
+    let expected_task_digest = dom_vecs
+        .iter()
+        .find(|v| as_str(get_field(v, "domain")) == "task")
+        .map(|v| as_str(get_field(v, "expected_digest")))
+        .unwrap();
+    let bogus = format!("sha256:{}", "0".repeat(64));
+    let tampered_task = task_raw.replace(
+        dom_vecs
+            .iter()
+            .find(|v| as_str(get_field(v, "domain")) == "action")
+            .map(|v| as_str(get_field(v, "expected_digest")))
+            .unwrap(),
+        &bogus,
+    );
+    let (_, recomputed) = parse_and_digest_v2("task", tampered_task.as_bytes()).unwrap();
+    assert_ne!(recomputed, bogus);
+    assert_ne!(recomputed, expected_task_digest);
+
     // Direct constructors & provenance discrimination
     assert!(V2WindowSelector::new(" Notepad", true, true).is_err());
     assert!(V2DigestEnvelope::new(
