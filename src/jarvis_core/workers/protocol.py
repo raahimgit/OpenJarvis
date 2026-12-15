@@ -15,9 +15,31 @@ from jarvis_core.contracts.common import (
     unfreeze_json_value,
 )
 from jarvis_core.contracts.execution import ExecutionResult, ReportedEffect
+from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
 
 IPC_PROTOCOL_VERSION = "1.0"
 MAX_IPC_MESSAGE_BYTES = 1_048_576  # 1 MiB hard bound
+JCS_V2_IPC_SCHEME = JCS_V2_SCHEME
+_ALLOWED_REQUEST_KEYS = frozenset(
+    {
+        "protocol_version",
+        "worker_id",
+        "attempt_id",
+        "task_id",
+        "action_id",
+        "operation",
+        "target_id",
+        "adapter_namespace",
+        "semantic_locator",
+        "arguments",
+        "timeout_ms",
+        "attempt_number",
+        "trace_id",
+        "native_handle_token",
+        "digest_scheme",
+        "target_freshness_ttl_ms",
+    }
+)
 
 
 class WorkerProtocolError(ValueError):
@@ -56,6 +78,8 @@ class WorkerExecuteRequest:
     attempt_number: int
     trace_id: str
     native_handle_token: Optional[str] = None
+    digest_scheme: Optional[str] = None
+    target_freshness_ttl_ms: Optional[int] = None
 
     @classmethod
     def from_action_and_attempt(
@@ -65,6 +89,9 @@ class WorkerExecuteRequest:
         action: ActionRecord,
         attempt: AttemptRecord,
     ) -> WorkerExecuteRequest:
+        is_v2 = action.digest_scheme == JCS_V2_IPC_SCHEME
+        if is_v2 and (not action.target.native_handle_token or not action.target.native_handle_token.strip()):
+            raise WorkerProtocolError("V2 WorkerExecuteRequest requires a non-empty native_handle_token")
         return cls(
             protocol_version=IPC_PROTOCOL_VERSION,
             worker_id=worker_id,
@@ -80,6 +107,8 @@ class WorkerExecuteRequest:
             attempt_number=attempt.attempt_number,
             trace_id=action.trace_id,
             native_handle_token=action.target.native_handle_token,
+            digest_scheme=action.digest_scheme,
+            target_freshness_ttl_ms=action.target_freshness_ttl_ms if is_v2 else None,
         )
 
     def to_json_line(self) -> bytes:
@@ -98,6 +127,8 @@ class WorkerExecuteRequest:
             "attempt_number": self.attempt_number,
             "trace_id": self.trace_id,
             "native_handle_token": self.native_handle_token,
+            "digest_scheme": self.digest_scheme,
+            "target_freshness_ttl_ms": self.target_freshness_ttl_ms,
         }
         raw = (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
         if len(raw) > MAX_IPC_MESSAGE_BYTES:
@@ -116,6 +147,9 @@ class WorkerExecuteRequest:
             raise WorkerProtocolError(f"Malformed IPC request JSON: {exc}") from exc
         if not isinstance(d, dict):
             raise WorkerProtocolError("IPC request must be a JSON object")
+        extra_keys = sorted(set(d.keys()) - _ALLOWED_REQUEST_KEYS)
+        if extra_keys:
+            raise WorkerProtocolError(f"Unsupported IPC request fields: {extra_keys}")
         if d.get("protocol_version") != IPC_PROTOCOL_VERSION:
             raise WorkerProtocolError(
                 f"Unsupported IPC protocol_version: {d.get('protocol_version')!r}"
@@ -125,6 +159,19 @@ class WorkerExecuteRequest:
         tok_raw = d.get("native_handle_token")
         if tok_raw is not None and not isinstance(tok_raw, str):
             raise WorkerProtocolError("native_handle_token must be a string or null")
+        scheme_raw = d.get("digest_scheme")
+        ttl_raw = d.get("target_freshness_ttl_ms")
+        if scheme_raw is not None:
+            if scheme_raw != JCS_V2_IPC_SCHEME:
+                raise WorkerProtocolError(f"Unsupported digest_scheme: {scheme_raw!r}")
+            if not isinstance(tok_raw, str) or not tok_raw.strip():
+                raise WorkerProtocolError("V2 IPC request requires non-empty native_handle_token")
+            if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, int) or ttl_raw < 1 or ttl_raw > 60000:
+                raise WorkerProtocolError(f"Invalid V2 target_freshness_ttl_ms: {ttl_raw!r}")
+            if d["operation"] != "ui.window_activate":
+                raise WorkerProtocolError(f"Unsupported V2 operation: {d['operation']!r}")
+        elif ttl_raw is not None:
+            raise WorkerProtocolError("target_freshness_ttl_ms requires digest_scheme='jcs_v2'")
         return cls(
             protocol_version=d["protocol_version"],
             worker_id=d["worker_id"],
@@ -140,6 +187,8 @@ class WorkerExecuteRequest:
             attempt_number=int(d.get("attempt_number", 1)),
             trace_id=str(d.get("trace_id", "")),
             native_handle_token=tok_raw,
+            digest_scheme=scheme_raw,
+            target_freshness_ttl_ms=ttl_raw,
         )
 
 

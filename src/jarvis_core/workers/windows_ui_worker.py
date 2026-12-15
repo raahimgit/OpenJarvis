@@ -564,9 +564,20 @@ def execute_worker_request(
     *,
     interactor: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Validate and execute one ``WorkerExecuteRequest`` via ``WindowsUIInteractor``."""
+    """Validate and execute one V1 ``WorkerExecuteRequest`` via ``WindowsUIInteractor``."""
     started_at = utc_now_iso()
     t0 = time.perf_counter()
+
+    if req.digest_scheme is not None or req.target_freshness_ttl_ms is not None:
+        return _failure_response(
+            req,
+            started_at=started_at,
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+            category=FailureCategory.POLICY_DENIAL,
+            code="v2_downgrade_rejected",
+            message="V2 request cannot execute on V1 worker path",
+            requires_reconciliation=False,
+        )
 
     try:
         ui_req = build_ui_interaction_request(req)
@@ -663,9 +674,18 @@ def execute_v2_window_activate(
             f"target_freshness_ttl_ms={target_freshness_ttl_ms!r} out of [1, 60000]",
         )
 
+    from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+
+    if req.digest_scheme not in (None, JCS_V2_SCHEME):
+        return _fail(
+            FailureCategory.POLICY_DENIAL,
+            "unsupported_digest_scheme",
+            f"Unsupported digest_scheme {req.digest_scheme!r} for V2 worker execution",
+        )
+
     if req.operation != "ui.window_activate":
         return _fail(
-            FailureCategory.POLICY_DENIED,
+            FailureCategory.POLICY_DENIAL,
             "unregistered_v2_operation",
             f"Operation {req.operation!r} is not in V2 registry",
         )
@@ -791,6 +811,53 @@ def execute_v2_window_activate(
     }
 
 
+def dispatch_worker_request(
+    req: WorkerExecuteRequest,
+    *,
+    interactor: Optional[Any] = None,
+    clock: Any = time.monotonic,
+) -> Dict[str, Any]:
+    """Dispatch V1 or strictly validated JCS V2 requests without downgrade."""
+    from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+
+    if req.digest_scheme is None:
+        if req.target_freshness_ttl_ms is not None:
+            return _failure_response(
+                req,
+                started_at=utc_now_iso(),
+                duration_ms=0,
+                category=FailureCategory.POLICY_DENIAL,
+                code="missing_digest_scheme",
+                message="target_freshness_ttl_ms requires JCS_V2_SCHEME",
+            )
+        return execute_worker_request(req, interactor=interactor)
+    if req.digest_scheme == JCS_V2_SCHEME:
+        if not req.native_handle_token or req.target_freshness_ttl_ms is None:
+            return _failure_response(
+                req,
+                started_at=utc_now_iso(),
+                duration_ms=0,
+                category=FailureCategory.TARGET_STALE,
+                code="missing_v2_dispatch_fields",
+                message="V2 dispatch requires native_handle_token and target_freshness_ttl_ms",
+            )
+        return execute_v2_window_activate(
+            req,
+            native_handle_token=req.native_handle_token,
+            target_freshness_ttl_ms=req.target_freshness_ttl_ms,
+            interactor=interactor,
+            clock=clock,
+        )
+    return _failure_response(
+        req,
+        started_at=utc_now_iso(),
+        duration_ms=0,
+        category=FailureCategory.POLICY_DENIAL,
+        code="unsupported_digest_scheme",
+        message=f"Unsupported digest_scheme: {req.digest_scheme!r}",
+    )
+
+
 def main() -> int:
     raw = sys.stdin.buffer.read(MAX_IPC_MESSAGE_BYTES + 1)
     try:
@@ -800,7 +867,7 @@ def main() -> int:
         sys.stderr.flush()
         return 2
 
-    resp = execute_worker_request(req)
+    resp = dispatch_worker_request(req)
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
     return 0
