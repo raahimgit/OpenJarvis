@@ -93,6 +93,8 @@ class _MockComHarness:
         self.set_foreground_return = 1
         self.is_window = True
         self.window_pid = 4242
+        self.window_class = "Cls"
+        self.fail_get_class_name = False
         self.send_input_count = 0
         self.fail_send_input = False
         self.drop_fg_after_send = False
@@ -151,7 +153,15 @@ class _MockComHarness:
             IsWindowEnabled = lambda self, hwnd: 1
             GetWindowTextLengthW = lambda self, hwnd: 0
             GetWindowTextW = lambda self, hwnd, buf, n: 0
-            GetClassNameW = lambda self, hwnd, buf, n: 0
+            def GetClassNameW(self, hwnd, buf, n):
+                if h.fail_get_class_name or int(n) <= 0:
+                    return 0
+                cls = h.window_class[: max(0, int(n) - 1)]
+                for i, ch in enumerate(cls):
+                    buf[i] = ch
+                buf[len(cls)] = "\0"
+                return len(cls)
+
             EnumWindows = lambda self, cb, lp: 1
             def GetSystemMetrics(self, idx):
                 if idx == 0:
@@ -728,6 +738,40 @@ class TestWindowsUIInteractorUnit(unittest.TestCase):
                 self.assertFalse(r_nodisp.worker_reported_success)
                 assert r_nodisp.failure is not None
                 self.assertEqual(r_nodisp.failure.code, "mouse_fallback:display_metrics_unavailable")
+
+                # 5. Class-name mismatch and GetClassNameW failure fail closed TARGET_STALE
+                with patch("jarvis_core.adapters.windows_uia_interactor.sys.platform", "win32"):
+                    h.window_class = "OtherClass"
+                    r_cls_mismatch = interactor.execute_interaction(
+                        UIInteractionRequest(
+                            op=UIInteractionOp.CONTROL_FOCUS,
+                            window_selector=ws,
+                            control_selector=cs,
+                            payload=ControlFocusPayload(),
+                            risk_class=RiskClass.MEDIUM,
+                        )
+                    )
+                    self.assertFalse(r_cls_mismatch.worker_reported_success)
+                    assert r_cls_mismatch.failure is not None
+                    self.assertEqual(r_cls_mismatch.failure.category, FailureCategory.TARGET_STALE)
+                    self.assertEqual(r_cls_mismatch.failure.code, "window_revalidate:window_class_mismatch")
+
+                    h.window_class = "Cls"
+                    h.fail_get_class_name = True
+                    r_cls_fail = interactor.execute_interaction(
+                        UIInteractionRequest(
+                            op=UIInteractionOp.CONTROL_FOCUS,
+                            window_selector=ws,
+                            control_selector=cs,
+                            payload=ControlFocusPayload(),
+                            risk_class=RiskClass.MEDIUM,
+                        )
+                    )
+                    self.assertFalse(r_cls_fail.worker_reported_success)
+                    assert r_cls_fail.failure is not None
+                    self.assertEqual(r_cls_fail.failure.category, FailureCategory.TARGET_STALE)
+                    self.assertEqual(r_cls_fail.failure.code, "window_revalidate:window_class_mismatch")
+                    h.fail_get_class_name = False
 
 
 @unittest.skipUnless(sys.platform == "win32", "Native Windows UIA interactor integration tests")
