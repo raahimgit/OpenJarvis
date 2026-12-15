@@ -669,6 +669,34 @@ class JarvisTaskService:
                 )
         return self._status(self._get_task(task_id))
 
+    def execute_v2_action(
+        self,
+        *,
+        identity: object,
+        task_id: str,
+        action_id: str,
+        challenge_id: str,
+        expected_binding_digest: object,
+    ) -> TaskStatus:
+        """Execute an authorized JCS V2 action via the coordinator's V2 lifecycle."""
+        principal_id = self._principal_id(identity)
+        task = self._get_owned_task(task_id, principal_id)
+        actions = self._state_store.list_actions(task_id)
+        action = next((a for a in actions if a.action_id == action_id), None)
+        if action is None:
+            raise KeyError(f"Unknown action {action_id!r} for task {task_id!r}")
+        self._coordinator.execute_v2_action(
+            task=task,
+            action=action,
+            challenge_id=challenge_id,
+            expected_binding_digest=expected_binding_digest,  # type: ignore[arg-type]
+        )
+        return self.get_status(identity=identity, task_id=task_id)
+
+    def recover_v2_attempts(self) -> list[object]:
+        """Recover incomplete V2 attempts through the coordinator without restoring approval."""
+        return list(self._coordinator.recover_v2_incomplete_attempts())
+
     def _get_task(self, task_id: str) -> TaskRecord:
         task = self._state_store.get_task(task_id)
         if task is None:

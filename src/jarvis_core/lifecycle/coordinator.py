@@ -6,7 +6,7 @@ import concurrent.futures
 import threading
 import uuid
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Sequence, Tuple
 
 from jarvis_core.audit.events import JarvisLifecycleEvent
@@ -24,6 +24,21 @@ from jarvis_core.contracts.jcs_v2 import (
     V2DigestEnvelope,
     compute_v2_digest,
     validate_v2_task_payload,
+)
+from jarvis_core.contracts.jcs_v2_approval import (
+    SqliteV2ApprovalStore,
+    V2_CHALLENGE_VERSION,
+    V2_HMAC_DECISION_VERSION,
+    V2ApprovalChallenge,
+    V2ApprovalDecisionPayload,
+    V2ApprovalError,
+    V2ApprovalLifetimePolicy,
+    V2AttemptLifecycleRecord,
+    V2ChallengeState,
+    build_v2_approval_binding_from_target,
+    generate_v2_challenge_nonce,
+    sign_v2_decision,
+    utc_rfc3339,
 )
 from jarvis_core.contracts.permission import PermissionDecision, PermissionRequest
 from jarvis_core.contracts.target import TargetIdentity
@@ -116,6 +131,9 @@ class JarvisCoordinator:
         audit_outbox: AuditOutboxPort,
         policy_engine: ApprovalPolicyEngine,
         predicates: Optional[TrustedPredicateRegistry] = None,
+        v2_approval_store: Optional[SqliteV2ApprovalStore] = None,
+        v2_signing_key_provider: Optional[object] = None,
+        v2_approval_policy: Optional[V2ApprovalLifetimePolicy] = None,
     ) -> None:
         self._executor = executor
         self._observer = observer
@@ -125,6 +143,9 @@ class JarvisCoordinator:
         self._audit_outbox = audit_outbox
         self._policy = policy_engine
         self._predicates = predicates or TrustedPredicateRegistry()
+        self._v2_approval_store = v2_approval_store
+        self._v2_signing_key_provider = v2_signing_key_provider
+        self._v2_approval_policy = v2_approval_policy or V2ApprovalLifetimePolicy()
         self._recovery = RecoveryCoordinator(
             observer=observer,
             predicates=self._predicates,
@@ -732,6 +753,9 @@ class JarvisCoordinator:
         decision: PermissionDecision,
         untrusted_context_present: bool = False,
     ) -> Tuple[ActionRecord, AttemptRecord]:
+        if task.digest_scheme == JCS_V2_SCHEME or action.digest_scheme == JCS_V2_SCHEME:
+            raise ValueError("JCS V2 actions must execute via execute_v2_action()")
+
         # 1. Load latest task state
         task = self._latest_task(task)
 
@@ -1213,6 +1237,531 @@ class JarvisCoordinator:
                 payload={"verification_id": verification.verification_id},
             )
         return action, attempt
+
+    # ------------------------------------------------------------------
+    # JCS V2 authorization, execution, and recovery
+    # ------------------------------------------------------------------
+
+    def _require_v2_dependencies(self) -> Tuple[SqliteV2ApprovalStore, object]:
+        if self._v2_approval_store is None or self._v2_signing_key_provider is None:
+            raise RuntimeError(
+                "JarvisCoordinator requires v2_approval_store and v2_signing_key_provider for V2 execution"
+            )
+        return self._v2_approval_store, self._v2_signing_key_provider
+
+    def authorize_v2_action(
+        self,
+        *,
+        task_id: str,
+        action_id: str,
+        challenge_id: str,
+        key_id: str,
+        expected_principal: str,
+        allowed_auth_methods: Tuple[str, ...] = ("native_dialog",),
+        policy: Optional[V2ApprovalLifetimePolicy] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[ActionRecord, V2ApprovalChallenge, V2DigestEnvelope]:
+        """Resolve target, bind 5-field identity, and issue a V2 approval challenge."""
+        v2_store, _ = self._require_v2_dependencies()
+        task, actions = self.get_task_plan(task_id)
+        if task.digest_scheme != JCS_V2_SCHEME or task.v2_task_digest is None:
+            raise ValueError(f"Task {task_id!r} is not a valid JCS V2 task")
+        matches = [a for a in actions if a.action_id == action_id]
+        if not matches:
+            raise KeyError(f"Unknown action {action_id!r} in task {task_id!r}")
+        action = matches[0]
+        if action.digest_scheme != JCS_V2_SCHEME or action.v2_action_digest is None:
+            raise ValueError(f"Action {action_id!r} is not a valid JCS V2 action")
+
+        resolved_target = self._executor.resolve_target(action.target)
+        bound_action = replace(action, target=resolved_target)
+        _, binding_digest = build_v2_approval_binding_from_target(
+            task_id=task.task_id,
+            action_id=bound_action.action_id,
+            task_digest=task.v2_task_digest,
+            action_digest=bound_action.v2_action_digest,
+            native_handle_token=resolved_target.native_handle_token,
+        )
+        eff_policy = policy or self._v2_approval_policy
+        base_dt = now_utc or datetime.now(timezone.utc)
+        created_at = utc_rfc3339(base_dt)
+        expires_at = utc_rfc3339(base_dt + timedelta(seconds=eff_policy.default_ttl_seconds))
+        challenge = V2ApprovalChallenge(
+            challenge_version=V2_CHALLENGE_VERSION,
+            challenge_id=challenge_id,
+            proposal_id=f"prop-{task.task_id}",
+            task_id=task.task_id,
+            action_id=bound_action.action_id,
+            task_digest=task.v2_task_digest,
+            action_digest=bound_action.v2_action_digest,
+            approval_binding_digest=binding_digest,
+            principal_id=expected_principal,
+            nonce=generate_v2_challenge_nonce(),
+            created_at_utc=created_at,
+            expires_at_utc=expires_at,
+            state=V2ChallengeState.PENDING,
+        )
+        v2_store.create_challenge(challenge, policy=eff_policy)
+        with self._state_store.transaction():
+            self._state_store.save_action(bound_action)
+            self._emit_audit(
+                event_type="v2_challenge_created",
+                task=task,
+                action_id=bound_action.action_id,
+                payload={
+                    "challenge_id": challenge.challenge_id,
+                    "approval_binding_digest": binding_digest.digest,
+                },
+            )
+        return bound_action, challenge, binding_digest
+
+    def record_v2_decision(
+        self,
+        *,
+        task_id: str,
+        action_id: str,
+        challenge_id: str,
+        permission_decision_id: str,
+        outcome: str,
+        approved_by: str,
+        auth_method: str,
+        reason: str,
+        policy: Optional[V2ApprovalLifetimePolicy] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> ActionRecord:
+        """Record a signed V2 approval or denial decision and transition task/action state."""
+        v2_store, key_provider = self._require_v2_dependencies()
+        task, actions = self.get_task_plan(task_id)
+        action = next((a for a in actions if a.action_id == action_id), None)
+        if action is None:
+            raise KeyError(f"Unknown action {action_id!r} in task {task_id!r}")
+
+        ch = v2_store.get_challenge(challenge_id)
+        if ch is None:
+            raise KeyError(f"Unknown V2 challenge: {challenge_id!r}")
+        active_key = key_provider.get_active_signing_key()  # type: ignore[attr-defined]
+        eff_policy = policy or self._v2_approval_policy
+        dec_payload = V2ApprovalDecisionPayload(
+            decision_version=V2_HMAC_DECISION_VERSION,
+            permission_decision_id=permission_decision_id,
+            permission_request_id=ch.proposal_id,
+            challenge_id=ch.challenge_id,
+            challenge_nonce=ch.nonce,
+            task_id=ch.task_id,
+            action_id=ch.action_id,
+            outcome=outcome,
+            approval_binding_digest=ch.approval_binding_digest.digest,
+            approving_principal=approved_by,
+            principal_authenticated=True,
+            approval_method=auth_method,
+            decided_at_utc=utc_rfc3339(now_utc),
+            expires_at_utc=ch.expires_at_utc,
+            one_time=True,
+            max_uses=1,
+            reauth_verified=True,
+            key_id=active_key.key_id,
+        )
+        signed_payload, sig = sign_v2_decision(
+            dec_payload,
+            key_provider=key_provider,  # type: ignore[arg-type]
+        )
+        v2_store.record_decision(
+            payload=signed_payload,
+            signature=sig,
+            key_provider=key_provider,  # type: ignore[arg-type]
+            policy=eff_policy,
+            now_utc=now_utc,
+        )
+        with self._state_store.transaction():
+            if outcome == "approved":
+                validate_action_transition(action.state, ActionState.AUTHORIZED)
+                updated_action = replace(
+                    action,
+                    state=ActionState.AUTHORIZED,
+                    active_permission_decision_id=permission_decision_id,
+                )
+                if task.state == TaskState.PROPOSED:
+                    task = self._transition_task(task, TaskState.AUTHORIZED)
+            else:
+                validate_action_transition(action.state, ActionState.FAILED)
+                updated_action = replace(action, state=ActionState.FAILED)
+                deny_fail = FailureRecord(
+                    category=FailureCategory.POLICY_DENIAL,
+                    code="v2_approval_denied",
+                    message=reason or "V2 approval explicitly denied",
+                    retryable=False,
+                    requires_reconciliation=False,
+                )
+                task = self._transition_task(task, TaskState.FAILED, failure=deny_fail)
+            self._state_store.save_action(updated_action)
+            self._emit_audit(
+                event_type=f"v2_decision_{outcome}",
+                task=task,
+                action_id=updated_action.action_id,
+                payload={
+                    "challenge_id": challenge_id,
+                    "permission_decision_id": permission_decision_id,
+                    "approved_by": approved_by,
+                },
+            )
+        return updated_action
+
+    def execute_v2_action(
+        self,
+        *,
+        task: TaskRecord,
+        action: ActionRecord,
+        challenge_id: str,
+        expected_binding_digest: V2DigestEnvelope,
+        policy: Optional[V2ApprovalLifetimePolicy] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[ActionRecord, AttemptRecord]:
+        """Execute an authorized JCS V2 action through SqliteV2ApprovalStore + worker + observer."""
+        if task.digest_scheme != JCS_V2_SCHEME or action.digest_scheme != JCS_V2_SCHEME:
+            raise ValueError("execute_v2_action requires JCS_V2_SCHEME on both task and action")
+        v2_store, key_provider = self._require_v2_dependencies()
+        task, actions = self.get_task_plan(task.task_id)
+        latest_action = next((a for a in actions if a.action_id == action.action_id), None)
+        if latest_action is None:
+            raise KeyError(f"Action {action.action_id!r} not found in task {task.task_id!r}")
+        action = latest_action
+        if task.v2_task_digest is None or action.v2_action_digest is None:
+            raise ValueError("JCS V2 task/action missing digest envelope")
+        _, recomputed_binding_digest = build_v2_approval_binding_from_target(
+            task_id=task.task_id,
+            action_id=action.action_id,
+            task_digest=task.v2_task_digest,
+            action_digest=action.v2_action_digest,
+            native_handle_token=action.target.native_handle_token,
+        )
+        if recomputed_binding_digest != expected_binding_digest:
+            raise ValueError("expected_binding_digest does not match action target native_handle_token")
+
+        validate_action_transition(action.state, ActionState.EXECUTING)
+
+        attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        attempt_number = len(action.attempt_ids) + 1
+        started_at = utc_now_iso()
+
+        if task.cancellation_requested or task.state == TaskState.CANCELLED:
+            fail = FailureRecord(
+                category=FailureCategory.CANCELLED,
+                code="task_cancelled",
+                message="Task cancellation requested before V2 execution.",
+                retryable=False,
+                requires_reconciliation=False,
+            )
+            att = AttemptRecord(
+                attempt_id=attempt_id,
+                action_id=action.action_id,
+                task_id=task.task_id,
+                attempt_number=attempt_number,
+                state=AttemptState.CANCELLED,
+                permission_decision_id=action.active_permission_decision_id or challenge_id,
+                started_at_utc=started_at,
+                ended_at_utc=started_at,
+                failure=fail,
+            )
+            validate_action_transition(action.state, ActionState.CANCELLED)
+            cancelled_action = replace(action, state=ActionState.CANCELLED)
+            with self._state_store.transaction():
+                self._state_store.save_attempt(att)
+                self._state_store.save_action(cancelled_action)
+                self._emit_audit(
+                    event_type="v2_action_cancelled",
+                    task=task,
+                    action_id=action.action_id,
+                    attempt_id=attempt_id,
+                )
+            return cancelled_action, att
+
+        for prev_id in action.attempt_ids:
+            prev = self._state_store.get_attempt(prev_id)
+            if prev and prev.state in {
+                AttemptState.RUNNING,
+                AttemptState.OUTCOME_UNKNOWN,
+                AttemptState.RECONCILIATION_REQUIRED,
+            }:
+                raise ValueError(
+                    f"Cannot execute V2 action {action.action_id} while attempt {prev_id} is '{prev.state.value}'."
+                )
+
+        # 1. Atomically consume one-time approval and persist AUTHORIZED_ATTEMPT_COMMITTED
+        try:
+            lifecycle_rec = v2_store.commit_authorized_attempt(
+                attempt_id=attempt_id,
+                challenge_id=challenge_id,
+                max_attempts=action.max_attempts,
+                expected_task_digest=task.v2_task_digest,
+                expected_action_digest=action.v2_action_digest,
+                expected_binding_digest=expected_binding_digest,
+                key_provider=key_provider,  # type: ignore[arg-type]
+                policy=policy or self._v2_approval_policy,
+                now_utc=now_utc,
+            )
+        except V2ApprovalError as exc:
+            fail = FailureRecord(
+                category=FailureCategory.POLICY_DENIAL,
+                code="v2_approval_consume_failed",
+                message=str(exc),
+                retryable=False,
+                requires_reconciliation=False,
+            )
+            att = AttemptRecord(
+                attempt_id=attempt_id,
+                action_id=action.action_id,
+                task_id=task.task_id,
+                attempt_number=attempt_number,
+                state=AttemptState.REJECTED,
+                permission_decision_id=action.active_permission_decision_id or challenge_id,
+                started_at_utc=started_at,
+                ended_at_utc=utc_now_iso(),
+                failure=fail,
+            )
+            validate_action_transition(action.state, ActionState.FAILED)
+            failed_action = replace(action, state=ActionState.FAILED)
+            with self._state_store.transaction():
+                self._state_store.save_attempt(att)
+                self._state_store.save_action(failed_action)
+                self._emit_audit(
+                    event_type="v2_approval_consume_failed",
+                    task=task,
+                    action_id=action.action_id,
+                    attempt_id=attempt_id,
+                    payload={"reason": str(exc)},
+                )
+            return failed_action, att
+
+        attempt = AttemptRecord(
+            attempt_id=attempt_id,
+            action_id=action.action_id,
+            task_id=task.task_id,
+            attempt_number=attempt_number,
+            state=AttemptState.RUNNING,
+            permission_decision_id=lifecycle_rec.permission_decision_id,
+            started_at_utc=started_at,
+        )
+        executing_action = replace(
+            action,
+            state=ActionState.EXECUTING,
+            attempt_ids=action.attempt_ids + (attempt_id,),
+        )
+        with self._state_store.transaction():
+            if task.state != TaskState.EXECUTING:
+                task = self._transition_task(task, TaskState.EXECUTING)
+            self._state_store.save_attempt(attempt)
+            self._state_store.save_action(executing_action)
+            self._emit_audit(
+                event_type="v2_attempt_committed",
+                task=task,
+                action_id=action.action_id,
+                attempt_id=attempt_id,
+                payload={"challenge_id": challenge_id},
+            )
+        action = executing_action
+
+        # 2. Persist WORKER_DISPATCHED prior to spawning restricted worker
+        v2_store.mark_worker_dispatched(attempt_id, now_utc=now_utc)
+
+        # 3. Dispatch through SupervisedWorkerExecutor / executor port
+        if action.timeout_ms <= 0:
+            raise ValueError("action.timeout_ms must be positive")
+        future = _submit_daemon_execution(self._executor.execute, action, attempt)
+        try:
+            exec_result = future.result(timeout=action.timeout_ms / 1000.0)
+        except concurrent.futures.TimeoutError:
+            try:
+                self._executor.cancel(attempt_id, timed_out=True)
+            except Exception:
+                pass
+            v2_store.mark_attempt_terminal(
+                attempt_id,
+                terminal_outcome="timeout",
+                failure_reason=f"Execution exceeded timeout_ms={action.timeout_ms}",
+                now_utc=now_utc,
+            )
+            return self._record_uncertain_outcome(
+                task=task,
+                action=action,
+                attempt=attempt,
+                code="execution_timeout",
+                message=f"Execution exceeded timeout_ms={action.timeout_ms}; outcome uncertain.",
+            )
+        except AdapterCrashOrTimeoutError as exc:
+            v2_store.mark_attempt_terminal(
+                attempt_id,
+                terminal_outcome="failure",
+                failure_reason=f"{type(exc).__name__}: {str(exc)[:200]}",
+                now_utc=now_utc,
+            )
+            return self._record_uncertain_outcome(
+                task=task,
+                action=action,
+                attempt=attempt,
+                code="adapter_crash_or_timeout",
+                message=f"{type(exc).__name__}: {str(exc)[:200]}",
+            )
+        except Exception as exc:
+            v2_store.mark_attempt_terminal(
+                attempt_id,
+                terminal_outcome="failure",
+                failure_reason=f"{type(exc).__name__}: {str(exc)[:200]}",
+                now_utc=now_utc,
+            )
+            return self._record_uncertain_outcome(
+                task=task,
+                action=action,
+                attempt=attempt,
+                code="unexpected_executor_exception",
+                message=f"{type(exc).__name__}: {str(exc)[:200]}",
+            )
+
+        next_att_state = (
+            AttemptState.REPORTED_SUCCESS
+            if exec_result.adapter_reported_success
+            else AttemptState.REPORTED_FAILURE
+        )
+        validate_attempt_transition(attempt.state, next_att_state)
+        attempt = replace(
+            attempt,
+            state=next_att_state,
+            ended_at_utc=exec_result.ended_at_utc or utc_now_iso(),
+            execution_result_id=exec_result.execution_result_id,
+            failure=exec_result.failure,
+        )
+
+        # 4. Independent observation (never trust worker telemetry alone)
+        try:
+            obs = self._observer.observe(
+                task_id=task.task_id,
+                action=action,
+                attempt_id=attempt_id,
+                trace_id=task.trace_id,
+            )
+        except Exception as exc:
+            obs_fail = FailureRecord(
+                category=FailureCategory.OBSERVATION_FAILURE,
+                code="observer_exception",
+                message=f"{type(exc).__name__}: {str(exc)[:200]}",
+                retryable=False,
+                requires_reconciliation=True,
+            )
+            v2_store.mark_attempt_terminal(
+                attempt_id,
+                terminal_outcome="failure",
+                failure_reason=obs_fail.message,
+                now_utc=now_utc,
+            )
+            validate_action_transition(action.state, ActionState.RECONCILIATION_REQUIRED)
+            unverified = replace(action, state=ActionState.RECONCILIATION_REQUIRED)
+            with self._state_store.transaction():
+                self._state_store.save_execution_result(exec_result)
+                self._state_store.save_attempt(attempt)
+                self._state_store.save_action(unverified)
+                self._emit_audit(
+                    event_type="v2_observation_failed",
+                    task=task,
+                    action_id=action.action_id,
+                    attempt_id=attempt_id,
+                )
+            return unverified, attempt
+
+        validate_action_transition(action.state, ActionState.OBSERVED)
+        observed_action = replace(action, state=ActionState.OBSERVED)
+        verification = self._predicates.evaluate_effects(
+            verification_id=f"ver-{uuid.uuid4().hex[:12]}",
+            attempt_id=attempt_id,
+            action_id=action.action_id,
+            task_id=task.task_id,
+            adapter_id=self._executor.adapter_id,
+            expected_effects=action.expected_effects,
+            observations=(obs,),
+            evidence_store=self._evidence_store,
+            trace_id=task.trace_id,
+        )
+
+        if verification.outcome == VerificationOutcome.VERIFIED:
+            final_state = ActionState.VERIFIED
+            term_outcome = "success"
+            term_reason = None
+        elif verification.outcome == VerificationOutcome.FAILED:
+            final_state = ActionState.FAILED
+            term_outcome = "failure"
+            term_reason = "Expected effect verification failed"
+        else:
+            final_state = ActionState.UNVERIFIED
+            term_outcome = "failure"
+            term_reason = "Expected effect verification inconclusive"
+
+        validate_action_transition(observed_action.state, final_state)
+        action = replace(observed_action, state=final_state)
+        attempt = replace(
+            attempt,
+            observation_ids=attempt.observation_ids + (obs.observation_id,),
+            verification_id=verification.verification_id,
+        )
+        v2_store.mark_attempt_terminal(
+            attempt_id,
+            terminal_outcome=term_outcome,
+            failure_reason=term_reason,
+            now_utc=now_utc,
+        )
+        with self._state_store.transaction():
+            self._state_store.save_execution_result(exec_result)
+            task = self._transition_task(task, TaskState.OBSERVING)
+            self._state_store.save_observation(obs)
+            self._state_store.save_verification(verification)
+            self._state_store.save_attempt(attempt)
+            self._state_store.save_action(action)
+            if len(task.action_ids) == 1:
+                if final_state == ActionState.VERIFIED:
+                    task = self._transition_task(task, TaskState.VERIFIED)
+                else:
+                    task = self._transition_task(task, TaskState.FAILED, failure=exec_result.failure)
+            self._emit_audit(
+                event_type=f"v2_action_{final_state.value}",
+                task=task,
+                action_id=action.action_id,
+                attempt_id=attempt_id,
+                payload={"verification_id": verification.verification_id},
+            )
+        return action, attempt
+
+    def recover_v2_incomplete_attempts(
+        self,
+        *,
+        now_utc: Optional[datetime] = None,
+    ) -> list[V2AttemptLifecycleRecord]:
+        """Recover incomplete V2 attempts conservatively without restoring consumed approval."""
+        v2_store, _ = self._require_v2_dependencies()
+        recovered = v2_store.recover_incomplete_attempts(now_utc=now_utc)
+        for rec in recovered:
+            att = self._state_store.get_attempt(rec.attempt_id)
+            if att is not None and att.state == AttemptState.RUNNING:
+                validate_attempt_transition(att.state, AttemptState.OUTCOME_UNKNOWN)
+                att_unk = replace(
+                    att,
+                    state=AttemptState.OUTCOME_UNKNOWN,
+                    ended_at_utc=rec.terminal_at_utc or utc_now_iso(),
+                    failure=FailureRecord(
+                        category=FailureCategory.OUTCOME_UNKNOWN,
+                        code=rec.terminal_outcome or "indeterminate",
+                        message=rec.failure_reason or "Incomplete V2 attempt recovered",
+                        retryable=False,
+                        requires_reconciliation=True,
+                    ),
+                )
+                validate_attempt_transition(att_unk.state, AttemptState.RECONCILIATION_REQUIRED)
+                att_rec = replace(att_unk, state=AttemptState.RECONCILIATION_REQUIRED)
+                with self._state_store.transaction():
+                    self._state_store.save_attempt(att_rec)
+                    act = self._state_store.get_action(rec.action_id)
+                    if act is not None and act.state == ActionState.EXECUTING:
+                        validate_action_transition(act.state, ActionState.RECONCILIATION_REQUIRED)
+                        self._state_store.save_action(
+                            replace(act, state=ActionState.RECONCILIATION_REQUIRED)
+                        )
+        return recovered
 
     def execute_task(
         self,
