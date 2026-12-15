@@ -323,6 +323,30 @@ class TestM81WorkerProtocolAndSecurity(unittest.TestCase):
         self.assertEqual(req.digest_scheme, JCS_V2_SCHEME)
         self.assertEqual(req.target_freshness_ttl_ms, 4000)
 
+        # Modifying a digest-bound field while retaining the original digest fails closed
+        with self.assertRaisesRegex(ValueError, "v2_action_digest mismatch"):
+            replace(act, timeout_ms=10)
+
+        # Constructing a fresh ActionRecord with a shorter timeout succeeds with a new digest
+        fresh_short_act = ActionRecord(
+            action_id="a-1-short",
+            task_id=act.task_id,
+            sequence_index=0,
+            operation="ui.window_activate",
+            operation_version="1.0",
+            target=act_bound.target,
+            arguments={"payload": {"require_visible": True}},
+            risk_class=RiskClass.MEDIUM,
+            idempotency=IdempotencyClass.NON_IDEMPOTENT,
+            expected_effects=act.expected_effects,
+            timeout_ms=10,
+            max_attempts=1,
+            digest_scheme=JCS_V2_SCHEME,
+            target_freshness_ttl_ms=4000,
+            trace_id="tr-1",
+        )
+        self.assertNotEqual(fresh_short_act.v2_action_digest, act.v2_action_digest)
+
 
 class TestM81SupervisedWorkerSubprocess(unittest.TestCase):
     def test_supervised_worker_rejects_v2_malformed_ipc_with_nonzero_exit(self) -> None:
@@ -396,6 +420,163 @@ class TestM81SupervisedWorkerSubprocess(unittest.TestCase):
                         exe.execute(bad_act, att)
             finally:
                 exe.shutdown_all()
+
+
+class TestWindowMetaV2Serialization(unittest.TestCase):
+    def _v2_action(self) -> ActionRecord:
+        return ActionRecord(
+            action_id="a-wm",
+            task_id="t-wm",
+            sequence_index=0,
+            operation="ui.window_activate",
+            operation_version="1.0",
+            target=TargetIdentity(
+                target_id="tgt-wm",
+                adapter_namespace="windows.ui",
+                strategy=LocatorStrategy.WINDOW_IDENTITY,
+                semantic_locator={
+                    "window_selector": {
+                        "title_exact": "Untitled - Notepad",
+                        "require_visible": True,
+                        "require_enabled": True,
+                    }
+                },
+                native_handle_token=_valid_token_json(),
+            ),
+            arguments={"payload": {"require_visible": True}},
+            risk_class=RiskClass.MEDIUM,
+            idempotency=IdempotencyClass.NON_IDEMPOTENT,
+            expected_effects=(
+                ExpectedEffect(
+                    effect_id="eff-wm",
+                    predicate_id="ui.window_foreground",
+                    predicate_version="1.0",
+                    target_id="tgt-wm",
+                    parameters={"expected": True},
+                    version="1.0",
+                ),
+            ),
+            timeout_ms=5000,
+            max_attempts=1,
+            digest_scheme=JCS_V2_SCHEME,
+            target_freshness_ttl_ms=5000,
+            trace_id="tr-wm",
+        )
+
+    def test_window_meta_to_dict_preserves_v1_and_v2_fields_and_passes_observer(self) -> None:
+        from jarvis_core.adapters.windows_observer import WindowsObserverAdapter
+        from jarvis_core.adapters.windows_uia_core import WindowMeta
+
+        meta = WindowMeta(
+            hwnd=0x1234,
+            process_id=4242,
+            process_name="notepad.exe",
+            title="Untitled - Notepad",
+            class_name="Notepad",
+            is_visible=True,
+            is_enabled=True,
+            process_created_at_utc="2026-12-15T10:00:00Z",
+            executable_path="C:\\Windows\\notepad.exe",
+        )
+        d = meta.to_dict()
+        # Existing V1 fields preserved
+        self.assertEqual(d["hwnd"], "0x1234")
+        self.assertEqual(d["process_id"], 4242)
+        self.assertEqual(d["process_name"], "notepad.exe")
+        self.assertEqual(d["title"], "Untitled - Notepad")
+        self.assertEqual(d["class_name"], "Notepad")
+        self.assertTrue(d["is_visible"])
+        self.assertTrue(d["is_enabled"])
+        # V2 identity fields present
+        self.assertEqual(d["executable_name"], "notepad.exe")
+        self.assertEqual(d["executable_path"], "C:\\Windows\\notepad.exe")
+        self.assertEqual(d["process_created_at_utc"], "2026-12-15T10:00:00Z")
+
+        obs = WindowsObserverAdapter(
+            evidence_store=InMemoryEvidenceStore(),
+        )
+        selected = dict(d, is_foreground=True)
+        raw: dict = {"status": "ok", "selected_window": selected}
+        obs._verify_v2_observed_identity(
+            action=self._v2_action(),
+            raw=raw,
+            selected=selected,
+            foreground_hwnd=0x1234,
+        )
+        self.assertNotIn("error_code", raw)
+        self.assertTrue(selected["is_foreground"])
+
+    def test_window_meta_missing_or_mismatched_identity_fails_closed(self) -> None:
+        from jarvis_core.adapters.windows_observer import WindowsObserverAdapter
+        from jarvis_core.adapters.windows_uia_core import WindowMeta
+
+        obs = WindowsObserverAdapter(
+            evidence_store=InMemoryEvidenceStore(),
+        )
+        act = self._v2_action()
+
+        # Missing creation timestamp & executable_name are never fabricated
+        missing_meta = WindowMeta(
+            hwnd=0x1234,
+            process_id=4242,
+            process_name="",
+            title="Untitled - Notepad",
+            class_name="Notepad",
+            is_visible=True,
+            is_enabled=True,
+            process_created_at_utc=None,
+            executable_path=None,
+        )
+        missing_d = missing_meta.to_dict()
+        self.assertIsNone(missing_d["process_created_at_utc"])
+        self.assertEqual(missing_d["executable_name"], "")
+        selected_missing = dict(missing_d, is_foreground=True)
+        raw_missing: dict = {"status": "ok", "selected_window": selected_missing}
+        obs._verify_v2_observed_identity(
+            action=act, raw=raw_missing, selected=selected_missing, foreground_hwnd=0x1234
+        )
+        self.assertEqual(raw_missing.get("error_code"), "observer_identity_mismatch")
+        self.assertFalse(selected_missing["is_foreground"])
+
+        # Mismatched creation timestamp rejected
+        bad_ts = WindowMeta(
+            hwnd=0x1234,
+            process_id=4242,
+            process_name="notepad.exe",
+            title="Untitled - Notepad",
+            class_name="Notepad",
+            is_visible=True,
+            is_enabled=True,
+            process_created_at_utc="2025-01-01T00:00:00Z",
+            executable_path="C:\\Windows\\notepad.exe",
+        ).to_dict()
+        selected_ts = dict(bad_ts, is_foreground=True)
+        raw_ts: dict = {"status": "ok", "selected_window": selected_ts}
+        obs._verify_v2_observed_identity(
+            action=act, raw=raw_ts, selected=selected_ts, foreground_hwnd=0x1234
+        )
+        self.assertEqual(raw_ts.get("error_code"), "observer_identity_mismatch")
+        self.assertFalse(selected_ts["is_foreground"])
+
+        # Mismatched executable_name rejected
+        bad_exe = WindowMeta(
+            hwnd=0x1234,
+            process_id=4242,
+            process_name="evil.exe",
+            title="Untitled - Notepad",
+            class_name="Notepad",
+            is_visible=True,
+            is_enabled=True,
+            process_created_at_utc="2026-12-15T10:00:00Z",
+            executable_path="C:\\Windows\\evil.exe",
+        ).to_dict()
+        selected_exe = dict(bad_exe, is_foreground=True)
+        raw_exe: dict = {"status": "ok", "selected_window": selected_exe}
+        obs._verify_v2_observed_identity(
+            action=act, raw=raw_exe, selected=selected_exe, foreground_hwnd=0x1234
+        )
+        self.assertEqual(raw_exe.get("error_code"), "observer_identity_mismatch")
+        self.assertFalse(selected_exe["is_foreground"])
 
 
 @unittest.skipUnless(sys.platform == "win32", "Native Windows V2 worker IPC integration")
@@ -514,11 +695,52 @@ $null = $win.ShowDialog()
                         attempt_id=att.attempt_id,
                         trace_id=act.trace_id,
                     )
-                    self.assertTrue(observed.structured_state["is_foreground"])
+                    diag_msg = (
+                        f"failure={observed.failure} "
+                        f"state={observed.structured_state} "
+                        f"selected={observed.structured_state.get('selected_window')} "
+                        f"expected_token={act.target.native_handle_token} "
+                        f"worker_result={res}"
+                    )
+                    self.assertIsNone(observed.failure, msg=diag_msg)
+                    self.assertTrue(observed.structured_state["is_foreground"], msg=diag_msg)
 
-                # Timeout must never produce false success
-                timed_out_act = replace(act, timeout_ms=10)
-                timed_out_att = replace(att, attempt_id="att-m81-timeout")
+                # Timeout must never produce false success (fresh valid ActionRecord with shorter timeout)
+                timed_out_act = ActionRecord(
+                    action_id="a-m81-timeout",
+                    task_id="t-m81-native",
+                    sequence_index=0,
+                    operation="ui.window_activate",
+                    operation_version="1.0",
+                    target=resolved_target,
+                    arguments={"payload": {"require_visible": True}},
+                    risk_class=RiskClass.MEDIUM,
+                    idempotency=IdempotencyClass.NON_IDEMPOTENT,
+                    expected_effects=(
+                        ExpectedEffect(
+                            effect_id="eff-m81-timeout",
+                            predicate_id="ui.window_foreground",
+                            predicate_version="1.0",
+                            target_id="tgt-m81-wpf",
+                            parameters={"expected": True},
+                            version="1.0",
+                        ),
+                    ),
+                    timeout_ms=10,
+                    max_attempts=1,
+                    digest_scheme=JCS_V2_SCHEME,
+                    target_freshness_ttl_ms=5000,
+                    trace_id="tr-m81-timeout",
+                )
+                timed_out_att = AttemptRecord(
+                    attempt_id="att-m81-timeout",
+                    action_id=timed_out_act.action_id,
+                    task_id=timed_out_act.task_id,
+                    attempt_number=1,
+                    state=AttemptState.RUNNING,
+                    permission_decision_id="dec-m81-timeout",
+                    started_at_utc=utc_now_iso(),
+                )
                 with self.assertRaises(AdapterCrashOrTimeoutError):
                     exe.execute(timed_out_act, timed_out_att)
             finally:

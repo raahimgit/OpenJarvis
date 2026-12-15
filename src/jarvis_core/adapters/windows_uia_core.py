@@ -164,10 +164,15 @@ class WindowMeta:
     executable_path: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        # process_name comes from psutil.Process.name() (executable filename).
+        # Preserve all V1 fields and emit V2 identity fields without fabricating missing values.
         return {
             "hwnd": hex(self.hwnd),
             "process_id": self.process_id,
             "process_name": self.process_name,
+            "executable_name": self.process_name,
+            "executable_path": self.executable_path,
+            "process_created_at_utc": self.process_created_at_utc,
             "title": self.title,
             "class_name": self.class_name,
             "is_visible": self.is_visible,
