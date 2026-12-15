@@ -1534,12 +1534,20 @@ class TestPhase23ABrokerNative(unittest.TestCase):
                 )
             self.assertIn("owner mismatch", str(ctx.exception))
         finally:
-            proc.terminate()
             try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2.0)
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                else:
+                    proc.wait(timeout=1.0)
+            finally:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
 
     def test_replay_and_abuse_rejected_terminally(self) -> None:
         ident = current_process_identity()
@@ -2152,66 +2160,77 @@ $null = $win.ShowDialog()
                     self.assertEqual(rc, 0, msg=f"op={op} err={err.decode('utf-8', errors='replace')}")
                     return json.loads(out.decode("utf-8").strip())
 
-                self.assertTrue(
-                    _run_ui(
-                        "ui.window_activate",
-                        wpf_hwnd,
-                        wpf_proc.pid,
-                        {"window_selector": {"hwnd": wpf_hwnd, "process_id": wpf_proc.pid}, "payload": {}},
-                        "w-wpf-act",
-                    )["adapter_reported_success"]
+                def _assert_ui_ok(op: str, hwnd: str, pid: int, args: dict, wid: str) -> None:
+                    resp = _run_ui(op, hwnd, pid, args, wid)
+                    if resp.get("adapter_reported_success"):
+                        return
+                    diag: dict = {}
+                    try:
+                        fg_val = obs._core.user32.GetForegroundWindow()
+                        diag["observer_fg_hwnd"] = hex(int(fg_val)) if fg_val else None
+                        wins_snap = obs.enumerate_windows(timeout_ms=1500).get("windows") or []
+                        diag["matching_windows"] = [
+                            w
+                            for w in wins_snap
+                            if str(w.get("hwnd")) == hwnd or w.get("process_id") == pid
+                        ]
+                    except Exception as exc:
+                        diag["observer_error"] = repr(exc)
+                    self.fail(
+                        f"UI op failed: wid={wid} op={op} target_hwnd={hwnd} target_pid={pid} "
+                        f"resp={json.dumps(resp, default=str)} diag={json.dumps(diag, default=str)}"
+                    )
+
+                _assert_ui_ok(
+                    "ui.window_activate",
+                    wpf_hwnd,
+                    wpf_proc.pid,
+                    {"window_selector": {"hwnd": wpf_hwnd, "process_id": wpf_proc.pid}, "payload": {}},
+                    "w-wpf-act",
                 )
-                self.assertTrue(
-                    _run_ui(
-                        "ui.value_set",
-                        wpf_hwnd,
-                        wpf_proc.pid,
-                        {
-                            "window_selector": {"hwnd": wpf_hwnd, "process_id": wpf_proc.pid},
-                            "control_selector": {"automation_id": "TestTextBox"},
-                            "payload": {"value": "Phase23A"},
-                        },
-                        "w-wpf-val",
-                    )["adapter_reported_success"]
+                _assert_ui_ok(
+                    "ui.value_set",
+                    wpf_hwnd,
+                    wpf_proc.pid,
+                    {
+                        "window_selector": {"hwnd": wpf_hwnd, "process_id": wpf_proc.pid},
+                        "control_selector": {"automation_id": "TestTextBox"},
+                        "payload": {"value": "Phase23A"},
+                    },
+                    "w-wpf-val",
                 )
-                self.assertTrue(
-                    _run_ui(
-                        "ui.keyboard_fallback",
-                        wpf_hwnd,
-                        wpf_proc.pid,
-                        {
-                            "window_selector": {"hwnd": wpf_hwnd, "process_id": wpf_proc.pid},
-                            "control_selector": {"automation_id": "TestTextBox"},
-                            "payload": {"text": "_OK"},
-                            "fallback_policy": {"allow_keyboard_fallback": True},
-                            "risk_class": "critical",
-                        },
-                        "w-wpf-kb",
-                    )["adapter_reported_success"]
+                _assert_ui_ok(
+                    "ui.keyboard_fallback",
+                    wpf_hwnd,
+                    wpf_proc.pid,
+                    {
+                        "window_selector": {"hwnd": wpf_hwnd, "process_id": wpf_proc.pid},
+                        "control_selector": {"automation_id": "TestTextBox"},
+                        "payload": {"text": "_OK"},
+                        "fallback_policy": {"allow_keyboard_fallback": True},
+                        "risk_class": "critical",
+                    },
+                    "w-wpf-kb",
                 )
-                self.assertTrue(
-                    _run_ui(
-                        "ui.window_activate",
-                        np_hwnd,
-                        np_pid,
-                        {"window_selector": {"hwnd": np_hwnd, "process_id": np_pid}, "payload": {}},
-                        "w-np-act",
-                    )["adapter_reported_success"]
+                _assert_ui_ok(
+                    "ui.window_activate",
+                    np_hwnd,
+                    np_pid,
+                    {"window_selector": {"hwnd": np_hwnd, "process_id": np_pid}, "payload": {}},
+                    "w-np-act",
                 )
-                self.assertTrue(
-                    _run_ui(
-                        "ui.keyboard_fallback",
-                        np_hwnd,
-                        np_pid,
-                        {
-                            "window_selector": {"hwnd": np_hwnd, "process_id": np_pid},
-                            "control_selector": {"control_type": "Document"},
-                            "payload": {"text": "P23A"},
-                            "fallback_policy": {"allow_keyboard_fallback": True},
-                            "risk_class": "critical",
-                        },
-                        "w-np-kb",
-                    )["adapter_reported_success"]
+                _assert_ui_ok(
+                    "ui.keyboard_fallback",
+                    np_hwnd,
+                    np_pid,
+                    {
+                        "window_selector": {"hwnd": np_hwnd, "process_id": np_pid},
+                        "control_selector": {"control_type": "Document"},
+                        "payload": {"text": "P23A"},
+                        "fallback_policy": {"allow_keyboard_fallback": True},
+                        "risk_class": "critical",
+                    },
+                    "w-np-kb",
                 )
 
                 sup = get_default_process_supervisor()
