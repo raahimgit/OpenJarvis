@@ -327,6 +327,26 @@ class TrustedPredicateRegistry:
             "builtin:ui:1.0",
             _eval_control_value_equals,
         )
+        self.register("ui.control_exists", "1.0", "builtin:ui:1.0", _eval_control_exists)
+        self.register(
+            "ui.control_toggle_state",
+            "1.0",
+            "builtin:ui:1.0",
+            _eval_control_toggle_state,
+        )
+        self.register("ui.control_selected", "1.0", "builtin:ui:1.0", _eval_control_selected)
+        self.register(
+            "ui.control_expand_state",
+            "1.0",
+            "builtin:ui:1.0",
+            _eval_control_expand_state,
+        )
+        self.register(
+            "ui.control_scroll_position",
+            "1.0",
+            "builtin:ui:1.0",
+            _eval_control_scroll_position,
+        )
 
 
 def _eval_file_exists(
@@ -404,3 +424,83 @@ def _eval_control_value_equals(
     if actual == expected:
         return VerificationOutcome.VERIFIED, "Control value matches expected"
     return VerificationOutcome.FAILED, f"Control value mismatch: expected {expected!r}, got {actual!r}"
+
+
+def _eval_control_exists(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if "control_exists" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'control_exists'"
+    expected = bool(effect.parameters.get("expected", True))
+    actual = bool(state["control_exists"])
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"control_exists == {expected}"
+    return VerificationOutcome.FAILED, f"Expected control_exists={expected}, observed {actual}"
+
+
+def _eval_control_toggle_state(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if "toggle_state" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'toggle_state'"
+    expected = effect.parameters.get("expected_state")
+    actual = state["toggle_state"]
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"toggle_state == {expected!r}"
+    return VerificationOutcome.FAILED, f"Toggle state mismatch: expected {expected!r}, got {actual!r}"
+
+
+def _eval_control_selected(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if "is_selected" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'is_selected'"
+    expected = bool(effect.parameters.get("expected", True))
+    actual = bool(state["is_selected"])
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"is_selected == {expected}"
+    return VerificationOutcome.FAILED, f"Selection mismatch: expected {expected}, got {actual}"
+
+
+def _eval_control_expand_state(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    if "expand_collapse_state" not in state:
+        return VerificationOutcome.UNVERIFIED, "Observation missing 'expand_collapse_state'"
+    expected = effect.parameters.get("expected_state")
+    actual = state["expand_collapse_state"]
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"expand_collapse_state == {expected!r}"
+    return (
+        VerificationOutcome.FAILED,
+        f"ExpandCollapse state mismatch: expected {expected!r}, got {actual!r}",
+    )
+
+
+def _eval_control_scroll_position(
+    effect: ExpectedEffect,
+    obs: ObservationRecord,
+    _store: EvidenceStorePort,
+) -> Tuple[VerificationOutcome, str]:
+    state = obs.structured_state
+    axis = str(effect.parameters.get("axis", "vertical"))
+    key = "v_scroll_pct" if axis == "vertical" else "h_scroll_pct"
+    if key not in state:
+        return VerificationOutcome.UNVERIFIED, f"Observation missing {key!r}"
+    expected = effect.parameters.get("expected_pct")
+    actual = state[key]
+    if actual == expected:
+        return VerificationOutcome.VERIFIED, f"{key} == {expected!r}"
+    return VerificationOutcome.FAILED, f"Scroll position mismatch: expected {expected!r}, got {actual!r}"

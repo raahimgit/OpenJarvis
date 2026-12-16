@@ -98,6 +98,57 @@ def _sanitize_tree(node: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return cleaned
 
 
+def _collect_matching_nodes(
+    node: Optional[Dict[str, Any]],
+    *,
+    automation_id: Optional[str],
+    control_name: Optional[str],
+    control_type: Optional[str] = None,
+    out: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    matches = out if out is not None else []
+    if not isinstance(node, dict):
+        return matches
+    has_filter = bool(automation_id or control_name or control_type)
+    if has_filter:
+        ok = True
+        if automation_id and node.get("automation_id") != automation_id:
+            ok = False
+        if control_name and node.get("name") != control_name:
+            ok = False
+        if control_type and node.get("control_type") != control_type:
+            ok = False
+        if ok:
+            matches.append(node)
+    for child in node.get("children") or []:
+        _collect_matching_nodes(
+            child,
+            automation_id=automation_id,
+            control_name=control_name,
+            control_type=control_type,
+            out=matches,
+        )
+    return matches
+
+
+def _find_unique_control_node(
+    node: Optional[Dict[str, Any]],
+    *,
+    automation_id: Optional[str],
+    control_name: Optional[str],
+    control_type: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    matches = _collect_matching_nodes(
+        node,
+        automation_id=automation_id,
+        control_name=control_name,
+        control_type=control_type,
+    )
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
 def _find_control_value(
     node: Optional[Dict[str, Any]],
     *,
@@ -337,10 +388,17 @@ class WindowsObserverAdapter:
                 )
         else:
             mode = str(loc.get("mode", "")).lower()
-            hwnd = loc.get("hwnd")
-            pid = loc.get("process_id")
-            proc_name = loc.get("process_name")
-            title_contains = loc.get("title_contains") or loc.get("title") or loc.get("window_key")
+            ws = loc.get("window_selector") if isinstance(loc.get("window_selector"), Mapping) else {}
+            hwnd = loc.get("hwnd") or ws.get("hwnd")
+            pid = loc.get("process_id") if loc.get("process_id") is not None else ws.get("process_id")
+            proc_name = loc.get("process_name") or ws.get("process_name")
+            title_contains = (
+                loc.get("title_contains")
+                or loc.get("title")
+                or loc.get("window_key")
+                or ws.get("title_contains")
+                or ws.get("title_exact")
+            )
 
             if mode == "enumerate" or not any([hwnd, pid, proc_name, title_contains]):
                 raw = self.enumerate_windows(timeout_ms=action.timeout_ms)
@@ -490,13 +548,32 @@ class WindowsObserverAdapter:
         if sanitized_tree is not None:
             state["tree"] = sanitized_tree
             loc = action.target.semantic_locator
-            ctrl_val = _find_control_value(
-                sanitized_tree,
-                automation_id=loc.get("automation_id"),  # type: ignore[arg-type]
-                control_name=loc.get("control_name") or loc.get("control_key"),  # type: ignore[arg-type]
-            )
-            if ctrl_val is not None:
-                state["control_value"] = ctrl_val
+            cs = loc.get("control_selector") if isinstance(loc.get("control_selector"), Mapping) else {}
+            auto_id = loc.get("automation_id") or cs.get("automation_id")
+            ctrl_name = loc.get("control_name") or loc.get("control_key") or cs.get("name")
+            ctrl_type = cs.get("control_type")
+            if auto_id or ctrl_name or ctrl_type:
+                matched_node = _find_unique_control_node(
+                    sanitized_tree,
+                    automation_id=str(auto_id) if auto_id else None,
+                    control_name=str(ctrl_name) if ctrl_name else None,
+                    control_type=str(ctrl_type) if ctrl_type else None,
+                )
+                state["control_exists"] = matched_node is not None
+                if matched_node is not None:
+                    if matched_node.get("text") is not None:
+                        state["control_value"] = str(matched_node["text"])
+                    for k in ("toggle_state", "is_selected", "expand_collapse_state", "v_scroll_pct", "h_scroll_pct"):
+                        if k in matched_node:
+                            state[k] = matched_node[k]
+            else:
+                ctrl_val = _find_control_value(
+                    sanitized_tree,
+                    automation_id=None,
+                    control_name=None,
+                )
+                if ctrl_val is not None:
+                    state["control_value"] = ctrl_val
 
         evidence_refs: tuple[EvidenceRef, ...] = ()
         if completeness != ObservationCompleteness.UNAVAILABLE:
