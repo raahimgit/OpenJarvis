@@ -70,6 +70,21 @@ namespace JarvisWinObserver
         [DataMember(Name = "text")]
         public string Text { get; set; }
 
+        [DataMember(Name = "toggle_state", EmitDefaultValue = false)]
+        public string ToggleState { get; set; }
+
+        [DataMember(Name = "is_selected", EmitDefaultValue = false)]
+        public bool? IsSelected { get; set; }
+
+        [DataMember(Name = "expand_collapse_state", EmitDefaultValue = false)]
+        public string ExpandCollapseState { get; set; }
+
+        [DataMember(Name = "v_scroll_pct", EmitDefaultValue = false)]
+        public double? VerticalScrollPercent { get; set; }
+
+        [DataMember(Name = "h_scroll_pct", EmitDefaultValue = false)]
+        public double? HorizontalScrollPercent { get; set; }
+
         [DataMember(Name = "redacted")]
         public bool Redacted { get; set; }
 
@@ -429,6 +444,83 @@ namespace JarvisWinObserver
             }
 
             string text = null;
+            string toggleState = null;
+            bool? isSelected = null;
+            string expandCollapseState = null;
+            double? verticalScrollPercent = null;
+            double? horizontalScrollPercent = null;
+            try
+            {
+                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out var toggleObj) &&
+                    toggleObj is TogglePattern togglePattern)
+                {
+                    toggleState = togglePattern.Current.ToggleState.ToString().ToLowerInvariant();
+                }
+            }
+            catch (Exception)
+            {
+                response.Completeness = "partial";
+                if (!response.PartialReasons.Contains("toggle_pattern_query_failed"))
+                    response.PartialReasons.Add("toggle_pattern_query_failed");
+            }
+            try
+            {
+                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selectionObj) &&
+                    selectionObj is SelectionItemPattern selectionPattern)
+                    isSelected = selectionPattern.Current.IsSelected;
+            }
+            catch (Exception)
+            {
+                response.Completeness = "partial";
+                if (!response.PartialReasons.Contains("selection_pattern_query_failed"))
+                    response.PartialReasons.Add("selection_pattern_query_failed");
+            }
+            try
+            {
+                if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expandObj) &&
+                    expandObj is ExpandCollapsePattern expandPattern)
+                {
+                    var currentState = expandPattern.Current.ExpandCollapseState;
+                    switch (currentState)
+                    {
+                        case System.Windows.Automation.ExpandCollapseState.Collapsed:
+                            expandCollapseState = "collapsed";
+                            break;
+                        case System.Windows.Automation.ExpandCollapseState.Expanded:
+                            expandCollapseState = "expanded";
+                            break;
+                        case System.Windows.Automation.ExpandCollapseState.PartiallyExpanded:
+                            expandCollapseState = "partially_expanded";
+                            break;
+                        case System.Windows.Automation.ExpandCollapseState.LeafNode:
+                            expandCollapseState = "leaf_node";
+                            break;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                response.Completeness = "partial";
+                if (!response.PartialReasons.Contains("expand_collapse_pattern_query_failed"))
+                    response.PartialReasons.Add("expand_collapse_pattern_query_failed");
+            }
+            try
+            {
+                if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out var scrollObj) &&
+                    scrollObj is ScrollPattern scrollPattern)
+                {
+                    var current = scrollPattern.Current;
+                    verticalScrollPercent = current.VerticalScrollPercent;
+                    horizontalScrollPercent = current.HorizontalScrollPercent;
+                }
+            }
+            catch (Exception)
+            {
+                response.Completeness = "partial";
+                if (!response.PartialReasons.Contains("scroll_pattern_query_failed"))
+                    response.PartialReasons.Add("scroll_pattern_query_failed");
+            }
+
             bool redacted = false;
             if (sensitive)
             {
@@ -451,6 +543,11 @@ namespace JarvisWinObserver
                 IsPassword = isPassword,
                 Patterns = patterns,
                 Text = text,
+                ToggleState = toggleState,
+                IsSelected = isSelected,
+                ExpandCollapseState = expandCollapseState,
+                VerticalScrollPercent = verticalScrollPercent,
+                HorizontalScrollPercent = horizontalScrollPercent,
                 Redacted = redacted,
                 Children = new List<UiNode>()
             };

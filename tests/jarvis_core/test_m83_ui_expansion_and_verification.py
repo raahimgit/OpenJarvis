@@ -18,7 +18,7 @@ if str(SRC_ROOT) not in sys.path:
 from jarvis_core.adapters.fake import InMemoryEvidenceStore
 from jarvis_core.adapters.windows_observer import WindowsObserverAdapter
 from jarvis_core.contracts.action import ActionRecord, ExpectedEffect, IdempotencyClass
-from jarvis_core.contracts.common import RiskClass, utc_now_iso
+from jarvis_core.contracts.common import FailureCategory, RiskClass, utc_now_iso
 from jarvis_core.contracts.observation import (
     ObservationCompleteness,
     ObservationMethod,
@@ -183,6 +183,23 @@ Add-Type -AssemblyName PresentationFramework
   <StackPanel Margin="10">
     <TextBox AutomationProperties.AutomationId="M83Input" Height="28"/>
     <CheckBox AutomationProperties.AutomationId="M83Check" Content="Enable" Margin="0,8,0,0"/>
+    <ListBox Height="45" SelectedIndex="0">
+      <ListBoxItem AutomationProperties.AutomationId="M83Selected">Selected</ListBoxItem>
+      <ListBoxItem AutomationProperties.AutomationId="M83Unselected">Unselected</ListBoxItem>
+    </ListBox>
+    <TreeView Height="45">
+      <TreeViewItem AutomationProperties.AutomationId="M83Expanded" Header="Branch" IsExpanded="True">
+        <TreeViewItem Header="Child"/>
+      </TreeViewItem>
+    </TreeView>
+    <ScrollViewer AutomationProperties.AutomationId="M83Scroll" Height="45" VerticalScrollBarVisibility="Visible">
+      <StackPanel>
+        <TextBlock Text="Row 1"/><TextBlock Text="Row 2"/><TextBlock Text="Row 3"/>
+        <TextBlock Text="Row 4"/><TextBlock Text="Row 5"/><TextBlock Text="Row 6"/>
+      </StackPanel>
+    </ScrollViewer>
+    <TextBox AutomationProperties.AutomationId="M83Ambiguous"/>
+    <TextBox AutomationProperties.AutomationId="M83Ambiguous"/>
   </StackPanel>
 </Window>
 "@
@@ -219,7 +236,7 @@ $null = $win.ShowDialog()
                         window_selector=WindowSelector(hwnd=hwnd, process_id=proc.pid),
                         control_selector=ControlSelector(automation_id="M83Input"),
                         payload=ValueSetPayload(value="M83Verified"),
-                        risk_class=RiskClass.MEDIUM,
+                        risk_class=RiskClass.HIGH,
                     )
                 )
                 self.assertTrue(r_val.worker_reported_success, msg=f"fail={r_val.failure}")
@@ -230,28 +247,162 @@ $null = $win.ShowDialog()
                         window_selector=WindowSelector(hwnd=hwnd, process_id=proc.pid),
                         control_selector=ControlSelector(automation_id="M83Check"),
                         payload=ToggleSetPayload(target_state=ToggleState.ON),
-                        risk_class=RiskClass.MEDIUM,
+                        risk_class=RiskClass.HIGH,
                     )
                 )
                 self.assertTrue(r_tog.worker_reported_success, msg=f"fail={r_tog.failure}")
 
-                # Independent observation verifies the entered text
-                act = ActionRecord(
-                    action_id="a-m83-obs",
-                    task_id="t-m83-obs",
-                    sequence_index=0,
-                    operation="ui.value_set",
-                    target=TargetIdentity(
-                        target_id="tgt-m83-input",
-                        adapter_namespace="windows.ui",
-                        strategy=LocatorStrategy.WINDOW_IDENTITY,
-                        semantic_locator={"hwnd": hwnd, "process_id": proc.pid, "automation_id": "M83Input"},
+                def observe_control(automation_id: str, action_id: str) -> ObservationRecord:
+                    act = ActionRecord(
+                        action_id=action_id,
+                        task_id="t-m83-obs",
+                        sequence_index=0,
+                        operation="ui.value_set",
+                        target=TargetIdentity(
+                            target_id=f"tgt-{automation_id}",
+                            adapter_namespace="windows.ui",
+                            strategy=LocatorStrategy.WINDOW_IDENTITY,
+                            semantic_locator={
+                                "hwnd": hwnd,
+                                "process_id": proc.pid,
+                                "automation_id": automation_id,
+                            },
+                        ),
+                        risk_class=RiskClass.HIGH,
+                    )
+                    return obs.observe(
+                        task_id="t-m83-obs",
+                        action=act,
+                        attempt_id=f"att-{action_id}",
+                        trace_id="tr-m83",
+                    )
+
+                def verify_observation(
+                    observed: ObservationRecord,
+                    *,
+                    predicate_id: str,
+                    parameters: dict,
+                    action_id: str,
+                ) -> VerificationOutcome:
+                    verification = TrustedPredicateRegistry().evaluate_effects(
+                        verification_id=f"ver-{action_id}",
+                        attempt_id=observed.attempt_id,
+                        action_id=action_id,
+                        task_id=observed.task_id,
+                        adapter_id="windows.uia.interactor:1.0",
+                        expected_effects=(
+                            ExpectedEffect(
+                                effect_id=f"eff-{action_id}",
+                                predicate_id=predicate_id,
+                                predicate_version="1.0",
+                                target_id=observed.target_id,
+                                parameters=parameters,
+                            ),
+                        ),
+                        observations=(observed,),
+                        evidence_store=obs._evidence_store,
+                        trace_id=observed.trace_id,
+                    )
+                    return verification.outcome
+
+                observed_value = observe_control("M83Input", "a-m83-value")
+                self.assertTrue(observed_value.structured_state.get("control_exists"))
+                self.assertEqual(observed_value.structured_state.get("control_value"), "M83Verified")
+                self.assertEqual(
+                    verify_observation(
+                        observed_value,
+                        predicate_id="ui.control_exists",
+                        parameters={"expected": True},
+                        action_id="a-m83-exists",
                     ),
-                    risk_class=RiskClass.MEDIUM,
+                    VerificationOutcome.VERIFIED,
                 )
-                observed = obs.observe(task_id="t-m83-obs", action=act, attempt_id="att-1", trace_id="tr-1")
-                self.assertTrue(observed.structured_state.get("control_exists"))
-                self.assertEqual(observed.structured_state.get("control_value"), "M83Verified")
+                self.assertEqual(
+                    verify_observation(
+                        observed_value,
+                        predicate_id="ui.control_value_equals",
+                        parameters={"expected_value": "M83Verified"},
+                        action_id="a-m83-value",
+                    ),
+                    VerificationOutcome.VERIFIED,
+                )
+
+                observed_toggle = observe_control("M83Check", "a-m83-toggle")
+                self.assertTrue(observed_toggle.structured_state.get("control_exists"))
+                self.assertEqual(observed_toggle.structured_state.get("toggle_state"), "on")
+                self.assertEqual(
+                    verify_observation(
+                        observed_toggle,
+                        predicate_id="ui.control_toggle_state",
+                        parameters={"expected_state": "on"},
+                        action_id="a-m83-toggle",
+                    ),
+                    VerificationOutcome.VERIFIED,
+                )
+
+                native_predicate_cases = (
+                    ("M83Selected", "ui.control_selected", {"expected": True}, "is_selected", True),
+                    (
+                        "M83Expanded",
+                        "ui.control_expand_state",
+                        {"expected_state": "expanded"},
+                        "expand_collapse_state",
+                        "expanded",
+                    ),
+                    (
+                        "M83Scroll",
+                        "ui.control_scroll_position",
+                        {"axis": "vertical", "expected_pct": 0.0},
+                        "v_scroll_pct",
+                        0.0,
+                    ),
+                )
+                for index, (automation_id, predicate_id, params, state_key, expected_state) in enumerate(
+                    native_predicate_cases
+                ):
+                    with self.subTest(native_predicate=predicate_id):
+                        actual_observation = observe_control(automation_id, f"a-native-{index}")
+                        self.assertTrue(actual_observation.structured_state.get("control_exists"))
+                        self.assertEqual(actual_observation.structured_state.get(state_key), expected_state)
+                        self.assertEqual(
+                            verify_observation(
+                                actual_observation,
+                                predicate_id=predicate_id,
+                                parameters=params,
+                                action_id=f"a-native-{index}",
+                            ),
+                            VerificationOutcome.VERIFIED,
+                        )
+
+                for automation_id, failure_category in (
+                    ("M83Missing", FailureCategory.TARGET_NOT_FOUND),
+                    ("M83Ambiguous", FailureCategory.TARGET_AMBIGUOUS),
+                ):
+                    with self.subTest(selector=automation_id):
+                        failed_resolution = interactor.execute_interaction(
+                            UIInteractionRequest(
+                                op=UIInteractionOp.VALUE_SET,
+                                window_selector=WindowSelector(hwnd=hwnd, process_id=proc.pid),
+                                control_selector=ControlSelector(automation_id=automation_id),
+                                payload=ValueSetPayload(value="must-not-be-set"),
+                                risk_class=RiskClass.HIGH,
+                            )
+                        )
+                        self.assertFalse(failed_resolution.worker_reported_success)
+                        self.assertIsNotNone(failed_resolution.failure)
+                        self.assertEqual(failed_resolution.failure.category, failure_category)
+
+                        observed_invalid = observe_control(automation_id, f"a-{automation_id}")
+                        self.assertFalse(observed_invalid.structured_state.get("control_exists"))
+                        self.assertEqual(
+                            verify_observation(
+                                observed_invalid,
+                                predicate_id="ui.control_exists",
+                                parameters={"expected": True},
+                                action_id=f"a-{automation_id}",
+                            ),
+                            VerificationOutcome.FAILED,
+                        )
             finally:
                 if proc.poll() is None:
                     proc.terminate()

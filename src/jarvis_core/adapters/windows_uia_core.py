@@ -47,8 +47,10 @@ UIA_TOGGLE_PATTERN_ID = 10015
 
 KNOWN_PATTERNS: Tuple[Tuple[int, str], ...] = (
     (UIA_WINDOW_PATTERN_ID, "WindowPattern"),
-    (UIA_TEXT_PATTERN_ID, "TextPattern"),
+    # Prefer ValuePattern for editable controls; TextPattern may expose a
+    # document-range representation with provider-specific cursor artifacts.
     (UIA_VALUE_PATTERN_ID, "ValuePattern"),
+    (UIA_TEXT_PATTERN_ID, "TextPattern"),
     (UIA_INVOKE_PATTERN_ID, "InvokePattern"),
     (UIA_SELECTION_PATTERN_ID, "SelectionPattern"),
     (UIA_SELECTION_ITEM_PATTERN_ID, "SelectionItemPattern"),
@@ -413,6 +415,113 @@ class WindowsUiaCore:
                     com_release(pat_ptr.value, vtable_caller=self._vtable_call)
         return patterns, text_val
 
+    def read_toggle_state(self, elem_ptr: int) -> Optional[str]:
+        """Read CurrentToggleState without invoking TogglePattern.Toggle()."""
+        pattern_ptr = ctypes.c_void_p()
+        hr_pattern = int(
+            self._vtable_call(
+                elem_ptr,
+                16,  # IUIAutomationElement::GetCurrentPattern
+                ctypes.c_int32,
+                (ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)),
+                UIA_TOGGLE_PATTERN_ID,
+                ctypes.byref(pattern_ptr),
+            )
+        )
+        if hr_pattern < 0 or not pattern_ptr.value:
+            return None
+        try:
+            state = ctypes.c_int32(0)
+            hr_state = int(
+                self._vtable_call(
+                    int(pattern_ptr.value),
+                    4,  # IUIAutomationTogglePattern::get_CurrentToggleState
+                    ctypes.c_int32,
+                    (ctypes.POINTER(ctypes.c_int32),),
+                    ctypes.byref(state),
+                )
+            )
+            return {0: "off", 1: "on", 2: "indeterminate"}.get(int(state.value)) if hr_state >= 0 else None
+        finally:
+            com_release(pattern_ptr.value, vtable_caller=self._vtable_call)
+
+    def _get_current_pattern(self, elem_ptr: int, pattern_id: int) -> Optional[int]:
+        pattern_ptr = ctypes.c_void_p()
+        hr = int(
+            self._vtable_call(
+                elem_ptr,
+                16,
+                ctypes.c_int32,
+                (ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)),
+                pattern_id,
+                ctypes.byref(pattern_ptr),
+            )
+        )
+        return int(pattern_ptr.value) if hr >= 0 and pattern_ptr.value else None
+
+    def read_selection_state(self, elem_ptr: int) -> Optional[bool]:
+        pattern_ptr = self._get_current_pattern(elem_ptr, UIA_SELECTION_ITEM_PATTERN_ID)
+        if pattern_ptr is None:
+            return None
+        try:
+            value = ctypes.c_int32(0)
+            hr = int(
+                self._vtable_call(
+                    pattern_ptr,
+                    6,  # IUIAutomationSelectionItemPattern::get_CurrentIsSelected
+                    ctypes.c_int32,
+                    (ctypes.POINTER(ctypes.c_int32),),
+                    ctypes.byref(value),
+                )
+            )
+            return bool(value.value) if hr >= 0 else None
+        finally:
+            com_release(pattern_ptr, vtable_caller=self._vtable_call)
+
+    def read_expand_collapse_state(self, elem_ptr: int) -> Optional[str]:
+        pattern_ptr = self._get_current_pattern(elem_ptr, UIA_EXPAND_COLLAPSE_PATTERN_ID)
+        if pattern_ptr is None:
+            return None
+        try:
+            value = ctypes.c_int32(0)
+            hr = int(
+                self._vtable_call(
+                    pattern_ptr,
+                    5,  # IUIAutomationExpandCollapsePattern::get_CurrentState
+                    ctypes.c_int32,
+                    (ctypes.POINTER(ctypes.c_int32),),
+                    ctypes.byref(value),
+                )
+            )
+            return {0: "collapsed", 1: "expanded", 2: "partially_expanded", 3: "leaf_node"}.get(
+                int(value.value)
+            ) if hr >= 0 else None
+        finally:
+            com_release(pattern_ptr, vtable_caller=self._vtable_call)
+
+    def read_scroll_percentages(self, elem_ptr: int) -> Dict[str, float]:
+        pattern_ptr = self._get_current_pattern(elem_ptr, UIA_SCROLL_PATTERN_ID)
+        if pattern_ptr is None:
+            return {}
+        values: Dict[str, float] = {}
+        try:
+            for slot, name in ((5, "h_scroll_pct"), (6, "v_scroll_pct")):
+                value = ctypes.c_double(0.0)
+                hr = int(
+                    self._vtable_call(
+                        pattern_ptr,
+                        slot,
+                        ctypes.c_int32,
+                        (ctypes.POINTER(ctypes.c_double),),
+                        ctypes.byref(value),
+                    )
+                )
+                if hr >= 0:
+                    values[name] = round(float(value.value), 3)
+        finally:
+            com_release(pattern_ptr, vtable_caller=self._vtable_call)
+        return values
+
     def enum_win32_windows(self, *, deadline: float) -> Tuple[List[WindowMeta], List[str]]:
         windows: List[WindowMeta] = []
         partial_reasons: List[str] = []
@@ -490,6 +599,7 @@ class WindowsUiaCore:
         )
         is_pw = bool(self.read_bool_prop(elem_ptr, 35) or False)
         patterns, text_val = self.read_patterns_and_text(elem_ptr, is_password=is_pw)
+        toggle_state = self.read_toggle_state(elem_ptr)
         if is_pw and text_val is not None:
             text_val = "[REDACTED]"
 
@@ -505,9 +615,20 @@ class WindowsUiaCore:
             "is_password": is_pw,
             "patterns": patterns,
             "text": text_val,
+            "toggle_state": toggle_state,
             "redacted": is_pw,
             "children": [],
         }
+        if "SelectionItemPattern" in patterns:
+            selected = self.read_selection_state(elem_ptr)
+            if selected is not None:
+                node["is_selected"] = selected
+        if "ExpandCollapsePattern" in patterns:
+            expand_state = self.read_expand_collapse_state(elem_ptr)
+            if expand_state is not None:
+                node["expand_collapse_state"] = expand_state
+        if "ScrollPattern" in patterns:
+            node.update(self.read_scroll_percentages(elem_ptr))
 
         if depth >= max_depth:
             return node
