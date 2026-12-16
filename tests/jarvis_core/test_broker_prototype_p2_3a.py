@@ -30,6 +30,19 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+
+def _foreground_snapshot() -> dict[str, object]:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+    hwnd = user32.GetForegroundWindow()
+    pid = ctypes.c_uint32(0)
+    if hwnd:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return {"hwnd": hex(int(hwnd)) if hwnd else None, "pid": int(pid.value) if hwnd else None}
+
 from jarvis_core.adapters.fake import InMemoryEvidenceStore
 from jarvis_core.adapters.windows_observer import WindowsObserverAdapter
 from jarvis_core.workers.process_supervisor import get_default_process_supervisor
@@ -2160,14 +2173,53 @@ $null = $win.ShowDialog()
                     self.assertEqual(rc, 0, msg=f"op={op} err={err.decode('utf-8', errors='replace')}")
                     return json.loads(out.decode("utf-8").strip())
 
-                def _assert_ui_ok(op: str, hwnd: str, pid: int, args: dict, wid: str) -> None:
+                activation_skip: dict[str, str] = {}
+
+                def _assert_ui_ok(op: str, hwnd: str, pid: int, args: dict, wid: str) -> bool:
+                    foreground_before = _foreground_snapshot() if op == "ui.window_activate" else None
+                    started = time.monotonic()
                     resp = _run_ui(op, hwnd, pid, args, wid)
                     if resp.get("adapter_reported_success"):
-                        return
+                        return True
+                    failure = resp.get("failure") or {}
+                    if (
+                        op == "ui.window_activate"
+                        and failure.get("code") == "window_activate:foreground_activation_denied"
+                        and "SetForegroundWindow returned FALSE" in str(failure.get("message", ""))
+                    ):
+                        user32 = ctypes.WinDLL("user32", use_last_error=True)
+                        user32.IsWindow.argtypes = [ctypes.c_void_p]
+                        user32.IsWindow.restype = ctypes.c_int32
+                        user32.GetWindowThreadProcessId.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_uint32),
+                        ]
+                        user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+                        target_pid = ctypes.c_uint32(0)
+                        target_is_window = bool(user32.IsWindow(ctypes.c_void_p(int(hwnd, 0))))
+                        if target_is_window:
+                            user32.GetWindowThreadProcessId(
+                                ctypes.c_void_p(int(hwnd, 0)), ctypes.byref(target_pid)
+                            )
+                        self.assertTrue(target_is_window, msg=f"Activation target HWND vanished: {hwnd}")
+                        self.assertEqual(int(target_pid.value), pid, msg=f"Activation target PID changed: {hwnd}")
+                        foreground_after = _foreground_snapshot()
+                        elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+                        activation_skip["reason"] = (
+                            "Windows denied SetForegroundWindow for a still-valid target; "
+                            "activation was not reported as successful. "
+                            f"diagnostics={{'target_hwnd': {hwnd!r}, 'target_pid': {pid}, "
+                            f"'foreground_before': {foreground_before!r}, "
+                            f"'foreground_after': {foreground_after!r}, 'api_return': 0, "
+                            f"'target_foreground_after': "
+                            f"{foreground_after['hwnd'] == hex(int(hwnd, 0)) and foreground_after['pid'] == pid}, "
+                            f"'worker_duration_ms': {resp.get('duration_ms')!r}, "
+                            f"'parent_elapsed_ms': {elapsed_ms}, 'retry_after_api_false': False}}"
+                        )
+                        return False
                     diag: dict = {}
                     try:
-                        fg_val = obs._core.user32.GetForegroundWindow()
-                        diag["observer_fg_hwnd"] = hex(int(fg_val)) if fg_val else None
+                        diag["foreground"] = _foreground_snapshot()
                         wins_snap = obs.enumerate_windows(timeout_ms=1500).get("windows") or []
                         diag["matching_windows"] = [
                             w
@@ -2180,14 +2232,16 @@ $null = $win.ShowDialog()
                         f"UI op failed: wid={wid} op={op} target_hwnd={hwnd} target_pid={pid} "
                         f"resp={json.dumps(resp, default=str)} diag={json.dumps(diag, default=str)}"
                     )
+                    return False
 
-                _assert_ui_ok(
+                if not _assert_ui_ok(
                     "ui.window_activate",
                     wpf_hwnd,
                     wpf_proc.pid,
                     {"window_selector": {"hwnd": wpf_hwnd, "process_id": wpf_proc.pid}, "payload": {}},
                     "w-wpf-act",
-                )
+                ):
+                    self.skipTest(activation_skip["reason"])
                 _assert_ui_ok(
                     "ui.value_set",
                     wpf_hwnd,
@@ -2212,13 +2266,14 @@ $null = $win.ShowDialog()
                     },
                     "w-wpf-kb",
                 )
-                _assert_ui_ok(
+                if not _assert_ui_ok(
                     "ui.window_activate",
                     np_hwnd,
                     np_pid,
                     {"window_selector": {"hwnd": np_hwnd, "process_id": np_pid}, "payload": {}},
                     "w-np-act",
-                )
+                ):
+                    self.skipTest(activation_skip["reason"])
                 _assert_ui_ok(
                     "ui.keyboard_fallback",
                     np_hwnd,

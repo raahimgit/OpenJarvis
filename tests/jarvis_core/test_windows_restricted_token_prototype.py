@@ -17,6 +17,19 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+
+def _foreground_snapshot() -> dict[str, object]:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+    hwnd = user32.GetForegroundWindow()
+    pid = ctypes.c_uint32(0)
+    if hwnd:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return {"hwnd": hex(int(hwnd)) if hwnd else None, "pid": int(pid.value) if hwnd else None}
+
 from jarvis_core.adapters.fake import InMemoryEvidenceStore
 from jarvis_core.adapters.windows_observer import WindowsObserverAdapter
 from jarvis_core.workers.protocol import IPC_PROTOCOL_VERSION, WorkerExecuteRequest
@@ -258,12 +271,51 @@ $null = $win.ShowDialog()
                     self.assertEqual(rc, 0, msg=f"op={op} err={err.decode('utf-8', errors='replace')}")
                     return json.loads(out.decode("utf-8").strip())
 
+                foreground_before = _foreground_snapshot()
+                activation_started = time.monotonic()
                 r_act = _run_ui(
                     "ui.window_activate",
                     {"window_selector": {"hwnd": target_hwnd, "process_id": proc.pid}, "payload": {}},
                     "w-act",
                 )
-                self.assertTrue(r_act["adapter_reported_success"], msg=r_act)
+                activation_elapsed_ms = max(
+                    0, int((time.monotonic() - activation_started) * 1000)
+                )
+                foreground_after = _foreground_snapshot()
+                if not r_act["adapter_reported_success"]:
+                    failure = r_act.get("failure") or {}
+                    self.assertEqual(
+                        failure.get("code"), "window_activate:foreground_activation_denied", msg=r_act
+                    )
+                    self.assertIn(
+                        "SetForegroundWindow returned FALSE",
+                        str(failure.get("message", "")),
+                        msg=r_act,
+                    )
+                    user32 = ctypes.WinDLL("user32", use_last_error=True)
+                    user32.IsWindow.argtypes = [ctypes.c_void_p]
+                    user32.IsWindow.restype = ctypes.c_int32
+                    user32.GetWindowThreadProcessId.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_uint32),
+                    ]
+                    user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+                    target_hwnd_int = ctypes.c_void_p(int(target_hwnd, 0))
+                    self.assertTrue(user32.IsWindow(target_hwnd_int), msg=r_act)
+                    target_pid = ctypes.c_uint32(0)
+                    user32.GetWindowThreadProcessId(target_hwnd_int, ctypes.byref(target_pid))
+                    self.assertEqual(int(target_pid.value), proc.pid, msg=r_act)
+                    self.skipTest(
+                        "Windows denied SetForegroundWindow for a still-valid restricted-worker target; "
+                        "activation was not reported as successful. "
+                        f"diagnostics={{'target_hwnd': {target_hwnd!r}, 'target_pid': {proc.pid}, "
+                        f"'foreground_before': {foreground_before!r}, "
+                        f"'foreground_after': {foreground_after!r}, 'api_return': 0, "
+                        f"'target_foreground_after': "
+                        f"{foreground_after['hwnd'] == hex(int(target_hwnd, 0)) and foreground_after['pid'] == proc.pid}, "
+                        f"'worker_duration_ms': {r_act.get('duration_ms')!r}, "
+                        f"'parent_elapsed_ms': {activation_elapsed_ms}, 'retry_after_api_false': False}}"
+                    )
 
                 r_val = _run_ui(
                     "ui.value_set",
