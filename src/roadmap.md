@@ -633,3 +633,27 @@ The separate Linux `tests/server/test_auth_middleware.py` command did not comple
 The Tauri build/test and Python suites validate compilation, route/service lifecycle behavior, and mocked coordinator execution. **The actual interactive Tauri tray approval followed by the real supervised Windows worker and independent native observer has not been exercised.** M8.4 remains IN PROGRESS; do not claim end-to-end native acceptance or close the milestone until gate 6 and its denial/replay/expiry/mismatch/restart scenarios pass in a live desktop session.
 
 Until every gate passes, state only the verified layer and environment. Mocked tests do not establish Windows UIA, Tauri dialog, worker, or observer end-to-end support. No new operations or registry entries are in scope.
+
+## M8.5 Live Windows desktop acceptance — 2026-12-17
+
+**Status: BLOCKED; live acceptance incomplete.** This checkpoint records one real Windows desktop startup and proposal attempt. It does not close M8.4 or M8.5.
+
+### Demonstrated on native Windows
+
+- The current Tauri frontend built successfully with the Windows `npm run build:tauri` path, and the Rust desktop binary built successfully using the Windows MSVC toolchain.
+- The binary launched in the interactive Windows session. Running the backend from the WSL UNC checkout failed because its Windows `psutil` native extension could not load from the UNC-hosted virtual environment. A temporary NTFS mirror of the current source was then used; the original checkout was not modified by that workaround.
+- First-run `uv sync` in the NTFS mirror compiled the actual `openjarvis_rust` extension. The actual FastAPI server then started; `GET /health` returned HTTP 200 with `{"status":"ok"}`.
+- A real Notepad window was launched and its actual title/process identity was inspected using Windows UI Automation. Submitting that title through the Tauri `Jarvis Core desktop tasks` panel created a persisted `jarvis-jcs-sha256-v2` task. The backend returned its task, target, arguments, expected-effects, action, and task digest envelopes. The V2 pending route reported the proposal as eligible.
+- The real Tauri tray command opened the native V2 task-selection dialog and displayed the proposed operation, exact selector, expected foreground effect, and task digest.
+
+### Not demonstrated / current blocker
+
+- The first tray review was opened before the proposal existed and displayed “There are no eligible pending JCS V2 tasks.” The later proposal was present in the backend pending list, but the stale modal remained stacked over the task-selection dialog. The native dialog was not safely advanced to obtain a fresh trusted target resolution, challenge, approval decision, or execution result in this session. This is an acceptance-harness sequencing issue observed during this attempt; it is not evidence that the application’s challenge flow is defective.
+- Consequently, no real target identity was shown in an approval challenge; no native approval or denial was recorded; no supervised worker mutation or independent observer verification occurred; and no verified terminal result was displayed.
+- Replay rejection, challenge expiry, identity mismatch, worker interruption, restart recovery, and persisted attempt-state behavior were not exercised live.
+- No automated suites were rerun in this checkpoint. Prior Windows/Linux/Tauri suite results remain the M8.4 baseline above and are not new M8.5 evidence.
+- Further Windows PowerShell inspection was blocked by the command approval service’s usage limit (review failure, not a safety rejection). Do not bypass that gate. The current Windows app/server process and temporary mirror may still be running and need to be cleanly stopped before another live run.
+
+### Exact next milestone action
+
+Resume M8.5 in an interactive Windows session with the local NTFS source mirror and a clean app launch. Submit the Notepad proposal first, confirm it appears in `/v2/desktop/tasks/pending`, and only then open the tray review command. Verify the trusted resolver identity and backend-signed challenge in the native approval dialog before approving. Continue through the supervised worker, independently sourced foreground observation, verification, and displayed persisted result. Run denial, replay, expiry, target mismatch, interruption/restart scenarios where the live interfaces permit, then run Windows Core, coordinator, service, server, and relevant Tauri tests sequentially. Record exact outputs and cleanup the temporary processes/mirror. Keep M8.5 BLOCKED until the complete live success path and required security/recovery results have evidence.
