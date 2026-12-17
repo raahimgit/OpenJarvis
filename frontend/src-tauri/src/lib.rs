@@ -2478,6 +2478,51 @@ struct NativeApprovalProof {
     signature: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeV2ApprovalBundle {
+    protocol: String,
+    digest_scheme: String,
+    task_id: String,
+    action_id: String,
+    principal_id: String,
+    challenge_id: String,
+    proposal_id: String,
+    nonce: String,
+    created_at_utc: String,
+    expires_at_utc: String,
+    task_digest: serde_json::Value,
+    action_digest: serde_json::Value,
+    approval_binding_digest: serde_json::Value,
+    target_identity: serde_json::Value,
+    plan: serde_json::Value,
+}
+
+fn valid_v2_envelope(value: &serde_json::Value, domain: &str) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.len() == 3
+        && object
+            .get("digest_scheme")
+            .and_then(serde_json::Value::as_str)
+            == Some("jarvis-jcs-sha256-v2")
+        && object
+            .get("digest_domain")
+            .and_then(serde_json::Value::as_str)
+            == Some(domain)
+        && object
+            .get("digest")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|digest| {
+                digest.len() == 71
+                    && digest.starts_with("sha256:")
+                    && digest[7..]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+}
+
 fn native_review_intent(
     session: &ApprovalSession,
     task_id: &str,
@@ -2931,6 +2976,291 @@ async fn review_pending_desktop_task(
     .json(&proof)
     .send()
     .await;
+}
+
+/// V2 approval stays in the private tray handler so webview code cannot mint
+/// the native session proof. The backend independently validates the proof,
+/// challenge and DPAPI-backed decision HMAC before execution.
+async fn review_pending_v2_desktop_task(
+    app: tauri::AppHandle,
+    status: SharedStatus,
+    session: SharedApprovalSession,
+) {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+    let Some(session) = session.as_ref() else {
+        return;
+    };
+    if !status.lock().await.native_approval_ready {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let client = reqwest::Client::new();
+    let base = api_base();
+    let api_key = match configured_server_api_key() {
+        Ok(key) => key,
+        Err(_) => return,
+    };
+    let response = match apply_server_auth(
+        client.get(format!("{base}/v2/desktop/tasks/pending")),
+        api_key.as_deref(),
+    )
+    .send()
+    .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return,
+    };
+    let tasks: Vec<serde_json::Value> = match response.json().await {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if tasks.is_empty() {
+        let _ = window
+            .dialog()
+            .message("There are no eligible pending JCS V2 tasks.")
+            .title("OpenJarvis — V2 task review")
+            .kind(MessageDialogKind::Info)
+            .parent(&window)
+            .blocking_show_with_result();
+        return;
+    }
+    let Some(index) = choose_pending_task_index(&tasks, |index, entry| {
+        let Ok((_, _, message)) = pending_task_choice_text(entry, index, tasks.len()) else {
+            return NativeTaskChoice::Dismiss;
+        };
+        match window
+            .dialog()
+            .message(message)
+            .title("OpenJarvis — Select JCS V2 task")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                "Review exact plan".into(),
+                "Next task".into(),
+                "Stop review".into(),
+            ))
+            .parent(&window)
+            .blocking_show_with_result()
+        {
+            MessageDialogResult::Custom(label) if label == "Review exact plan" => {
+                NativeTaskChoice::Select
+            }
+            MessageDialogResult::Yes => NativeTaskChoice::Select,
+            MessageDialogResult::Custom(label) if label == "Next task" => NativeTaskChoice::Next,
+            MessageDialogResult::No => NativeTaskChoice::Next,
+            _ => NativeTaskChoice::Dismiss,
+        }
+    }) else {
+        return;
+    };
+    let (task_id, plan_digest, _) =
+        match pending_task_choice_text(&tasks[index], index, tasks.len()) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+    let intent = match native_review_intent(session, &task_id, &plan_digest) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let prompt_response = match apply_server_auth(
+        client.post(format!(
+            "{base}/v2/desktop/tasks/{task_id}/approval-challenge"
+        )),
+        api_key.as_deref(),
+    )
+    .json(&intent)
+    .send()
+    .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return,
+    };
+    let prompt: NativeApprovalPrompt = match prompt_response.json().await {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if !verify_approval_hmac_bytes(
+        &session.key,
+        prompt.signed_payload.as_bytes(),
+        &prompt.signature,
+    ) {
+        return;
+    }
+    let bundle: NativeV2ApprovalBundle = match serde_json::from_str(&prompt.signed_payload) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if bundle.protocol != "jarvis-tauri-v2-approval-v1"
+        || bundle.digest_scheme != "jarvis-jcs-sha256-v2"
+        || bundle.task_id != task_id
+        || bundle.principal_id
+            != match windows_process_principal_id() {
+                Ok(v) => v,
+                Err(_) => return,
+            }
+        || !valid_v2_envelope(&bundle.task_digest, "task")
+        || !valid_v2_envelope(&bundle.action_digest, "action")
+        || !valid_v2_envelope(&bundle.approval_binding_digest, "approval_binding")
+    {
+        return;
+    }
+    let id = &bundle.target_identity;
+    let required = [
+        "hwnd",
+        "process_id",
+        "process_created_at_utc",
+        "executable_name",
+        "class_name",
+    ];
+    if !id.is_object()
+        || required
+            .iter()
+            .any(|field| id.get(*field).is_none_or(|v| v.is_null()))
+        || id
+            .get("hwnd")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        || id
+            .get("process_id")
+            .and_then(serde_json::Value::as_u64)
+            .is_none_or(|pid| pid == 0 || pid > u32::MAX as u64)
+        || id
+            .get("process_created_at_utc")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        || id
+            .get("executable_name")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        || id
+            .get("class_name")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return;
+    }
+    let identity_text = match serde_json::to_string_pretty(id) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let plan_text = match serde_json::to_string_pretty(&bundle.plan) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let message = format!(
+        "Review the exact JCS V2 action. The target identity below came from the trusted native resolver.\n\nTask: {}\nAction: {}\nProposal: {}\nPrincipal: {}\nChallenge: {}\nCreated (UTC): {}\nExpires (UTC): {}\nTask digest: {}\nAction digest: {}\nApproval binding: {}\n\nAuthorized target identity:\n{}\n\nRequested operation and effects:\n{}",
+        bundle.task_id, bundle.action_id, bundle.proposal_id, bundle.principal_id, bundle.challenge_id,
+        bundle.created_at_utc, bundle.expires_at_utc,
+        bundle.task_digest, bundle.action_digest, bundle.approval_binding_digest, identity_text, plan_text,
+    );
+    if message.len() > 64_000 {
+        return;
+    }
+    let selected = window
+        .dialog()
+        .message(message)
+        .title("OpenJarvis — Review JCS V2 action")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            "Approve and execute".into(),
+            "Deny".into(),
+            "Cancel".into(),
+        ))
+        .parent(&window)
+        .blocking_show_with_result();
+    let decision = match selected {
+        MessageDialogResult::Custom(label) if label == "Approve and execute" => "approve",
+        MessageDialogResult::Custom(label) if label == "Deny" => "deny",
+        MessageDialogResult::Yes => "approve",
+        MessageDialogResult::No => "deny",
+        _ => return,
+    };
+    let mut proof = serde_json::json!({
+        "protocol": "jarvis-tauri-v2-decision-v1", "digest_scheme": bundle.digest_scheme,
+        "task_id": bundle.task_id, "action_id": bundle.action_id, "principal_id": bundle.principal_id,
+        "challenge_id": bundle.challenge_id, "nonce": bundle.nonce, "expires_at_utc": bundle.expires_at_utc,
+        "task_digest": bundle.task_digest, "action_digest": bundle.action_digest,
+        "approval_binding_digest": bundle.approval_binding_digest, "decision": decision,
+    });
+    let signature = match approval_hmac(&session.key, &proof) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    proof["signature"] = serde_json::Value::String(signature);
+    let decision_response = match apply_server_auth(
+        client.post(format!(
+            "{base}/v2/desktop/tasks/{task_id}/approval-decision"
+        )),
+        api_key.as_deref(),
+    )
+    .json(&proof)
+    .send()
+    .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return,
+    };
+    if decision != "approve" {
+        let recorded: serde_json::Value = match decision_response.json().await {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let _ = window
+            .dialog()
+            .message(format!("Native denial recorded.\n\n{recorded:#}"))
+            .title("OpenJarvis — V2 action denied")
+            .kind(MessageDialogKind::Info)
+            .parent(&window)
+            .blocking_show_with_result();
+        return;
+    }
+    let action_id = bundle.action_id;
+    let execute_body = serde_json::json!({
+        "challenge_id": bundle.challenge_id,
+        "approval_binding_digest": bundle.approval_binding_digest,
+    });
+    let execute_response = match apply_server_auth(
+        client.post(format!(
+            "{base}/v2/desktop/tasks/{task_id}/actions/{action_id}/execute"
+        )),
+        api_key.as_deref(),
+    )
+    .json(&execute_body)
+    .send()
+    .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            let _ = window.dialog().message("Approval was recorded, but execution did not reach a verified terminal result. Review task status before retrying.")
+                .title("OpenJarvis — V2 execution status").kind(MessageDialogKind::Error).parent(&window).blocking_show_with_result();
+            return;
+        }
+    };
+    let result: serde_json::Value = match execute_response.json().await {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let state = result
+        .pointer("/task/state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let _ = window
+        .dialog()
+        .message(format!(
+            "V2 action terminal task state: {state}\n\n{result:#}"
+        ))
+        .title("OpenJarvis — V2 action result")
+        .kind(if state == "verified" {
+            MessageDialogKind::Info
+        } else {
+            MessageDialogKind::Warning
+        })
+        .parent(&window)
+        .blocking_show_with_result();
+    let _ = decision_response;
 }
 
 #[tauri::command]
@@ -4589,12 +4919,16 @@ pub fn run() {
             let review =
                 MenuItemBuilder::with_id("review_desktop_task", "Review pending desktop task")
                     .build(app)?;
+            let review_v2 =
+                MenuItemBuilder::with_id("review_v2_desktop_task", "Review pending JCS V2 task")
+                    .build(app)?;
             let quit = MenuItemBuilder::with_id("quit", "Quit OpenJarvis").build(app)?;
 
             let menu = MenuBuilder::new(app)
                 .item(&show)
                 .separator()
                 .item(&review)
+                .item(&review_v2)
                 .item(&health)
                 .separator()
                 .item(&quit)
@@ -4623,6 +4957,13 @@ pub fn run() {
                         }
                         "review_desktop_task" => {
                             tauri::async_runtime::spawn(review_pending_desktop_task(
+                                app.clone(),
+                                approval_status.clone(),
+                                approval_session.clone(),
+                            ));
+                        }
+                        "review_v2_desktop_task" => {
+                            tauri::async_runtime::spawn(review_pending_v2_desktop_task(
                                 app.clone(),
                                 approval_status.clone(),
                                 approval_session.clone(),
@@ -4736,15 +5077,33 @@ mod tests {
         project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
         server_api_key_from_config, should_persist_resolved_model, spawn_owned_child,
         stage_pending_inference_config_at, startup_installed_model, upsert_engine_host,
-        uv_sync_stderr_tail, valid_desktop_task_list, validate_jarvis_command_args,
-        verify_desktop_task_api, BackendManager, DesktopTaskRouteStatus, InferenceConfig,
-        InferenceCredentialStore, NativeTaskChoice, PendingInferenceRollback, SetupStatus,
-        SourceKind, DESKTOP_UV_SYNC_COMMAND, JARVIS_PORT, PENDING_INFERENCE_API_KEY,
+        uv_sync_stderr_tail, valid_desktop_task_list, valid_v2_envelope,
+        validate_jarvis_command_args, verify_desktop_task_api, BackendManager,
+        DesktopTaskRouteStatus, InferenceConfig, InferenceCredentialStore, NativeTaskChoice,
+        PendingInferenceRollback, SetupStatus, SourceKind, DESKTOP_UV_SYNC_COMMAND, JARVIS_PORT,
+        PENDING_INFERENCE_API_KEY,
     };
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
+
+    #[test]
+    fn v2_approval_envelopes_are_domain_and_scheme_bound() {
+        let valid = serde_json::json!({
+            "digest_scheme":"jarvis-jcs-sha256-v2",
+            "digest_domain":"task",
+            "digest":format!("sha256:{}", "a".repeat(64)),
+        });
+        assert!(valid_v2_envelope(&valid, "task"));
+        assert!(!valid_v2_envelope(&valid, "action"));
+        let mut malformed = valid.clone();
+        malformed["digest_scheme"] = serde_json::json!("jarvis-plan-sha256-v1");
+        assert!(!valid_v2_envelope(&malformed, "task"));
+        malformed = valid.clone();
+        malformed["unexpected"] = serde_json::json!(true);
+        assert!(!valid_v2_envelope(&malformed, "task"));
+    }
 
     #[test]
     fn desktop_task_list_accepts_legacy_single_action_digest_but_binds_new_digest() {

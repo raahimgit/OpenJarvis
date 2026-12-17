@@ -57,7 +57,7 @@ export function JarvisTaskPanel() {
       </form>
       {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
       <div className="mt-2 flex max-h-36 flex-col gap-2 overflow-auto">
-        {tasks.map(({ task, actions }) => (
+        {tasks.map(({ task, actions, attempts = [] }) => (
           <article key={task.task_id} className="rounded border border-border px-3 py-2 text-xs">
             <div className="flex flex-wrap justify-between gap-2">
               <strong>{task.goal_summary}</strong>
@@ -65,9 +65,14 @@ export function JarvisTaskPanel() {
             </div>
             {actions.map((action) => (
               <div key={action.action_id} className="mt-1 text-muted-foreground">
-                <p>{action.operation} · exact title “{String(action.target.semantic_locator.title_contains ?? '')}”</p>
+                <p>{action.operation} · {action.state ?? 'proposed'} · exact title “{String((action.target.semantic_locator.window_selector as Record<string, unknown> | undefined)?.title_exact ?? '')}”</p>
                 <p>Risk: {action.risk_class}; changes the foreground window. Expected effect: independent foreground verification.</p>
               </div>
+            ))}
+            {attempts.map((attempt) => (
+              <p key={attempt.attempt_id} className="mt-1 text-muted-foreground">
+                Attempt {attempt.attempt_id}: {attempt.state}{attempt.failure?.message ? ` · ${attempt.failure.message}` : ''}
+              </p>
             ))}
           </article>
         ))}

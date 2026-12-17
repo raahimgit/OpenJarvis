@@ -270,6 +270,61 @@ class TestM82CoordinatorV2Integration(unittest.TestCase):
                 v2_store.close()
                 store.close()
 
+    def test_application_service_native_proof_v2_decision_and_execution_flow(self) -> None:
+        from openjarvis.integrations.jarvis_core import JarvisTaskService, NativeApprovalVerifier
+
+        class LocalPrincipal:
+            def principal_id(self, identity):
+                return "local:user" if identity is None else None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            coord, store, v2_store, _ = self._build_coordinator(Path(tmpdir))
+            verifier = NativeApprovalVerifier(key=b"tauri-session-key-32-bytes-long!!", state_store=store)
+            service = JarvisTaskService(
+                coordinator=coord, state_store=store, principal_verifier=LocalPrincipal(),
+                confirmation_verifier=verifier,
+            )
+            try:
+                task = coord.propose_task(
+                    task_id="t-service-v2", correlation_id="c-service-v2", trace_id="tr-service-v2",
+                    goal_summary="Native-approved V2 integration", initiated_by="local:user",
+                    actions=[_v2_action("t-service-v2", "a-service-v2")],
+                )
+                intent = {
+                    "purpose": "native-review", "task_id": task.task_id,
+                    "plan_digest": task.plan_digest, "principal_id": "local:user",
+                    "issued_at_epoch": int(time.time()), "nonce": "a" * 64,
+                }
+                intent["signature"] = verifier.sign_prompt(intent)
+                signed = service.create_v2_native_approval_prompt(
+                    task_id=task.task_id, identity=None, native_intent=intent,
+                )
+                bundle = json.loads(signed["signed_payload"])
+                self.assertEqual(bundle["digest_scheme"], JCS_V2_SCHEME)
+                self.assertEqual(bundle["target_identity"]["hwnd"], "0x1234")
+
+                proof = {
+                    "protocol": "jarvis-tauri-v2-decision-v1", "digest_scheme": JCS_V2_SCHEME,
+                    "task_id": task.task_id, "action_id": "a-service-v2", "principal_id": "local:user",
+                    "challenge_id": bundle["challenge_id"], "nonce": bundle["nonce"],
+                    "expires_at_utc": bundle["expires_at_utc"], "task_digest": bundle["task_digest"],
+                    "action_digest": bundle["action_digest"],
+                    "approval_binding_digest": bundle["approval_binding_digest"], "decision": "approve",
+                }
+                proof["signature"] = verifier.sign_prompt(proof)
+                authorized = service.record_v2_native_decision(task_id=task.task_id, identity=None, proof=proof)
+                self.assertEqual(authorized.task.state, TaskState.AUTHORIZED)
+                completed = service.execute_v2_action(
+                    identity=None, task_id=task.task_id, action_id="a-service-v2",
+                    challenge_id=bundle["challenge_id"],
+                    expected_binding_digest=bundle["approval_binding_digest"],
+                )
+                self.assertEqual(completed.task.state, TaskState.VERIFIED)
+                self.assertEqual(len(completed.attempts), 1)
+            finally:
+                v2_store.close()
+                store.close()
+
     def test_denial_and_observer_rejection_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             # 1. Explicit denial

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import threading
@@ -348,10 +349,12 @@ class JarvisTaskService:
         expires_at_utc: str | None = None,
     ) -> TaskRecord:
         principal_id = self._principal_id(identity)
+        if any(getattr(action, "digest_scheme", None) is not None for action in actions):
+            raise ValueError("V2 plans must use propose_v2 and the V2 lifecycle")
         # Bound proposal spam even when requests arrive concurrently. Proposals
         # are persisted by the coordinator but can never authorize or execute.
         with self._proposal_lock:
-            if len(self.list_pending(identity=identity)) >= 10:
+            if self._pending_owned_count(principal_id) >= 10:
                 raise PendingTaskLimitError(
                     "Resolve a pending desktop task before creating another proposal"
                 )
@@ -365,6 +368,191 @@ class JarvisTaskService:
                 expires_at_utc=expires_at_utc,
             )
 
+    def propose_v2_window_activation(self, *, identity: object, window_title: str) -> TaskRecord:
+        """Create the single registered V2 window-activation proposal."""
+        from jarvis_core.contracts.action import ExpectedEffect, IdempotencyClass
+        from jarvis_core.contracts.common import RiskClass
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+        from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
+
+        principal_id = self._principal_id(identity)
+        if not isinstance(window_title, str) or not window_title or window_title != window_title.strip():
+            raise ValueError("window_title must be non-empty and trimmed")
+        if len(window_title) > 256 or len(window_title.encode("utf-8")) > 1024 or any(ord(ch) < 32 or ord(ch) == 127 for ch in window_title):
+            raise ValueError("window_title must be at most 256 Unicode scalars and 1024 UTF-8 bytes, with no controls")
+        task_id = f"task-{secrets.token_hex(16)}"
+        action_id = f"action-{secrets.token_hex(16)}"
+        trace_id = secrets.token_hex(16)
+        target_id = f"window-title:{action_id}"
+        target = TargetIdentity(
+            target_id=target_id,
+            adapter_namespace="windows.ui",
+            strategy=LocatorStrategy.WINDOW_IDENTITY,
+            semantic_locator={"window_selector": {
+                "title_exact": window_title,
+                "require_visible": True,
+                "require_enabled": True,
+            }},
+            freshness_ttl_ms=5000,
+        )
+        action = ActionRecord(
+            action_id=action_id,
+            task_id=task_id,
+            sequence_index=0,
+            operation="ui.window_activate",
+            operation_version="1.0",
+            target=target,
+            arguments={"payload": {"require_visible": True}},
+            risk_class=RiskClass.MEDIUM,
+            idempotency=IdempotencyClass.IDEMPOTENT,
+            externally_consequential=True,
+            expected_effects=(ExpectedEffect(
+                effect_id=f"foreground:{action_id}",
+                predicate_id="ui.window_foreground",
+                predicate_version="1.0",
+                target_id=target_id,
+                parameters={"expected": True},
+                required=True,
+            ),),
+            timeout_ms=10000,
+            max_attempts=1,
+            target_freshness_ttl_ms=5000,
+            digest_scheme=JCS_V2_SCHEME,
+        )
+        with self._proposal_lock:
+            if self._pending_owned_count(principal_id) >= 10:
+                raise PendingTaskLimitError("Resolve a pending desktop task before creating another proposal")
+            return self._coordinator.propose_task(
+                task_id=task_id,
+                correlation_id=secrets.token_hex(16),
+                trace_id=trace_id,
+                goal_summary=f"Activate the window titled {window_title!r}",
+                initiated_by=principal_id,
+                actions=(action,),
+            )
+
+    def _require_v2_task(self, task_id: str, principal_id: str) -> tuple[TaskRecord, tuple[ActionRecord, ...]]:
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+        task = self._get_owned_task(task_id, principal_id)
+        if task.digest_scheme != JCS_V2_SCHEME or task.v2_task_digest is None:
+            raise ValueError("Task is not a V2 task")
+        actions = tuple(self._state_store.list_actions(task_id))
+        if len(actions) != 1 or actions[0].digest_scheme != JCS_V2_SCHEME:
+            raise ValueError("Only the registered single-action V2 task is supported")
+        return task, actions
+
+    def create_v2_native_approval_prompt(self, *, task_id: str, identity: object, native_intent: object) -> dict[str, Any]:
+        """Resolve and bind the V2 target before returning a Tauri-signed review bundle."""
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+        from jarvis_core.contracts.jcs_v2_approval import V2ChallengeState
+
+        principal_id = self._principal_id(identity)
+        task, actions = self._require_v2_task(task_id, principal_id)
+        if task.state != TaskState.PROPOSED:
+            raise ValueError("Only a proposed V2 task can request native approval")
+        if not isinstance(native_intent, Mapping) or set(native_intent) != {
+            "purpose", "task_id", "plan_digest", "principal_id", "issued_at_epoch", "nonce", "signature"
+        }:
+            raise ApprovalIdentityError("Native V2 review intent has missing or unknown fields")
+        verifier = self._confirmation_verifier
+        check_intent = getattr(verifier, "verify_review_intent", None)
+        if not callable(check_intent) or not check_intent(
+            task_id=task.task_id, plan_digest=task.plan_digest,
+            principal_id=principal_id, intent=native_intent,
+        ):
+            raise ApprovalIdentityError("Fresh native selection for this exact V2 task is required")
+        action = actions[0]
+        action, challenge, binding = self._coordinator.authorize_v2_action(
+            task_id=task.task_id,
+            action_id=action.action_id,
+            challenge_id=f"v2c-{secrets.token_hex(16)}",
+            key_id="active",
+            expected_principal=principal_id,
+        )
+        if challenge.state != V2ChallengeState.PENDING:
+            raise ValueError("V2 approval challenge was not created pending")
+        token = action.target.native_handle_token
+        try:
+            resolved_identity = json.loads(token or "{}")["window"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ApprovalIdentityError("Trusted resolver did not provide a displayable window identity") from exc
+        bundle = {
+            "protocol": "jarvis-tauri-v2-approval-v1",
+            "digest_scheme": JCS_V2_SCHEME,
+            "task_id": task.task_id,
+            "action_id": action.action_id,
+            "principal_id": principal_id,
+            "challenge_id": challenge.challenge_id,
+            "proposal_id": challenge.proposal_id,
+            "nonce": challenge.nonce,
+            "created_at_utc": challenge.created_at_utc,
+            "expires_at_utc": challenge.expires_at_utc,
+            "task_digest": challenge.task_digest.to_dict(),
+            "action_digest": challenge.action_digest.to_dict(),
+            "approval_binding_digest": binding.to_dict(),
+            "target_identity": resolved_identity,
+            "plan": {"goal_summary": task.goal_summary, "actions": [self._action_display(action)]},
+        }
+        signer = getattr(verifier, "sign_prompt", None)
+        if not callable(signer):
+            raise ApprovalIdentityError("Tauri approval signing is unavailable")
+        return {"signed_payload": canonical_json_dumps(bundle), "signature": signer(bundle)}
+
+    def record_v2_native_decision(self, *, task_id: str, identity: object, proof: object) -> TaskStatus:
+        """Verify Tauri session proof then persist the separately DPAPI-HMACed V2 decision."""
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME, validate_v2_digest_envelope
+        if not isinstance(proof, Mapping):
+            raise ApprovalIdentityError("Native V2 decision proof must be an object")
+        p = dict(proof)
+        signature = p.pop("signature", None)
+        required_fields = {
+            "protocol", "digest_scheme", "task_id", "action_id", "principal_id",
+            "challenge_id", "nonce", "expires_at_utc", "task_digest",
+            "action_digest", "approval_binding_digest", "decision",
+        }
+        if set(p) != required_fields:
+            raise ApprovalIdentityError("Native V2 decision proof has missing or unknown fields")
+        principal_id = self._principal_id(identity)
+        task, actions = self._require_v2_task(task_id, principal_id)
+        action = actions[0]
+        if p.get("protocol") != "jarvis-tauri-v2-decision-v1" or p.get("digest_scheme") != JCS_V2_SCHEME:
+            raise ApprovalIdentityError("Unsupported native V2 decision proof")
+        if p.get("task_id") != task_id or p.get("action_id") != action.action_id or p.get("principal_id") != principal_id:
+            raise ApprovalIdentityError("Native V2 decision identity mismatch")
+        verifier = self._confirmation_verifier
+        if not isinstance(signature, str) or not callable(getattr(verifier, "sign_prompt", None)):
+            raise ApprovalIdentityError("Native V2 decision signature missing")
+        if not hmac.compare_digest(signature, verifier.sign_prompt(p)):
+            raise ApprovalIdentityError("Native V2 decision signature invalid")
+        challenge_id = p.get("challenge_id")
+        challenge = self._coordinator.get_v2_approval_challenge(challenge_id)
+        if challenge is None or challenge.task_id != task_id or challenge.action_id != action.action_id:
+            raise ApprovalIdentityError("V2 challenge does not match this task/action")
+        if p.get("nonce") != challenge.nonce or p.get("expires_at_utc") != challenge.expires_at_utc:
+            raise ApprovalIdentityError("V2 challenge nonce or expiry mismatch")
+        for key, expected in (("task_digest", challenge.task_digest), ("action_digest", challenge.action_digest), ("approval_binding_digest", challenge.approval_binding_digest)):
+            if validate_v2_digest_envelope(p.get(key)) != expected:
+                raise ApprovalIdentityError(f"V2 proof {key} mismatch")
+        decision = p.get("decision")
+        if decision not in {"approve", "deny"}:
+            raise ApprovalIdentityError("Native decision must be approve or deny")
+        updated = self._coordinator.record_v2_decision(
+            task_id=task_id, action_id=action.action_id, challenge_id=challenge_id,
+            permission_decision_id=f"v2d-{secrets.token_hex(16)}",
+            outcome="approved" if decision == "approve" else "denied",
+            approved_by=principal_id, auth_method="native_dialog",
+            reason="Explicit native desktop decision",
+        )
+        return self.get_status(identity=identity, task_id=updated.task_id)
+
+    def get_v2_challenge(self, *, identity: object, task_id: str, challenge_id: str) -> object:
+        principal_id = self._principal_id(identity)
+        self._require_v2_task(task_id, principal_id)
+        challenge = self._coordinator.get_v2_approval_challenge(challenge_id)
+        if challenge is None or challenge.task_id != task_id:
+            raise KeyError("Unknown V2 challenge")
+        return challenge
+
     def create_native_approval_prompt(
         self, *, task_id: str, identity: object | None = None,
         native_intent: object,
@@ -376,6 +564,8 @@ class JarvisTaskService:
         principal_id = self._principal_id(identity)
         plan_task, actions = self._coordinator.get_task_plan(task_id)
         task = self._get_owned_task(task_id, principal_id)
+        if task.digest_scheme is not None:
+            raise ValueError("V1 approval challenges cannot be used for V2 plans")
         if task.plan_digest != plan_task.plan_digest:
             raise ValueError("Task plan changed while preparing native approval")
         if task.state != TaskState.PROPOSED:
@@ -505,6 +695,8 @@ class JarvisTaskService:
     ) -> TaskStatus:
         principal_id = self._principal_id(identity)
         task = self._get_owned_task(task_id, principal_id)
+        if task.digest_scheme is not None:
+            raise ValueError("V1 approval cannot authorize a V2 plan")
         if task.state != TaskState.PROPOSED:
             raise ValueError("Only a proposed task can be explicitly approved")
         self._require_confirmation(
@@ -571,6 +763,8 @@ class JarvisTaskService:
     ) -> TaskStatus:
         principal_id = self._principal_id(identity)
         task = self._get_owned_task(task_id, principal_id)
+        if task.digest_scheme is not None:
+            raise ValueError("V1 denial cannot decide a V2 plan")
         # Challenge consumption, terminal task transition, and denial audit
         # share the store transaction so a crash cannot leave a consumed
         # denial with a still-pending task and no durable denial event.
@@ -609,6 +803,8 @@ class JarvisTaskService:
     ) -> TaskStatus:
         principal_id = self._principal_id(identity)
         task = self._get_owned_task(task_id, principal_id)
+        if task.digest_scheme is not None:
+            raise ValueError("V1 cancellation proof cannot be used for a V2 plan")
         with self._state_store.transaction():
             self._require_confirmation(
                 identity=identity,
@@ -623,13 +819,32 @@ class JarvisTaskService:
         principal_id = self._principal_id(identity)
         return self._status(self._get_owned_task(task_id, principal_id))
 
+    def _pending_owned_count(self, principal_id: str) -> int:
+        now = datetime.now(timezone.utc)
+        count = 0
+        for task in self._state_store.list_tasks():
+            if task.initiated_by != principal_id or task.state != TaskState.PROPOSED:
+                continue
+            if not task.expires_at_utc:
+                count += 1
+                continue
+            try:
+                expires = datetime.fromisoformat(task.expires_at_utc)
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=timezone.utc)
+                if expires > now:
+                    count += 1
+            except ValueError:
+                continue
+        return count
+
     def list_pending(self, *, identity: object) -> tuple[TaskStatus, ...]:
         """List this principal's live proposals that can still be challenged."""
         principal_id = self._principal_id(identity)
         now = datetime.now(timezone.utc)
 
         def eligible(task: TaskRecord) -> bool:
-            if task.initiated_by != principal_id or task.state != TaskState.PROPOSED:
+            if task.digest_scheme is not None or task.initiated_by != principal_id or task.state != TaskState.PROPOSED:
                 return False
             if not task.expires_at_utc:
                 return True
@@ -647,13 +862,43 @@ class JarvisTaskService:
             if eligible(task)
         )
 
+    def list_pending_v2(self, *, identity: object) -> tuple[TaskStatus, ...]:
+        """List this principal's live V2 proposals without exposing them via V1 routes."""
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+        principal_id = self._principal_id(identity)
+        now = datetime.now(timezone.utc)
+
+        def eligible(task: TaskRecord) -> bool:
+            if task.digest_scheme != JCS_V2_SCHEME or task.initiated_by != principal_id or task.state != TaskState.PROPOSED:
+                return False
+            if not task.expires_at_utc:
+                return True
+            try:
+                expires = datetime.fromisoformat(task.expires_at_utc)
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=timezone.utc)
+                return expires > now
+            except ValueError:
+                return False
+
+        return tuple(self._status(task) for task in self._state_store.list_tasks() if eligible(task))
+
     def list_owned(self, *, identity: object) -> tuple[TaskStatus, ...]:
         """List persisted task summaries belonging to the authenticated principal."""
         principal_id = self._principal_id(identity)
         return tuple(
             self._status(task)
             for task in self._state_store.list_tasks()
-            if task.initiated_by == principal_id
+            if task.initiated_by == principal_id and task.digest_scheme is None
+        )
+
+    def list_owned_v2(self, *, identity: object) -> tuple[TaskStatus, ...]:
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+        principal_id = self._principal_id(identity)
+        return tuple(
+            self._status(task)
+            for task in self._state_store.list_tasks()
+            if task.initiated_by == principal_id and task.digest_scheme == JCS_V2_SCHEME
         )
 
     def reconcile(self, *, identity: object, task_id: str) -> TaskStatus:
@@ -679,6 +924,8 @@ class JarvisTaskService:
         expected_binding_digest: object,
     ) -> TaskStatus:
         """Execute an authorized JCS V2 action via the coordinator's V2 lifecycle."""
+        from jarvis_core.contracts.jcs_v2 import V2DigestEnvelope, validate_v2_digest_envelope
+
         principal_id = self._principal_id(identity)
         task = self._get_owned_task(task_id, principal_id)
         actions = self._state_store.list_actions(task_id)
@@ -689,7 +936,14 @@ class JarvisTaskService:
             task=task,
             action=action,
             challenge_id=challenge_id,
-            expected_binding_digest=expected_binding_digest,  # type: ignore[arg-type]
+            expected_binding_digest=(
+                expected_binding_digest
+                if isinstance(expected_binding_digest, V2DigestEnvelope)
+                and expected_binding_digest.digest_domain == "approval_binding"
+                else validate_v2_digest_envelope(
+                    expected_binding_digest, expected_domain="approval_binding"
+                )
+            ),
         )
         return self.get_status(identity=identity, task_id=task_id)
 

@@ -119,6 +119,47 @@ def test_proposal_delegates_without_authorizing_or_executing():
     assert [name for name, _ in coordinator.calls] == ["propose"]
 
 
+def test_v2_window_proposal_uses_only_the_registered_v2_contract():
+    coordinator = FakeCoordinator()
+    service = _service(coordinator, principal_verifier=PrincipalVerifier())
+    service.propose_v2_window_activation(identity=Identity("user-1"), window_title="Notepad")
+    _, payload = coordinator.calls[0]
+    action = payload["actions"][0]
+    assert action.digest_scheme == "jarvis-jcs-sha256-v2"
+    assert action.operation == "ui.window_activate"
+    assert action.target.semantic_locator == {
+        "window_selector": {
+            "title_exact": "Notepad",
+            "require_visible": True,
+            "require_enabled": True,
+        }
+    }
+    assert action.target_freshness_ttl_ms == action.target.freshness_ttl_ms == 5000
+
+
+def test_v1_approval_service_cannot_authorize_a_v2_task():
+    v2_task = replace(_task(), digest_scheme="jarvis-jcs-sha256-v2")
+    service = _service(
+        FakeCoordinator(v2_task), principal_verifier=PrincipalVerifier(),
+        confirmation_verifier=ConfirmationVerifier(),
+    )
+    with pytest.raises(ValueError, match="cannot authorize a V2"):
+        service.approve(
+            identity=Identity("user-1"), task_id=v2_task.task_id,
+            confirmation={}, reason="test", expires_at_utc="2099-01-01T00:00:00Z",
+        )
+
+
+def test_v1_and_v2_task_lists_do_not_mix_schemes():
+    v2_task = replace(_task(), digest_scheme="jarvis-jcs-sha256-v2")
+    service = _service(FakeCoordinator(v2_task), principal_verifier=PrincipalVerifier())
+    identity = Identity("user-1")
+    assert service.list_pending(identity=identity) == ()
+    assert service.list_owned(identity=identity) == ()
+    assert len(service.list_pending_v2(identity=identity)) == 1
+    assert len(service.list_owned_v2(identity=identity)) == 1
+
+
 def test_missing_or_invalid_identity_fails_before_coordinator_call():
     coordinator = FakeCoordinator()
     service = _service(coordinator)

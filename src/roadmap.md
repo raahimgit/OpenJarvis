@@ -592,3 +592,44 @@ Selected contract: `jarvis-jcs-sha256-v2`, RFC 8785 JCS, SHA-256, explicit diges
 - **Execution gate:** atomic attempt consumption/recovery behaves as specified; every retry requires new approval; worker freshness and fail-closed behavior pass adversarial tests.
 - **Migration gate:** original V1 records and proof bytes are retained and verifiable; migration is atomic/restart-safe; missing or ambiguous provenance never defaults to V1 or V2.
 - **Release gate:** native Windows end-to-end acceptance passes; only then may this track be marked COMPLETE. No implementation status is inferred from this specification or from source-level review alone.
+
+## M8.4 HTTP + Tauri V2 approval integration — 2026-12-17
+
+**Status: IN PROGRESS; not accepted.** The integration is using the existing `JarvisCoordinator`, `SqliteV2ApprovalStore`, DPAPI signing key provider, worker, observer, and per-launch Tauri `ApprovalSession`. Do not mark M8.4 complete based on the current code changes: native Windows end-to-end execution and regression gates remain outstanding.
+
+### Current implementation work
+
+- Windows runtime now wires the V2 SQLite approval store and DPAPI key provider into the coordinator and runs conservative incomplete-attempt recovery at startup.
+- FastAPI has a separate `/v2/desktop/tasks` family for proposals, pending/list/status, native challenge, native decision, and action execution. `/v2/` is covered by configured API-key middleware. V1 operations remain on their existing routes and V1 service methods reject V2 plans.
+- V1 and V2 pending/owned list methods now filter by digest scheme so V1 tray/API flows cannot present V2 work as V1; the pending proposal cap still counts both schemes together.
+- Tauri has a separate tray-only V2 review flow. It requests a V2 challenge, verifies the backend session-key signature, displays the resolver-provided target identity and exact intent in a native dialog, signs the explicit decision with the per-launch approval session, records it, and requests supervised execution after approval.
+- The desktop task panel now creates/lists V2 proposals and displays the nested V2 title selector.
+
+### M8.4 required completion gates
+
+1. Add strict route and service tests for duplicate-key/raw JSON parsing, exact request schemas, API authentication, local Windows SID identity, V1/V2 separation, challenge expiry, denial, replay, mismatched identity, and owned status/attempt retrieval.
+2. Add Rust tests for V2 bundle/proof envelope validation and exercise the actual private tray/native dialog path; webview code MUST NOT be able to sign approval decisions.
+3. Prove decision HMAC, approval-binding digest, and one-time challenge consumption remain distinct and bind the same task/action/target identity. Verify execution cannot occur before a stored approved decision.
+4. Test restart recovery for all three attempt lifecycle states and show that consumed approvals are never restored. The runtime startup recovery path MUST retain conservative outcome classification.
+5. Run relevant V1 server regressions, new V2 route tests, approval and coordinator suites, full Linux regression, then sequential native Windows tests and Tauri Windows build/integration tests.
+6. Complete a real Windows Tauri flow: proposal → trusted target resolution → native identity display and user decision → supervised worker execution → separately sourced observer → expected-effect verification → persisted terminal status shown to the user. Also demonstrate denial, replay, expiry, target mismatch, and interrupted execution.
+
+### M8.4 validation checkpoint — 2026-12-17
+
+Passed on the current checkout:
+
+- Linux `tests/jarvis_core`: **228 passed, 37 skipped, 92 subtests passed** (final run after list separation).
+- Windows Python 3.13.17 V2 coordinator integration: **5 passed**.
+- Windows FastAPI integration: **21 passed** (8 existing FastAPI lifecycle deprecation warnings).
+- Windows `tests/jarvis_core`: **262 passed, 2 skipped, 97 subtests passed**.
+- Windows Tauri frontend `npm run build:tauri`: TypeScript and Vite build succeeded.
+- Windows `cargo check --offline` for Tauri: succeeded.
+- Windows Tauri Rust unit tests: **65 passed, 0 failed** (including V2 digest envelope scheme/domain rejection).
+- Final focused Windows rerun after V1/V2 list separation: service integration **10 passed**, server integration **21 passed**, coordinator integration **5 passed**.
+- Linux focused V2 service/server/coordinator rerun after list separation: **36 passed**; final Linux Jarvis Core rerun: **228 passed, 37 skipped, 92 subtests passed**.
+
+The separate Linux `tests/server/test_auth_middleware.py` command did not complete within 45 seconds in this environment (pytest `TestClient` did not return). Route-level V1/V2 middleware coverage in `tests/server/test_jarvis_integration.py` completed on both Windows and Linux; do not count the stalled standalone file as passed.
+
+The Tauri build/test and Python suites validate compilation, route/service lifecycle behavior, and mocked coordinator execution. **The actual interactive Tauri tray approval followed by the real supervised Windows worker and independent native observer has not been exercised.** M8.4 remains IN PROGRESS; do not claim end-to-end native acceptance or close the milestone until gate 6 and its denial/replay/expiry/mismatch/restart scenarios pass in a live desktop session.
+
+Until every gate passes, state only the verified layer and environment. Mocked tests do not establish Windows UIA, Tauri dialog, worker, or observer end-to-end support. No new operations or registry entries are in scope.

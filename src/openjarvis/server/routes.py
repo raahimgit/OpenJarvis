@@ -38,6 +38,145 @@ router = APIRouter()
 DESKTOP_TASK_API_VERSION = "1"
 
 
+async def _v2_body(request: Request) -> Any:
+    from jarvis_core.contracts.jcs_v2 import parse_v2_json_bytes
+    try:
+        return parse_v2_json_bytes(await request.body())
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid strict V2 JSON: {exc}") from exc
+
+
+def _v2_object(value: Any, keys: set[str], *, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != keys:
+        raise HTTPException(status_code=400, detail=f"{label} must contain exactly: {', '.join(sorted(keys))}")
+    return value
+
+
+@router.post("/v2/desktop/tasks", status_code=201)
+async def propose_v2_desktop_task(request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    body = _v2_object(await _v2_body(request), {"window_title"}, label="V2 proposal")
+    identity = _local_jarvis_identity(service)
+    try:
+        task = service.propose_v2_window_activation(identity=identity, window_title=body["window_title"])
+        return _serialize_task_response(service.get_status(identity=identity, task_id=task.task_id))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        from openjarvis.integrations.jarvis_core import PendingTaskLimitError
+        raise HTTPException(status_code=429 if isinstance(exc, PendingTaskLimitError) else 400, detail=str(exc)) from exc
+
+
+@router.get("/v2/desktop/tasks/pending")
+async def list_pending_v2_desktop_tasks(request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    return _serialize_task_response(service.list_pending_v2(identity=identity))
+
+
+@router.get("/v2/desktop/tasks")
+async def list_v2_desktop_tasks(request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    return _serialize_task_response(service.list_owned_v2(identity=identity))
+
+
+@router.get("/v2/desktop/tasks/{task_id}")
+@router.get("/v2/desktop/tasks/{task_id}/status")
+async def get_v2_desktop_task(task_id: str, request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    try:
+        result = service.get_status(identity=identity, task_id=task_id)
+        if result.task.digest_scheme != "jarvis-jcs-sha256-v2":
+            raise KeyError(task_id)
+        return _serialize_task_response(result)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Unknown V2 task") from exc
+
+
+@router.post("/v2/desktop/tasks/{task_id}/approval-challenge")
+async def create_v2_desktop_approval_challenge(task_id: str, request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    try:
+        return service.create_v2_native_approval_prompt(
+            task_id=task_id, identity=identity, native_intent=await _v2_body(request))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/v2/desktop/tasks/{task_id}/approval-challenges/{challenge_id}")
+async def get_v2_desktop_approval_challenge(task_id: str, challenge_id: str, request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    try:
+        return _serialize_task_response(service.get_v2_challenge(
+            identity=_local_jarvis_identity(service), task_id=task_id, challenge_id=challenge_id))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/v2/desktop/tasks/{task_id}/approval-decision")
+async def submit_v2_desktop_approval_decision(task_id: str, request: Request):
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    body = await _v2_body(request)
+    identity = _local_jarvis_identity(service)
+    try:
+        result = service.record_v2_native_decision(task_id=task_id, identity=identity, proof=body)
+        return _serialize_task_response(result)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/v2/desktop/tasks/{task_id}/actions/{action_id}/execute")
+async def execute_v2_desktop_action(task_id: str, action_id: str, request: Request):
+    from jarvis_core.contracts.jcs_v2 import validate_v2_digest_envelope
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    body = _v2_object(await _v2_body(request), {"challenge_id", "approval_binding_digest"}, label="V2 execution")
+    try:
+        if not isinstance(body["challenge_id"], str) or not body["challenge_id"].strip():
+            raise ValueError("challenge_id must be a non-empty string")
+        envelope = validate_v2_digest_envelope(body["approval_binding_digest"], expected_domain="approval_binding")
+        result = service.execute_v2_action(
+            identity=_local_jarvis_identity(service), task_id=task_id, action_id=action_id,
+            challenge_id=body["challenge_id"], expected_binding_digest=envelope)
+        return _serialize_task_response(result)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 def _local_jarvis_identity(service: Any) -> object:
     """Resolve the local runtime principal from its OS identity, never API credentials."""
     resolver = getattr(service, "require_local_principal", None)

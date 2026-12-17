@@ -130,12 +130,17 @@ class LocalTaskService:
 class RequestStub:
     def __init__(self, service, body):
         self.app = SimpleNamespace(state=SimpleNamespace(jarvis_task_service=service))
-        self.body = body
+        self.body_value = body
 
     async def json(self):
-        if isinstance(self.body, Exception):
-            raise self.body
-        return self.body
+        if isinstance(self.body_value, Exception):
+            raise self.body_value
+        return self.body_value
+
+
+class RawRequestStub(RequestStub):
+    async def body(self):
+        return self.raw_body
 
 
 class ImmutableTaskResponseService:
@@ -412,13 +417,53 @@ def test_task_proposal_rejects_invalid_or_arbitrary_dispatch(body):
     assert service.proposed is None
 
 
-def test_no_general_desktop_execution_endpoint_exists():
+@pytest.mark.parametrize("raw", [
+    b'{"window_title":"one","window_title":"two"}',
+    b'{"window_title":"one","extra":true}',
+    b'{"window_title":"one"} trailing',
+])
+def test_v2_proposal_rejects_duplicate_and_non_exact_raw_json(raw):
+    from openjarvis.server.routes import propose_v2_desktop_task
+    service = LocalTaskService()
+    request = RawRequestStub(service, {})
+    request.raw_body = raw
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(propose_v2_desktop_task(request))
+    assert error.value.status_code == 400
+    assert service.proposed is None
+
+
+def test_v2_proposal_delegates_to_the_dedicated_v2_service_path():
+    from openjarvis.server.routes import propose_v2_desktop_task
+
+    class V2Service:
+        called = None
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_window_activation(self, **kwargs):
+            self.called = kwargs
+            return SimpleNamespace(task_id="task-v2")
+
+        def get_status(self, **kwargs):
+            return {"task": {"task_id": kwargs["task_id"], "digest_scheme": "jarvis-jcs-sha256-v2"}}
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.raw_body = b'{"window_title":"Notepad"}'
+    response = asyncio.run(propose_v2_desktop_task(request))
+    assert service.called == {"identity": None, "window_title": "Notepad"}
+    assert response["task"]["digest_scheme"] == "jarvis-jcs-sha256-v2"
+
+
+def test_only_scoped_v2_action_execution_endpoint_exists():
     from openjarvis.server.routes import router
 
-    assert not any(
-        "POST" in route.methods and route.path.endswith("/execute")
-        for route in router.routes
-    )
+    execution_routes = [route.path for route in router.routes
+                       if "POST" in route.methods and route.path.endswith("/execute")]
+    assert execution_routes == ["/v2/desktop/tasks/{task_id}/actions/{action_id}/execute"]
+    assert not any(path.startswith("/v1/") for path in execution_routes)
 
 
 def test_every_desktop_task_route_uses_the_configured_server_auth_policy():
@@ -442,7 +487,8 @@ def test_every_desktop_task_route_uses_the_configured_server_auth_policy():
             400,
         ),
     ]
-    task_routes = [route for route in router.routes if route.path.startswith("/v1/desktop/tasks")]
+    task_routes = [route for route in router.routes
+                   if route.path.startswith(("/v1/desktop/tasks", "/v2/desktop/tasks"))]
     assert task_routes
     assert all(AuthMiddleware._requires_auth(route.path) for route in task_routes)
 
@@ -486,6 +532,17 @@ def test_every_desktop_task_route_uses_the_configured_server_auth_policy():
             expected_codes=[expected for _, _, _, expected in cases],
         )
     )
+    async def unauthenticated_v2():
+        async with AsyncClient(transport=ASGITransport(app=protected), base_url="http://test") as client:
+            for method, path in [
+                ("GET", "/v2/desktop/tasks/pending"),
+                ("GET", "/v2/desktop/tasks"),
+                ("POST", "/v2/desktop/tasks/task-1/approval-challenge"),
+                ("POST", "/v2/desktop/tasks/task-1/approval-decision"),
+                ("POST", "/v2/desktop/tasks/task-1/actions/action-1/execute"),
+            ]:
+                assert (await client.request(method, path, json={})).status_code == 401
+    asyncio.run(unauthenticated_v2())
 
 
 def test_webview_cannot_request_approval_challenge_without_native_intent():

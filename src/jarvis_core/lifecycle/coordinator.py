@@ -1249,6 +1249,11 @@ class JarvisCoordinator:
             )
         return self._v2_approval_store, self._v2_signing_key_provider
 
+    def get_v2_approval_challenge(self, challenge_id: str) -> Optional[V2ApprovalChallenge]:
+        """Return a persisted V2 challenge for trusted application-layer verification."""
+        v2_store, _ = self._require_v2_dependencies()
+        return v2_store.get_challenge(challenge_id)
+
     def authorize_v2_action(
         self,
         *,
