@@ -1,0 +1,12 @@
+{
+  "build": {
+    "frontendDist": "../dist-wdio",
+    "beforeBuildCommand": "npm run build:tauri:wdio:frontend"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "capabilities": ["default", "wdio"]
+    }
+  }
+}

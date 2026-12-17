@@ -10,6 +10,7 @@
     "beforeBuildCommand": "npm run build:tauri"
   },
   "app": {
+    "withGlobalTauri": false,
     "windows": [
       {
         "title": "OpenJarvis",
@@ -24,6 +25,7 @@
       }
     ],
     "security": {
+      "capabilities": ["default"],
       "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:"
     }
   },

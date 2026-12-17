@@ -1,6 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
+#[cfg(all(feature = "wdio", not(debug_assertions)))]
+compile_error!("the WDIO test plugins must never be compiled into a release build");
+
 use tauri::tray::TrayIconBuilder;
 use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
@@ -4891,7 +4894,7 @@ pub fn run() {
     let boot_status_ref = status.clone();
     let boot_approval_ref = approval_session.clone();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(backend.clone())
         .manage(status.clone())
         .manage(approval_session.clone())
@@ -4909,7 +4912,17 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_focus();
             }
-        }))
+        }));
+
+    // This feature is opt-in, has a release-build compile guard above, and is
+    // enabled only by the dedicated WDIO build command. No WDIO test bridge or
+    // HTTP WebDriver server is registered in ordinary application builds.
+    #[cfg(feature = "wdio")]
+    let builder = builder
+        .plugin(tauri_plugin_wdio::init())
+        .plugin(tauri_plugin_wdio_webdriver::init());
+
+    builder
         .setup(move |app| {
             // System tray
             let show = MenuItemBuilder::with_id("show", "Show / Hide").build(app)?;

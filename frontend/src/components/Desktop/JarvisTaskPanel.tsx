@@ -14,11 +14,13 @@ export function JarvisTaskPanel() {
   const [tasks, setTasks] = useState<JarvisDesktopTask[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [loaded, setLoaded] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!isTauri()) return;
     try { setTasks(await listDesktopTasks()); setError(''); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not load desktop task status.'); }
+    finally { setLoaded(true); }
   }, []);
 
   useEffect(() => {
@@ -76,7 +78,8 @@ export function JarvisTaskPanel() {
             ))}
           </article>
         ))}
-        {!tasks.length && <p className="text-xs text-muted-foreground">No desktop tasks yet.</p>}
+        {!loaded && !error && <p role="status" className="text-xs text-muted-foreground">Loading desktop tasks…</p>}
+        {loaded && !error && !tasks.length && <p className="text-xs text-muted-foreground">No desktop tasks yet.</p>}
       </div>
     </section>
   );
