@@ -21,6 +21,7 @@ from jarvis_core.adapters.windows_uia_core import (
     UIA_VALUE_PATTERN_ID,
     WindowMeta,
     WindowsUiaCore,
+    _read_process_metadata,
 )
 from jarvis_core.adapters.windows_uia_native import NativeWindowsUiaBackend
 
@@ -96,6 +97,25 @@ class _FakeComEnv:
 
 
 class TestWindowsUiaCore(unittest.TestCase):
+    def test_process_creation_timestamp_uses_utc_z_form(self) -> None:
+        class _Process:
+            def name(self):
+                return "notepad.exe"
+
+            def create_time(self):
+                return 1_797_532_225.914335
+
+            def exe(self):
+                return r"C:\Windows\System32\notepad.exe"
+
+        with patch("jarvis_core.adapters.windows_uia_core.psutil.Process", return_value=_Process()):
+            name, created, executable = _read_process_metadata(1234)
+
+        self.assertEqual(name, "notepad.exe")
+        self.assertEqual(created, "2026-12-17T18:30:25.914335Z")
+        self.assertNotIn("+00:00", created or "")
+        self.assertEqual(executable, r"C:\Windows\System32\notepad.exe")
+
     def test_read_only_boundary_enforced(self) -> None:
         for forbidden in (
             "execute",

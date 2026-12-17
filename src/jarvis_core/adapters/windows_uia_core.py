@@ -189,7 +189,11 @@ def _read_process_metadata(pid: int) -> Tuple[str, Optional[str], Optional[str]]
         proc = psutil.Process(pid)
         name = proc.name()
         try:
-            ctime = datetime.fromtimestamp(proc.create_time(), tz=timezone.utc).isoformat()
+            ctime = (
+                datetime.fromtimestamp(proc.create_time(), tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
         except (psutil.Error, OSError, ValueError):
             ctime = None
         try:
