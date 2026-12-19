@@ -15,7 +15,7 @@ from pathlib import Path
 import tomlkit
 
 from openjarvis.core.paths import get_config_dir
-from openjarvis.security.file_utils import secure_write_text
+from openjarvis.security.file_utils import restrict_path_permissions, secure_write_text
 
 try:
     import tomllib
@@ -118,7 +118,7 @@ def load_credentials(path: Path | None = None) -> dict[str, dict[str, str]]:
             backup = p.with_name(f"{p.name}.corrupt-{time.time_ns()}")
             try:
                 os.replace(p, backup)
-                os.chmod(backup, 0o600)
+                restrict_path_permissions(backup, mode=0o600, is_dir=False)
             except OSError:
                 logger.exception(
                     "Could not preserve malformed credential file %s",

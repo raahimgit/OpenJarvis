@@ -1,6 +1,7 @@
 """Tests for credential persistence module."""
 
 import os
+import sys
 
 import pytest
 
@@ -11,6 +12,11 @@ from openjarvis.core.credentials import (
     inject_credentials,
     load_credentials,
     save_credential,
+)
+from openjarvis.security.file_utils import (
+    get_windows_current_user_sid,
+    get_windows_security_descriptor_sddl,
+    parse_sddl_dacl,
 )
 
 _CREDENTIAL_ENV_KEYS = frozenset(
@@ -143,10 +149,143 @@ def test_get_status_missing():
     assert status["TAVILY_API_KEY"] is False
 
 
+def _assert_restrictive_file_permissions(path) -> None:
+    if sys.platform == "win32":
+        user_sid = get_windows_current_user_sid()
+        sddl = get_windows_security_descriptor_sddl(path)
+        is_protected, aces = parse_sddl_dacl(sddl)
+        assert is_protected, f"Expected protected DACL (D:P), got SDDL: {sddl}"
+        assert aces, f"Expected explicit ACEs in DACL, got SDDL: {sddl}"
+
+        allow_aces = [ace for ace in aces if ace[0] == "A"]
+        assert allow_aces, f"Expected allow ACE for current user, got SDDL: {sddl}"
+        for ace_type, ace_flags, rights, trustee in aces:
+            assert "ID" not in ace_flags, f"Unexpected inherited ACE in {sddl}"
+            assert ace_type == "A", f"Unexpected ACE type {ace_type!r} in {sddl}"
+            assert trustee == user_sid, (
+                f"Unauthorized principal {trustee!r} in credential DACL (expected only {user_sid!r}): {sddl}"
+            )
+            assert rights in ("FA", "GA"), f"Unexpected rights {rights!r} in {sddl}"
+    else:
+        mode = oct(path.stat().st_mode & 0o777)
+        assert mode == "0o600"
+
+
 def test_file_permissions(cred_path):
     save_credential("web_search", "TAVILY_API_KEY", "tvly-x", path=cred_path)
-    mode = oct(cred_path.stat().st_mode & 0o777)
-    assert mode == "0o600"
+    _assert_restrictive_file_permissions(cred_path)
+
+
+def test_malformed_backup_retains_restrictive_permissions(cred_path):
+    malformed = '[email]\nEMAIL_PASSWORD = "unterminated\n'
+    cred_path.write_text(malformed, encoding="utf-8")
+
+    assert load_credentials(path=cred_path) == {}
+    backups = list(cred_path.parent.glob("credentials.toml.corrupt-*"))
+    assert len(backups) == 1
+    _assert_restrictive_file_permissions(backups[0])
+
+
+def test_windows_acl_applied_to_temp_file_before_write_and_cleanup_on_failure(
+    cred_path, monkeypatch
+):
+    """Verify ordering invariant: temp file ACL is restricted before secret bytes are written."""
+    from pathlib import Path
+    from openjarvis.security import file_utils
+
+    events: list[tuple[str, str]] = []
+    real_fdopen = os.fdopen
+
+    def fake_apply_acl(path: Path, *, is_dir: bool) -> None:
+        events.append(("acl", str(path)))
+
+    def tracking_fdopen(fd, mode="r", *args, **kwargs):
+        events.append(("fdopen", mode))
+        return real_fdopen(fd, mode, *args, **kwargs)
+
+    monkeypatch.setattr(file_utils.sys, "platform", "win32")
+    monkeypatch.setattr(file_utils, "apply_windows_owner_only_acl", fake_apply_acl)
+    monkeypatch.setattr(file_utils.os, "fdopen", tracking_fdopen)
+
+    save_credential("web_search", "TAVILY_API_KEY", "tvly-secret", path=cred_path)
+    # 1st ACL: parent dir, 2nd ACL: temp file (before fdopen/write), 3rd ACL: final path
+    acl_indices = [i for i, (kind, _) in enumerate(events) if kind == "acl"]
+    fdopen_idx = next(i for i, (kind, _) in enumerate(events) if kind == "fdopen")
+    assert len(acl_indices) == 3
+    assert acl_indices[1] < fdopen_idx < acl_indices[2]
+    assert events[acl_indices[1]][1].endswith(".tmp")
+
+    # Failure during write cleans up the temp file
+    events.clear()
+
+    def failing_fdopen(fd, mode="r", *args, **kwargs):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(file_utils.os, "fdopen", failing_fdopen)
+    with pytest.raises(OSError, match="write failed"):
+        save_credential("web_search", "TAVILY_API_KEY", "tvly-new", path=cred_path)
+    assert list(cred_path.parent.glob("*.tmp")) == []
+
+
+def test_parse_sddl_dacl_helper():
+    protected, aces = parse_sddl_dacl(
+        "O:S-1-5-21-1-2-3-1002D:P(A;;FA;;;S-1-5-21-1-2-3-1002)"
+    )
+    assert protected is True
+    assert aces == [("A", "", "FA", "S-1-5-21-1-2-3-1002")]
+
+    unprotected, inherited_aces = parse_sddl_dacl(
+        "O:S-1-5-21-1-2-3-1002D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)"
+    )
+    assert unprotected is False
+    assert [a[3] for a in inherited_aces] == ["SY", "BA", "OW"]
+    assert all("ID" in a[1] for a in inherited_aces)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native DACL test")
+def test_permissive_parent_acl_not_inherited_on_windows(tmp_path, monkeypatch):
+    """Credential file must block inherited ACEs even from a permissive parent dir."""
+    import subprocess
+    from openjarvis.security import file_utils
+
+    parent = tmp_path / "permissive_parent"
+    parent.mkdir()
+    # Grant Everyone (S-1-1-0) inheritable read/write on the parent directory
+    subprocess.run(
+        ["icacls", str(parent), "/grant", "*S-1-1-0:(OI)(CI)(M)"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    # Bypass secure_mkdir's own parent ACL hardening so this specifically proves
+    # the credential file itself blocks inheritance via D:P.
+    monkeypatch.setattr(file_utils, "secure_mkdir", lambda p, mode=0o700: p)
+
+    cred_path = parent / "credentials.toml"
+    save_credential("web_search", "TAVILY_API_KEY", "tvly-win-secret", path=cred_path)
+    _assert_restrictive_file_permissions(cred_path)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native temp-file DACL test")
+def test_temp_file_protected_before_write_on_windows(cred_path, monkeypatch):
+    """On native Windows, verify the temp file's real DACL is protected before fdopen."""
+    from openjarvis.security import file_utils
+
+    real_fdopen = os.fdopen
+    checked_temp = False
+
+    def inspecting_fdopen(fd, mode="r", *args, **kwargs):
+        nonlocal checked_temp
+        temps = list(cred_path.parent.glob(f".{cred_path.name}.*.tmp"))
+        assert len(temps) == 1
+        _assert_restrictive_file_permissions(temps[0])
+        checked_temp = True
+        return real_fdopen(fd, mode, *args, **kwargs)
+
+    monkeypatch.setattr(file_utils.os, "fdopen", inspecting_fdopen)
+    save_credential("web_search", "TAVILY_API_KEY", "tvly-temp-check", path=cred_path)
+    assert checked_temp is True
+    _assert_restrictive_file_permissions(cred_path)
 
 
 def test_inject_credentials_restores_saved_value(cred_path):
