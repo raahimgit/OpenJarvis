@@ -721,3 +721,13 @@ Resume M8.5 in an approved interactive Windows session with the local NTFS sourc
 - **Dependency install note:** WDIO npm dependencies were installed using `--ignore-scripts` because the repository's strict npm `allowScripts` policy blocks dependency lifecycle scripts. No install scripts were run. npm reported 31 dependency advisories (16 moderate, 15 high); no automated upgrades were applied.
 
 **Next milestone:** provide the approved Windows interactive session and a supported native Linux build environment (or use an already-supported Windows/macOS builder). Build and execute the debug WDIO app against the real backend. Then complete native approval → supervised worker → independent observation → verified terminal result, with denial/replay and recovery evidence, in Windows. M8.5 remains open; multi-action execution is still a later product milestone.
+
+### Windows credential ACL synchronization and validation — 2026-12-19
+
+**Status: validated on native Windows.** The Windows mirror at `/mnt/c/Users/PC/OpenJarvis` resolves to `/mnt/d/Dev/OpenJarvis`. The three files from commit `6a9e8d0` (`src/openjarvis/core/credentials.py`, `src/openjarvis/security/file_utils.py`, and `tests/core/test_credentials.py`) were already byte-identical between the Linux and Windows checkouts, so no copy or overwrite was needed. Windows source searches confirmed the ACL helpers and both inheritance/secure-temp tests are present. The legacy `assert mode == "0o600"` remains inside the platform-specific test logic; Windows validation now uses the ACL path rather than assuming POSIX mode bits.
+
+- Focused Windows Python test: `tests/core/test_credentials.py` — **27 passed**.
+- Full Windows core suite: `tests/core` — **336 passed, 2 skipped**.
+- Both suites ran sequentially with the existing `C:\Users\PC\OpenJarvis\.venv\Scripts\python.exe`. The first ordinary WSL executable launch failed with `UtilBindVsockAnyPort`; the specific PowerShell test launch was then approved and succeeded. No unrelated Windows-side files were copied or changed by the synchronization step.
+
+This closes the reported credential-test source-sync blocker. It does not establish M8.5 desktop approval/execution acceptance, which remains separately blocked on the live native Jarvis task lifecycle.
