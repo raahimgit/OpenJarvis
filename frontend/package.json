@@ -76,8 +76,11 @@
     "vitest": "^5.1.1"
   },
   "allowScripts": {
+    "esbuild@0.28.2": true,
+    "edgedriver@6.3.1": false,
     "core-js": false,
-    "fsevents": false
+    "fsevents": false,
+    "geckodriver@6.1.1": false
   },
   "overrides": {
     "katex": "$katex",
