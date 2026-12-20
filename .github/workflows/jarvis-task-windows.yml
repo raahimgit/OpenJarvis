@@ -11,6 +11,9 @@ on:
       - 'README.md'
       - 'src/**'
       - 'rust/**'
+      - 'scripts/install/**'
+      - 'deploy/windows/**'
+      - 'configs/openjarvis/examples/**'
       - 'src/jarvis_core/**'
       - 'src/openjarvis/integrations/**'
       - 'src/openjarvis/cli/serve.py'
@@ -31,6 +34,9 @@ on:
       - 'README.md'
       - 'src/**'
       - 'rust/**'
+      - 'scripts/install/**'
+      - 'deploy/windows/**'
+      - 'configs/openjarvis/examples/**'
       - 'src/jarvis_core/**'
       - 'src/openjarvis/integrations/**'
       - 'src/openjarvis/cli/serve.py'
@@ -166,7 +172,7 @@ jobs:
           # executable. The app resolves this sibling src/ before stale user
           # checkouts, preventing a new UI from launching an old API backend.
           $sourceArchive = Join-Path $env:RUNNER_TEMP 'openjarvis-backend-source.zip'
-          git archive --format=zip --output=$sourceArchive HEAD pyproject.toml uv.lock README.md src rust
+          git archive --format=zip --output=$sourceArchive HEAD pyproject.toml uv.lock README.md src rust scripts/install deploy/windows configs/openjarvis/examples
           if ($LASTEXITCODE -ne 0) { throw 'Could not archive the backend source at this workflow commit.' }
           Expand-Archive -LiteralPath $sourceArchive -DestinationPath $backendRoot -Force
 
@@ -174,6 +180,31 @@ jobs:
           if (-not (Test-Path (Join-Path $backendRoot 'pyproject.toml') -PathType Leaf) -or
               -not (Select-String -Path $taskRoutes -Pattern '@router.get\("/v1/desktop/tasks"\)' -Quiet)) {
             throw 'The packaged backend source is missing the V2-compatible desktop task API.'
+          }
+
+          # Assert every Hatch forced-inclusion input exists in the extracted
+          # source before attempting the same editable build used at app start.
+          $requiredInputs = @(
+            'src/openjarvis/agents/claude_code_runner/index.mjs',
+            'src/openjarvis/agents/claude_code_runner/package.json',
+            'src/openjarvis/channels/whatsapp_baileys_bridge',
+            'scripts/install',
+            'deploy/windows',
+            'configs/openjarvis/examples'
+          )
+          foreach ($relative in $requiredInputs) {
+            if (-not (Test-Path (Join-Path $backendRoot $relative))) {
+              throw "Packaged backend omitted required Hatch input: $relative"
+            }
+          }
+
+          $syncLog = Join-Path $env:RUNNER_TEMP 'packaged-backend-uv-sync.log'
+          Push-Location $backendRoot
+          try {
+            uv sync --locked --extra desktop --extra inference-cloud --extra inference-google --group desktop-native --inexact 2>&1 | Tee-Object -FilePath $syncLog
+            if ($LASTEXITCODE -ne 0) { throw "Packaged backend uv sync failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
           }
 
           $revision = (git rev-parse HEAD).Trim()
@@ -192,7 +223,7 @@ jobs:
         run: |
           $evidenceRoot = Join-Path $env:GITHUB_WORKSPACE 'release/evidence'
           New-Item -ItemType Directory -Force -Path $evidenceRoot | Out-Null
-          foreach ($name in @('frontend-test.log', 'frontend-build.log', 'python-test.log', 'cargo-test.log', 'tauri-frontend-build.log', 'tauri-windows-build.log')) {
+          foreach ($name in @('frontend-test.log', 'frontend-build.log', 'python-test.log', 'cargo-test.log', 'tauri-frontend-build.log', 'tauri-windows-build.log', 'packaged-backend-uv-sync.log')) {
             $source = Join-Path $env:RUNNER_TEMP $name
             if (Test-Path $source -PathType Leaf) { Copy-Item $source (Join-Path $evidenceRoot $name) -Force }
           }
