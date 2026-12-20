@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import threading
 import uuid
 import weakref
@@ -37,6 +38,85 @@ from openjarvis.server.models import (
 
 router = APIRouter()
 DESKTOP_TASK_API_VERSION = "1"
+
+
+_EXACT_WINDOW_ACTIVATION_PATTERNS = (
+    re.compile(
+        r"^(?:please\s+)?(?:activate|focus|show|switch\s+to|bring\s+to\s+front)\s+"
+        r"(?:the\s+)?(?:existing\s+)?window\s+(?:titled|named)\s+"
+        r"(?P<quote>[\"“])(?P<title>.+?)(?:[\"”])(?:[.!])?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+)?(?:activate|focus|show|switch\s+to)\s+"
+        r"(?P<quote>[\"“])(?P<title>.+?)(?:[\"”])(?:[.!])?$",
+        re.IGNORECASE,
+    ),
+)
+_DESKTOP_ACTION_LEAD = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you)\s+)?"
+    r"(?:open|launch|start|write|save|create|edit|click|type|press|activate|focus|"
+    r"switch|close|delete|move|send|submit|bring)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_desktop_instruction(instruction: str) -> tuple[str, str | None]:
+    """Recognize only one exact-title activation; never extract a partial plan."""
+    text = instruction.strip()
+    for pattern in _EXACT_WINDOW_ACTIVATION_PATTERNS:
+        match = pattern.fullmatch(text)
+        if match:
+            title = match.group("title")
+            if title.strip() and title == title.strip():
+                return "activate_window", title
+    if _DESKTOP_ACTION_LEAD.match(text):
+        return "unsupported_desktop_task", None
+    return "not_a_desktop_task", None
+
+
+@router.post("/v2/desktop/tasks/interpret")
+async def interpret_v2_desktop_instruction(request: Request):
+    """Route a narrow supported natural-language task into the V2 proposal flow."""
+    body = _v2_object(await _v2_body(request), {"instruction"}, label="Desktop instruction")
+    instruction = body["instruction"]
+    if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 4096:
+        raise HTTPException(status_code=400, detail="instruction must be 1 to 4096 characters")
+    kind, title = _classify_desktop_instruction(instruction)
+    if kind == "not_a_desktop_task":
+        return {"status": kind}
+    if kind == "unsupported_desktop_task":
+        return {
+            "status": kind,
+            "message": (
+                "I recognized a desktop task, but this build can only activate an already-open "
+                "window by exact title. App launch, typing, file changes, and multi-step tasks "
+                "are not enabled yet. Nothing was executed or partially proposed."
+            ),
+        }
+
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Native desktop task service is unavailable")
+    identity = _local_jarvis_identity(service)
+    try:
+        task = service.propose_v2_window_activation(identity=identity, window_title=title)
+        return {
+            "status": "proposal_created",
+            "task": _serialize_task_response(
+                service.get_status(identity=identity, task_id=task.task_id)
+            ),
+            "message": f"I prepared one action: activate the existing window titled {title!r}.",
+        }
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        from openjarvis.integrations.jarvis_core import PendingTaskLimitError
+
+        raise HTTPException(
+            status_code=429 if isinstance(exc, PendingTaskLimitError) else 400,
+            detail=str(exc),
+        ) from exc
 
 
 async def _v2_body(request: Request) -> Any:

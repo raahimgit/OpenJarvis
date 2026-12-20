@@ -5,6 +5,7 @@ import {
   fetchModels,
   fetchRecommendedModel,
   resetInferenceSource,
+  startBackend,
   type SetupStatus,
 } from '../lib/api';
 import { useAppStore } from '../lib/store';
@@ -133,6 +134,21 @@ export function SetupScreen({ onReady }: { onReady: () => void }) {
     }
   }, [poll]);
 
+  const retryBackend = useCallback(async () => {
+    setRecovering(true);
+    setRecoveryError('');
+    try {
+      // The source has already been explicitly configured. Ask the native app
+      // to restart its owned backend and keep polling the authoritative status.
+      await startBackend();
+      await poll();
+    } catch (error) {
+      setRecoveryError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRecovering(false);
+    }
+  }, [poll]);
+
   useEffect(() => {
     poll();
     const interval = setInterval(poll, 800);
@@ -224,6 +240,18 @@ export function SetupScreen({ onReady }: { onReady: () => void }) {
             <XCircle size={16} className="shrink-0 mt-0.5" />
             <span style={{ wordBreak: 'break-word', overflowWrap: 'anywhere' }}>{status.error}</span>
           </div>
+        )}
+
+        {status?.error && !status.requires_source && (
+          <button
+            type="button"
+            onClick={() => void retryBackend()}
+            disabled={recovering}
+            className="mt-3 w-full rounded-xl px-4 py-3 text-sm font-semibold disabled:opacity-60"
+            style={{ background: 'var(--color-accent)', color: 'white' }}
+          >
+            {recovering ? 'Restarting backend…' : 'Retry backend'}
+          </button>
         )}
 
         {recoveryError && (

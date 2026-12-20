@@ -457,6 +457,64 @@ def test_v2_proposal_delegates_to_the_dedicated_v2_service_path():
     assert response["task"]["digest_scheme"] == "jarvis-jcs-sha256-v2"
 
 
+def test_chat_task_interpretation_creates_only_a_single_supported_activation():
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    class V2Service:
+        proposed = None
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_window_activation(self, **kwargs):
+            self.proposed = kwargs
+            return SimpleNamespace(task_id="task-chat")
+
+        def get_status(self, **kwargs):
+            return {"task": {"task_id": kwargs["task_id"], "state": "proposed"}, "actions": []}
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.raw_body = b'{"instruction":"Please activate the window titled \\"Untitled - Notepad\\"."}'
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+    assert result["status"] == "proposal_created"
+    assert service.proposed == {"identity": None, "window_title": "Untitled - Notepad"}
+    assert result["task"]["task"]["task_id"] == "task-chat"
+
+
+@pytest.mark.parametrize(
+    ("instruction", "expected_status"),
+    [
+        ("Open Notepad, write a note, and save it", "unsupported_desktop_task"),
+        ("What is a good filename for a note?", "not_a_desktop_task"),
+        ('Activate the window titled "Notes", then save a file', "unsupported_desktop_task"),
+    ],
+)
+def test_chat_task_interpretation_never_partially_proposes_unregistered_steps(
+    instruction, expected_status
+):
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    class V2Service:
+        proposed = None
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_window_activation(self, **kwargs):
+            self.proposed = kwargs
+            return SimpleNamespace(task_id="task-chat")
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.raw_body = __import__("json").dumps({"instruction": instruction}).encode()
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+    assert result["status"] == expected_status
+    assert service.proposed is None
+    if expected_status == "unsupported_desktop_task":
+        assert "Nothing was executed or partially proposed" in result["message"]
+
+
 def test_only_scoped_v2_action_execution_endpoint_exists():
     from openjarvis.server.routes import router
 
@@ -478,6 +536,7 @@ def test_every_desktop_task_route_uses_the_configured_server_auth_policy():
         ("GET", "/v1/desktop/tasks", None, 200),
         ("GET", "/v1/desktop/tasks/task-1", None, 200),
         ("GET", "/v1/desktop/tasks/task-1/status", None, 200),
+        ("POST", "/v2/desktop/tasks/interpret", {"instruction": "What is a task plan?"}, 200),
         ("POST", "/v1/desktop/tasks", {"window_title": "Notepad"}, 201),
         ("POST", "/v1/desktop/tasks/task-1/approval-challenge", {}, 403),
         (

@@ -6,14 +6,16 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { JarvisDesktopTask } from '../../lib/jarvis-tasks';
 
-const { createWindowActivationTask, listDesktopTasks } = vi.hoisted(() => ({
-  createWindowActivationTask: vi.fn(),
+const { interpretDesktopInstruction, listDesktopTasks, reviewDesktopTask } = vi.hoisted(() => ({
+  interpretDesktopInstruction: vi.fn(),
   listDesktopTasks: vi.fn(),
+  reviewDesktopTask: vi.fn(),
 }));
 
 vi.mock('../../lib/jarvis-tasks', () => ({
-  createWindowActivationTask,
+  interpretDesktopInstruction,
   listDesktopTasks,
+  reviewDesktopTask,
 }));
 vi.mock('../../lib/api', () => ({ isTauri: () => true }));
 
@@ -45,7 +47,8 @@ const sampleTask: JarvisDesktopTask = {
 describe('JarvisTaskPanel (isolated frontend component tests)', () => {
   beforeEach(() => {
     listDesktopTasks.mockReset();
-    createWindowActivationTask.mockReset();
+    interpretDesktopInstruction.mockReset();
+    reviewDesktopTask.mockReset();
   });
 
   afterEach(() => cleanup());
@@ -88,17 +91,67 @@ describe('JarvisTaskPanel (isolated frontend component tests)', () => {
 
   it('submits a proposal and refreshes the list from the API client', async () => {
     listDesktopTasks.mockResolvedValueOnce([]).mockResolvedValueOnce([sampleTask]);
-    createWindowActivationTask.mockResolvedValueOnce(sampleTask);
     render(<JarvisTaskPanel />);
     await screen.findByText('No desktop tasks yet.');
 
-    fireEvent.change(screen.getByLabelText('Exact window title'), {
-      target: { value: 'Untitled - Notepad' },
+    fireEvent.change(screen.getByLabelText('Desktop task instruction'), {
+      target: { value: 'Activate the window titled "Untitled - Notepad"' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Propose task' }));
+    interpretDesktopInstruction.mockResolvedValueOnce({
+      status: 'proposal_created',
+      message: 'I prepared one action.',
+      task: sampleTask,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Plan task' }));
 
-    await waitFor(() => expect(createWindowActivationTask).toHaveBeenCalledWith('Untitled - Notepad'));
+    await waitFor(() => expect(interpretDesktopInstruction).toHaveBeenCalledWith(
+      'Activate the window titled "Untitled - Notepad"',
+    ));
     expect(await screen.findByText('Activate the selected Notepad window')).toBeTruthy();
     expect(listDesktopTasks).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not partially propose unsupported multi-step desktop work', async () => {
+    listDesktopTasks.mockResolvedValueOnce([]);
+    interpretDesktopInstruction.mockResolvedValueOnce({
+      status: 'unsupported_desktop_task',
+      message: 'This build cannot execute multi-step file work. Nothing was executed or partially proposed.',
+    });
+    render(<JarvisTaskPanel />);
+    await screen.findByText('No desktop tasks yet.');
+
+    fireEvent.change(screen.getByLabelText('Desktop task instruction'), {
+      target: { value: 'Open Notepad, write a note, and save it' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Plan task' }));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('Nothing was executed');
+    expect(listDesktopTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces proposal errors without making a task appear', async () => {
+    listDesktopTasks.mockResolvedValueOnce([]);
+    interpretDesktopInstruction.mockRejectedValueOnce(new Error('Target not found.'));
+    render(<JarvisTaskPanel />);
+    await screen.findByText('No desktop tasks yet.');
+
+    fireEvent.change(screen.getByLabelText('Desktop task instruction'), {
+      target: { value: 'Activate the window titled "Missing"' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Plan task' }));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('Target not found');
+    expect(listDesktopTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens native authorization for the selected pending task and refreshes status', async () => {
+    listDesktopTasks.mockResolvedValue([sampleTask]);
+    reviewDesktopTask.mockResolvedValue(undefined);
+    render(<JarvisTaskPanel />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Review and authorize' }));
+
+    await waitFor(() => expect(reviewDesktopTask).toHaveBeenCalledWith('task-e2e-1'));
+    await waitFor(() => expect(listDesktopTasks).toHaveBeenCalledTimes(2));
   });
 });

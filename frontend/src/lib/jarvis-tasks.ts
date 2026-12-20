@@ -19,6 +19,11 @@ export interface JarvisDesktopTask {
   attempts?: Array<{ attempt_id: string; state: string; failure?: { code?: string; message?: string } | null }>;
 }
 
+export type DesktopInstructionResult =
+  | { status: 'not_a_desktop_task' }
+  | { status: 'unsupported_desktop_task'; message: string }
+  | { status: 'proposal_created'; message: string; task: JarvisDesktopTask };
+
 async function readTasks(path: string): Promise<JarvisDesktopTask[]> {
   const response = await taskApiFetch(path);
   if (!response.ok) throw new Error(`Could not load desktop tasks (${response.status}).`);
@@ -45,6 +50,37 @@ export async function createWindowActivationTask(windowTitle: string): Promise<J
   });
   if (!response.ok) throw new Error(`Could not create desktop task (${response.status}).`);
   return response.json() as Promise<JarvisDesktopTask>;
+}
+
+/** Route a natural-language instruction through the backend's strict supported-operation parser. */
+export async function interpretDesktopInstruction(instruction: string): Promise<DesktopInstructionResult> {
+  if (!isTauri()) throw new Error('Desktop task planning is available only in the native app.');
+  const response = await taskApiFetch('/v2/desktop/tasks/interpret', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ instruction }),
+  });
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const body = await response.json() as { detail?: unknown };
+      if (typeof body.detail === 'string') detail = body.detail;
+    } catch { /* keep the status-based message */ }
+    throw new Error(detail || `Could not plan desktop task (${response.status}).`);
+  }
+  const result = await response.json() as DesktopInstructionResult;
+  if (!result || !['not_a_desktop_task', 'unsupported_desktop_task', 'proposal_created'].includes(result.status)) {
+    throw new Error('The task planner returned an invalid response.');
+  }
+  return result;
+}
+
+/** Ask the native application to show its existing signed human-review flow for this task. */
+export async function reviewDesktopTask(taskId: string): Promise<void> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) throw new Error('Invalid desktop task ID.');
+  if (!isTauri()) throw new Error('Native approval is available only in the desktop app.');
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke<void>('review_v2_task_from_ui', { taskId });
 }
 
 export async function getDesktopTaskStatus(taskId: string): Promise<JarvisDesktopTask> {

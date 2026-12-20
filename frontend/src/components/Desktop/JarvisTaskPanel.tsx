@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { createWindowActivationTask, listDesktopTasks, type JarvisDesktopTask } from '../../lib/jarvis-tasks';
+import { interpretDesktopInstruction, listDesktopTasks, reviewDesktopTask, type JarvisDesktopTask } from '../../lib/jarvis-tasks';
 import { isTauri } from '../../lib/api';
 
 const stateLabels: Record<string, string> = {
@@ -10,9 +10,10 @@ const stateLabels: Record<string, string> = {
 };
 
 export function JarvisTaskPanel() {
-  const [title, setTitle] = useState('');
+  const [instruction, setInstruction] = useState('');
   const [tasks, setTasks] = useState<JarvisDesktopTask[]>([]);
   const [busy, setBusy] = useState(false);
+  const [reviewingTaskId, setReviewingTaskId] = useState('');
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
 
@@ -31,14 +32,29 @@ export function JarvisTaskPanel() {
 
   const propose = async (event: FormEvent) => {
     event.preventDefault();
-    if (!title.trim() || busy) return;
+    if (!instruction.trim() || busy) return;
     setBusy(true); setError('');
     try {
-      await createWindowActivationTask(title);
-      setTitle('');
+      const result = await interpretDesktopInstruction(instruction);
+      if (result.status === 'not_a_desktop_task') {
+        throw new Error('Describe a supported desktop task. Currently, Jarvis can activate an already-open window by its exact title.');
+      }
+      if (result.status === 'unsupported_desktop_task') {
+        throw new Error(result.message);
+      }
+      setInstruction('');
       await refresh();
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not create desktop task.'); }
     finally { setBusy(false); }
+  };
+
+  const review = async (taskId: string) => {
+    setReviewingTaskId(taskId); setError('');
+    try {
+      await reviewDesktopTask(taskId);
+      await refresh();
+    } catch (e) { setError(e instanceof Error ? e.message : 'Native task review could not continue.'); }
+    finally { setReviewingTaskId(''); }
   };
 
   if (!isTauri()) return null;
@@ -46,16 +62,16 @@ export function JarvisTaskPanel() {
     <section className="border-b border-border px-4 py-3" aria-label="Jarvis Core desktop tasks">
       <form onSubmit={propose} className="flex flex-wrap items-end gap-2">
         <label className="min-w-56 flex-1 text-xs text-muted-foreground">
-          Desktop task · activate a window by exact title
-          <input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={256}
+          Describe a desktop task
+          <input value={instruction} onChange={(e) => setInstruction(e.target.value)} maxLength={4096}
             className="mt-1 w-full rounded border border-border bg-background px-2 py-1.5 text-sm text-foreground"
-            placeholder="Exact window title" aria-label="Exact window title" />
+            placeholder={'Activate the window titled "Untitled - Notepad"'} aria-label="Desktop task instruction" />
         </label>
-        <button type="submit" disabled={!title.trim() || busy}
+        <button type="submit" disabled={!instruction.trim() || busy}
           className="rounded bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50">
-          Propose task
+          {busy ? 'Planning…' : 'Plan task'}
         </button>
-        <span className="text-xs text-muted-foreground">Chat does not execute desktop tasks. Review proposals from the native tray menu.</span>
+        <span className="text-xs text-muted-foreground">Supported now: activate an already-open window by exact title. Approval is required before execution.</span>
       </form>
       {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
       <div className="mt-2 flex max-h-36 flex-col gap-2 overflow-auto">
@@ -76,6 +92,13 @@ export function JarvisTaskPanel() {
                 Attempt {attempt.attempt_id}: {attempt.state}{attempt.failure?.message ? ` · ${attempt.failure.message}` : ''}
               </p>
             ))}
+            {task.state === 'proposed' && task.digest_scheme === 'jarvis-jcs-sha256-v2' && (
+              <button type="button" onClick={() => void review(task.task_id)}
+                disabled={!!reviewingTaskId}
+                className="mt-2 rounded bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-50">
+                {reviewingTaskId === task.task_id ? 'Opening native review…' : 'Review and authorize'}
+              </button>
+            )}
           </article>
         ))}
         {!loaded && !error && <p role="status" className="text-xs text-muted-foreground">Loading desktop tasks…</p>}

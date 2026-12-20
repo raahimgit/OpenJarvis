@@ -3,7 +3,8 @@ import { Send, Square, Paperclip, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
 import { streamChat, streamResearch } from '../../lib/sse';
-import { fetchSavings } from '../../lib/api';
+import { fetchSavings, isTauri } from '../../lib/api';
+import { interpretDesktopInstruction } from '../../lib/jarvis-tasks';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
 import {
@@ -251,8 +252,30 @@ export function InputArea() {
         : `Request: "${content.slice(0, 80)}${content.length > 80 ? '...' : ''}" → ${selectedModel}`,
     });
 
+    let desktopTaskHandled = false;
     try {
-      if (deepResearch) {
+      if (!deepResearch && isTauri()) {
+        const taskIntent = await interpretDesktopInstruction(content);
+        if (taskIntent.status === 'unsupported_desktop_task') {
+          desktopTaskHandled = true;
+          accumulatedContent = taskIntent.message;
+        } else if (taskIntent.status === 'proposal_created') {
+          desktopTaskHandled = true;
+          accumulatedContent = `${taskIntent.message}\n\nProposal ${taskIntent.task.task.task_id} is pending. Nothing has executed yet. Review and authorize it in the Desktop Tasks panel.`;
+          useAppStore.getState().addLogEntry({
+            timestamp: Date.now(),
+            level: 'info',
+            category: 'chat',
+            message: `Created pending native-review task ${taskIntent.task.task.task_id}`,
+          });
+        }
+        if (desktopTaskHandled) {
+          setStreamState({ content: accumulatedContent, phase: '' });
+          updateLastAssistant(convId, accumulatedContent);
+        }
+      }
+
+      if (!desktopTaskHandled && deepResearch) {
         for await (const ev of streamResearch(
           content,
           selectedModel,
@@ -376,7 +399,7 @@ export function InputArea() {
             break;
           }
         }
-      } else {
+      } else if (!desktopTaskHandled) {
       for await (const sseEvent of streamChat(
         { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
         controller.signal,

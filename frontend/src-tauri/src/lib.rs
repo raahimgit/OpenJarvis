@@ -3111,6 +3111,7 @@ async fn review_pending_v2_desktop_task(
     app: tauri::AppHandle,
     status: SharedStatus,
     session: SharedApprovalSession,
+    requested_task_id: Option<String>,
 ) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
@@ -3123,7 +3124,11 @@ async fn review_pending_v2_desktop_task(
             .blocking_show_with_result();
         return;
     };
-    if let Err(error) = review_pending_v2_desktop_task_inner(app.clone(), status, session).await {
+    if let Err(error) = review_pending_v2_desktop_task_inner(
+        app.clone(), status, session, requested_task_id,
+    )
+    .await
+    {
         let dialog = app
             .dialog()
             .message(error)
@@ -3141,6 +3146,7 @@ async fn review_pending_v2_desktop_task_inner(
     app: tauri::AppHandle,
     status: SharedStatus,
     session: SharedApprovalSession,
+    requested_task_id: Option<String>,
 ) -> Result<(), String> {
     use tauri_plugin_dialog::{
         DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
@@ -3188,24 +3194,41 @@ async fn review_pending_v2_desktop_task_inner(
         pending_task_choice_text(entry, 0, tasks.len())?;
     }
 
-    let selection = choose_pending_task(&tasks, |index, entry| {
-        let Ok((_, _, message)) = pending_task_choice_text(entry, index, tasks.len()) else {
-            return NativeTaskChoice::Dismiss;
-        };
-        let choice = window
-            .dialog()
-            .message(message)
-            .title("OpenJarvis — Select JCS V2 task")
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::YesNoCancelCustom(
-                "Review exact plan".into(),
-                "Next task".into(),
-                "Stop review".into(),
-            ))
-            .parent(&window)
-            .blocking_show_with_result();
-        native_task_choice_from_dialog(choice)
-    });
+    let selection = if let Some(requested_task_id) = requested_task_id {
+        tasks
+            .iter()
+            .position(|entry| {
+                entry
+                    .pointer("/task/task_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(requested_task_id.as_str())
+            })
+            .map(NativeTaskSelection::Selected)
+            .ok_or_else(|| {
+                format!(
+                    "Task {requested_task_id} is no longer pending. Refresh the task list and review a current proposal."
+                )
+            })?
+    } else {
+        choose_pending_task(&tasks, |index, entry| {
+            let Ok((_, _, message)) = pending_task_choice_text(entry, index, tasks.len()) else {
+                return NativeTaskChoice::Dismiss;
+            };
+            let choice = window
+                .dialog()
+                .message(message)
+                .title("OpenJarvis — Select JCS V2 task")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::YesNoCancelCustom(
+                    "Review exact plan".into(),
+                    "Next task".into(),
+                    "Stop review".into(),
+                ))
+                .parent(&window)
+                .blocking_show_with_result();
+            native_task_choice_from_dialog(choice)
+        })
+    };
     let index = match selection {
         NativeTaskSelection::Selected(index) => index,
         NativeTaskSelection::Dismissed => {
@@ -3423,6 +3446,29 @@ async fn review_pending_v2_desktop_task_inner(
     Ok(())
 }
 
+/// The normal task panel may request a native review for one visible task.
+/// This command can only open the existing native review path; it cannot sign
+/// a decision without the user choosing in the native confirmation dialog.
+#[tauri::command]
+async fn review_v2_task_from_ui(
+    app: tauri::AppHandle,
+    task_id: String,
+    status: tauri::State<'_, SharedStatus>,
+    session: tauri::State<'_, SharedApprovalSession>,
+) -> Result<(), String> {
+    if task_id.is_empty() || task_id.len() > 128 {
+        return Err("Invalid task ID for native review".into());
+    }
+    review_pending_v2_desktop_task(
+        app,
+        status.inner().clone(),
+        session.inner().clone(),
+        Some(task_id),
+    )
+    .await;
+    Ok(())
+}
+
 async fn v2_response_body(response: reqwest::Response, context: &str) -> Result<String, String> {
     let status = response.status();
     let body = response
@@ -3446,10 +3492,15 @@ async fn start_backend(
     status: tauri::State<'_, SharedStatus>,
     approval_session: tauri::State<'_, SharedApprovalSession>,
 ) -> Result<(), String> {
-    if read_configured_inference_config().is_none() {
+    let Some(config) = read_configured_inference_config() else {
         *status.lock().await = SetupStatus::default();
         return Err("Choose an inference source before starting OpenJarvis.".into());
-    }
+    };
+    // Recovery is application-owned: terminate any child handles left by a
+    // failed or interrupted boot before starting a fresh managed boot. This
+    // also prevents a retry from layering a second server over stale state.
+    backend.lock().await.stop_all().await;
+    *status.lock().await = SetupStatus::starting(&config);
     let b = backend.inner().clone();
     let s = status.inner().clone();
     start_managed_boot(b, s, approval_session.inner().clone()).await;
@@ -5154,6 +5205,7 @@ pub fn run() {
                                 app.clone(),
                                 approval_status.clone(),
                                 approval_session.clone(),
+                                None,
                             ));
                         }
                         _ => {}
@@ -5229,6 +5281,7 @@ pub fn run() {
             toggle_overlay,
             hide_overlay,
             get_overlay_conversation,
+            review_v2_task_from_ui,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenJarvis Desktop")
