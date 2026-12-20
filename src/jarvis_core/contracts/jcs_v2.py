@@ -23,6 +23,10 @@ V2_OPERATION = "ui.window_activate"
 V2_OPERATION_VERSION = "1.0"
 V2_PREDICATE_ID = "ui.window_foreground"
 V2_PREDICATE_VERSION = "1.0"
+V2_NOTEPAD_OPERATION = "notepad.create_and_save"
+V2_NOTEPAD_OPERATION_VERSION = "1.0"
+V2_FILE_PREDICATE_ID = "fs.content_sha256_equals"
+V2_FILE_PREDICATE_VERSION = "1.0"
 
 V2_DIGEST_DOMAINS: FrozenSet[str] = frozenset(
     {
@@ -534,6 +538,21 @@ def validate_v2_target_payload(raw: Any) -> Dict[str, Any]:
     )
     strategy = _require_nonempty_str(m["strategy"], field="target.strategy", max_utf8_bytes=64)
     version = _require_nonempty_str(m["version"], field="target.version", max_utf8_bytes=32)
+    if strategy == "filesystem_path" and version == "1.0":
+        if m["adapter_namespace"] != "windows.filesystem":
+            raise JcsV2SchemaError("filesystem_path@1.0 requires adapter_namespace='windows.filesystem'")
+        locator = _require_mapping_exact(m["semantic_locator"], required_keys=frozenset({"path", "allowed_root"}), context="target.semantic_locator")
+        path = _require_nonempty_str(locator["path"], field="target.semantic_locator.path", max_utf8_bytes=4096)
+        allowed_root = _require_nonempty_str(locator["allowed_root"], field="target.semantic_locator.allowed_root", max_utf8_bytes=4096)
+        if path != path.strip() or allowed_root != allowed_root.strip() or "\x00" in path + allowed_root:
+            raise JcsV2SchemaError("target paths must be trimmed and contain no NUL")
+        return {
+            "target_id": _require_nonempty_str(m["target_id"], field="target.target_id", max_utf8_bytes=256),
+            "adapter_namespace": "windows.filesystem",
+            "strategy": strategy,
+            "semantic_locator": {"path": path, "allowed_root": allowed_root},
+            "version": version,
+        }
     if strategy != V2_LOCATOR_STRATEGY or version != V2_LOCATOR_VERSION:
         raise JcsV2SchemaError(f"Unregistered V2 locator: {strategy}@{version}")
     ws = validate_v2_locator(m["semantic_locator"])
@@ -550,6 +569,22 @@ def validate_v2_target_payload(raw: Any) -> Dict[str, Any]:
 
 def validate_v2_arguments_payload(raw: Any) -> Dict[str, Any]:
     m = _require_mapping_exact(raw, required_keys=frozenset({"payload"}), context="arguments")
+    raw_payload = m["payload"]
+    if isinstance(raw_payload, Mapping) and set(raw_payload) == {"output_path", "allowed_root", "text", "content_sha256"}:
+        payload = _require_mapping_exact(
+            raw_payload,
+            required_keys=frozenset({"output_path", "allowed_root", "text", "content_sha256"}),
+            context="arguments.payload",
+        )
+        output_path = _require_nonempty_str(payload["output_path"], field="arguments.payload.output_path", max_utf8_bytes=4096)
+        allowed_root = _require_nonempty_str(payload["allowed_root"], field="arguments.payload.allowed_root", max_utf8_bytes=4096)
+        text = _require_nonempty_str(payload["text"], field="arguments.payload.text", max_utf8_bytes=65536)
+        digest = _require_nonempty_str(payload["content_sha256"], field="arguments.payload.content_sha256", max_utf8_bytes=71)
+        if output_path != output_path.strip() or allowed_root != allowed_root.strip() or "\x00" in output_path + allowed_root:
+            raise JcsV2SchemaError("Notepad paths must be trimmed and contain no NUL")
+        if not _DIGEST_RE.fullmatch(digest):
+            raise JcsV2SchemaError("arguments.payload.content_sha256 must be sha256:<64 lowercase hex>")
+        return {"payload": {"output_path": output_path, "allowed_root": allowed_root, "text": text, "content_sha256": digest}}
     p = _require_mapping_exact(
         m["payload"], required_keys=frozenset({"require_visible"}), context="arguments.payload"
     )
@@ -569,21 +604,27 @@ def validate_v2_expected_effects_payload(raw: Any) -> List[Dict[str, Any]]:
     )
     pred_id = _require_nonempty_str(eff["predicate_id"], field="predicate_id", max_utf8_bytes=128)
     pred_ver = _require_nonempty_str(eff["predicate_version"], field="predicate_version", max_utf8_bytes=32)
-    if pred_id != V2_PREDICATE_ID or pred_ver != V2_PREDICATE_VERSION:
+    if pred_id == V2_PREDICATE_ID and pred_ver == V2_PREDICATE_VERSION:
+        params = _require_mapping_exact(eff["parameters"], required_keys=frozenset({"expected"}), context="expected_effects[0].parameters")
+        expected_val = _require_bool(params["expected"], field="expected_effects[0].parameters.expected")
+        if expected_val is not True:
+            raise JcsV2SchemaError("ui.window_foreground@1.0 requires parameters.expected == true")
+        normalized_params = {"expected": True}
+    elif pred_id == V2_FILE_PREDICATE_ID and pred_ver == V2_FILE_PREDICATE_VERSION:
+        params = _require_mapping_exact(eff["parameters"], required_keys=frozenset({"sha256"}), context="expected_effects[0].parameters")
+        digest = _require_nonempty_str(params["sha256"], field="expected_effects[0].parameters.sha256", max_utf8_bytes=71)
+        if not _DIGEST_RE.fullmatch(digest):
+            raise JcsV2SchemaError("fs.content_sha256_equals@1.0 requires sha256:<64 lowercase hex>")
+        normalized_params = {"sha256": digest}
+    else:
         raise JcsV2SchemaError(f"Unregistered V2 predicate: {pred_id}@{pred_ver}")
-    params = _require_mapping_exact(
-        eff["parameters"], required_keys=frozenset({"expected"}), context="expected_effects[0].parameters"
-    )
-    expected_val = _require_bool(params["expected"], field="expected_effects[0].parameters.expected")
-    if expected_val is not True:
-        raise JcsV2SchemaError("ui.window_foreground@1.0 requires parameters.expected == true")
     return [
         {
             "effect_id": _require_nonempty_str(eff["effect_id"], field="effect_id", max_utf8_bytes=256),
             "predicate_id": pred_id,
             "predicate_version": pred_ver,
             "target_id": _require_nonempty_str(eff["target_id"], field="target_id", max_utf8_bytes=256),
-            "parameters": {"expected": True},
+            "parameters": normalized_params,
             "required": _require_bool(eff["required"], field="required"),
             "version": _require_nonempty_str(eff["version"], field="version", max_utf8_bytes=32),
         }
@@ -616,7 +657,7 @@ def validate_v2_action_payload(raw: Any) -> Dict[str, Any]:
     m = _require_mapping_exact(raw, required_keys=req_keys, context="action")
     op = _require_nonempty_str(m["operation"], field="action.operation", max_utf8_bytes=128)
     op_ver = _require_nonempty_str(m["operation_version"], field="action.operation_version", max_utf8_bytes=32)
-    if op != V2_OPERATION or op_ver != V2_OPERATION_VERSION:
+    if (op, op_ver) not in {(V2_OPERATION, V2_OPERATION_VERSION), (V2_NOTEPAD_OPERATION, V2_NOTEPAD_OPERATION_VERSION)}:
         raise JcsV2SchemaError(f"Unregistered V2 operation: {op}@{op_ver}")
     if not isinstance(m["preconditions"], (list, tuple)) or len(m["preconditions"]) != 0:
         raise JcsV2SchemaError("action.preconditions must be an empty array in initial V2 registry")
@@ -631,6 +672,9 @@ def validate_v2_action_payload(raw: Any) -> Dict[str, Any]:
     idem = _require_nonempty_str(m["idempotency"], field="action.idempotency", max_utf8_bytes=32)
     if idem not in _IDEMPOTENCY_CLASSES:
         raise JcsV2SchemaError(f"Invalid idempotency: {idem!r}")
+    if op == V2_NOTEPAD_OPERATION:
+        if risk != "high" or idem != "non_idempotent" or m["externally_consequential"] is not True:
+            raise JcsV2SchemaError("notepad.create_and_save@1.0 requires high, non_idempotent, externally consequential policy")
 
     return {
         "task_id": _require_nonempty_str(m["task_id"], field="action.task_id", max_utf8_bytes=256),
@@ -733,35 +777,40 @@ def validate_v2_approval_binding_payload(raw: Any) -> Dict[str, Any]:
     one_time = _require_bool(m["one_time"], field="approval_binding.one_time")
     if one_time is not True:
         raise JcsV2SchemaError("approval_binding.one_time must be true")
-    tid = _require_mapping_exact(
-        m["authorized_target_identity"],
-        required_keys=frozenset({"hwnd", "process_id", "process_created_at_utc", "executable_name", "class_name"}),
-        context="authorized_target_identity",
-    )
-    hwnd = _require_nonempty_str(tid["hwnd"], field="authorized_target_identity.hwnd", max_utf8_bytes=32)
-    if not _HWND_RE.match(hwnd):
-        raise JcsV2SchemaError(f"Invalid canonical HWND: {hwnd!r}")
-    pid = _require_int_token(
-        tid["process_id"], field="authorized_target_identity.process_id", min_val=1, max_val=4_294_967_295
-    )
+    tid_raw = m["authorized_target_identity"]
+    if isinstance(tid_raw, Mapping) and tid_raw.get("identity_type") == "filesystem_path":
+        tid = _require_mapping_exact(tid_raw, required_keys=frozenset({"identity_type", "path", "allowed_root", "parent_identity"}), context="authorized_target_identity")
+        parent = _require_mapping_exact(tid["parent_identity"], required_keys=frozenset({"device", "inode"}), context="authorized_target_identity.parent_identity")
+        device = _require_int_token(parent["device"], field="authorized_target_identity.parent_identity.device", min_val=1, max_val=MAX_SAFE_INT)
+        inode = _require_int_token(parent["inode"], field="authorized_target_identity.parent_identity.inode", min_val=1, max_val=MAX_SAFE_INT)
+        path = _require_nonempty_str(tid["path"], field="authorized_target_identity.path", max_utf8_bytes=4096)
+        root = _require_nonempty_str(tid["allowed_root"], field="authorized_target_identity.allowed_root", max_utf8_bytes=4096)
+        authorized_identity = {"identity_type": "filesystem_path", "path": path, "allowed_root": root, "parent_identity": {"device": device, "inode": inode}}
+    else:
+        tid = _require_mapping_exact(
+            tid_raw,
+            required_keys=frozenset({"hwnd", "process_id", "process_created_at_utc", "executable_name", "class_name"}),
+            context="authorized_target_identity",
+        )
+        hwnd = _require_nonempty_str(tid["hwnd"], field="authorized_target_identity.hwnd", max_utf8_bytes=32)
+        if not _HWND_RE.match(hwnd):
+            raise JcsV2SchemaError(f"Invalid canonical HWND: {hwnd!r}")
+        pid = _require_int_token(
+            tid["process_id"], field="authorized_target_identity.process_id", min_val=1, max_val=4_294_967_295
+        )
+        authorized_identity = {
+            "hwnd": hwnd,
+            "process_id": pid,
+            "process_created_at_utc": _require_utc_rfc3339(tid["process_created_at_utc"], field="authorized_target_identity.process_created_at_utc"),
+            "executable_name": _require_nonempty_str(tid["executable_name"], field="authorized_target_identity.executable_name", max_utf8_bytes=4096),
+            "class_name": _require_nonempty_str(tid["class_name"], field="authorized_target_identity.class_name", max_utf8_bytes=4096),
+        }
     return {
         "task_id": _require_nonempty_str(m["task_id"], field="approval_binding.task_id", max_utf8_bytes=256),
         "action_id": _require_nonempty_str(m["action_id"], field="approval_binding.action_id", max_utf8_bytes=256),
         "task_digest": validate_v2_digest_envelope(m["task_digest"], expected_domain="task").to_dict(),
         "action_digest": validate_v2_digest_envelope(m["action_digest"], expected_domain="action").to_dict(),
-        "authorized_target_identity": {
-            "hwnd": hwnd,
-            "process_id": pid,
-            "process_created_at_utc": _require_utc_rfc3339(
-                tid["process_created_at_utc"], field="authorized_target_identity.process_created_at_utc"
-            ),
-            "executable_name": _require_nonempty_str(
-                tid["executable_name"], field="authorized_target_identity.executable_name", max_utf8_bytes=4096
-            ),
-            "class_name": _require_nonempty_str(
-                tid["class_name"], field="authorized_target_identity.class_name", max_utf8_bytes=4096
-            ),
-        },
+        "authorized_target_identity": authorized_identity,
         "one_time": True,
     }
 

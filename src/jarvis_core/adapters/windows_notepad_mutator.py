@@ -1,4 +1,4 @@
-"""Controlled, narrow Windows Notepad mutation adapter (P3 proof of concept).
+"""Controlled, narrow Windows Notepad create-and-save operation.
 
 Safety boundaries:
 - Strictly scoped to ``notepad.create_and_save`` within an explicit ``allowed_root``.
@@ -7,7 +7,7 @@ Safety boundaries:
 - Prefers editable UIA patterns (ValuePattern.SetValue, InvokePattern.Invoke);
   uses SendInput only as a controlled fallback with immediate foreground-window
   verification (GetForegroundWindow() == target_hwnd).
-- Cleans up ONLY the test-created HWND via WM_CLOSE (never TerminateProcess on
+- Cleans up ONLY the operation-created HWND via WM_CLOSE (never TerminateProcess on
   shared Windows 11 Notepad host processes).
 """
 
@@ -68,6 +68,33 @@ class NotepadMutationError(RuntimeError):
         self.code = code
         self.message = message
         self.category = category
+
+
+def windows_documents_directory() -> Path:
+    """Return the current user's Documents known folder, including redirection."""
+    if sys.platform != "win32":
+        raise RuntimeError("The Notepad desktop operation is available only on Windows")
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    folder = GUID(0xFDD39AD0, 0x238F, 0x46AF, (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7))
+    result = wintypes.LPWSTR()
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    shell32.SHGetKnownFolderPath.argtypes = [ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(wintypes.LPWSTR)]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    hr = shell32.SHGetKnownFolderPath(ctypes.byref(folder), 0, None, ctypes.byref(result))
+    if hr < 0 or not result.value:
+        raise OSError(f"SHGetKnownFolderPath(FOLDERID_Documents) failed: HRESULT 0x{hr & 0xffffffff:08x}")
+    try:
+        path = Path(result.value)
+        if not path.is_dir() or _is_reparse_or_symlink(path):
+            raise RuntimeError("The Documents known folder is unavailable or uses an unsupported reparse point")
+        return path.resolve(strict=True)
+    finally:
+        ole32.CoTaskMemFree(result)
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -863,6 +890,9 @@ class WindowsNotepadMutator:
         allowed_root: str | Path,
         text: str,
         timeout_ms: int = 8000,
+        expected_parent_identity: tuple[int, int] | None = None,
+        resolved_at_monotonic: float | None = None,
+        freshness_ttl_ms: int | None = None,
     ) -> ExecutionResult:
         started_at = utc_now_iso()
         t0 = time.perf_counter()
@@ -880,6 +910,15 @@ class WindowsNotepadMutator:
             entry_method = driver.enter_text_and_verify(
                 created_hwnd, text, timeout_s=min(4.0, timeout_s)
             )
+            if expected_parent_identity is not None:
+                # Recheck the exact authorized directory immediately before the
+                # save operation; UIA work can consume a meaningful part of TTL.
+                safe_path = validate_safe_output_path(output_path, allowed_root)
+                parent = safe_path.parent.stat()
+                if (int(parent.st_dev), int(parent.st_ino)) != expected_parent_identity:
+                    raise NotepadMutationError(stage="path_validation", code="parent_identity_changed", message="Authorized output directory changed before save", category=FailureCategory.TARGET_STALE)
+                if resolved_at_monotonic is None or freshness_ttl_ms is None or (time.monotonic() - resolved_at_monotonic) * 1000 > freshness_ttl_ms:
+                    raise NotepadMutationError(stage="path_validation", code="target_freshness_expired", message="Authorized filesystem target expired before save", category=FailureCategory.TARGET_STALE)
             driver.save_to_path(
                 created_hwnd, safe_path, timeout_s=min(5.0, timeout_s)
             )
@@ -898,7 +937,7 @@ class WindowsNotepadMutator:
                         claimed_success=True,
                     ),
                     ReportedEffect(
-                        description=f"Closed test-created HWND {hex(created_hwnd)}={closed}",
+                        description=f"Closed operation-created HWND {hex(created_hwnd)}={closed}",
                         claimed_success=closed,
                     ),
                 ),

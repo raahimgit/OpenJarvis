@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +19,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from jarvis_core.adapters.fake import InMemoryEvidenceStore
 from jarvis_core.adapters.windows_observer import WindowsObserverAdapter
-from jarvis_core.contracts.action import ActionRecord, ExpectedEffect
+from jarvis_core.contracts.action import ActionRecord, ExpectedEffect, IdempotencyClass
 from jarvis_core.contracts.common import (
     EvidenceSourceTrust,
     FailureCategory,
@@ -60,6 +62,58 @@ def _make_action(locator: Dict[str, Any]) -> ActionRecord:
 
 
 class TestWindowsObserverUnitAndContract(unittest.TestCase):
+    def test_v2_filesystem_observation_independently_hashes_bound_file(self) -> None:
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "note.txt"
+            content = b"Jarvis independent observation"
+            output.write_bytes(content)
+            parent = root.stat()
+            digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
+            identity = {
+                "identity_type": "filesystem_path", "path": str(output),
+                "allowed_root": str(root),
+                "parent_identity": {"device": int(parent.st_dev), "inode": int(parent.st_ino)},
+            }
+            target = TargetIdentity(
+                target_id="file-observe", adapter_namespace="windows.filesystem",
+                strategy=LocatorStrategy.FILESYSTEM_PATH,
+                semantic_locator={"path": str(output), "allowed_root": str(root)},
+                native_handle_token=json.dumps({"filesystem_path": identity}),
+                freshness_ttl_ms=60000,
+            )
+            action = ActionRecord(
+                action_id="action-observe", task_id="task-observe", sequence_index=0,
+                operation="notepad.create_and_save", operation_version="1.0", target=target,
+                arguments={"payload": {"output_path": str(output), "allowed_root": str(root), "text": content.decode(), "content_sha256": digest}},
+                risk_class=RiskClass.HIGH, idempotency=IdempotencyClass.NON_IDEMPOTENT,
+                externally_consequential=True,
+                expected_effects=(ExpectedEffect(
+                    effect_id="file-hash", predicate_id="fs.content_sha256_equals",
+                    predicate_version="1.0", target_id=target.target_id,
+                    parameters={"sha256": digest},
+                ),),
+                timeout_ms=60000, max_attempts=1, target_freshness_ttl_ms=60000,
+                digest_scheme=JCS_V2_SCHEME,
+            )
+            store = InMemoryEvidenceStore()
+            observer = WindowsObserverAdapter(evidence_store=store)
+            observation = observer.observe(
+                task_id=action.task_id, action=action, attempt_id="attempt-1", trace_id="trace-1"
+            )
+            self.assertEqual(observation.completeness, ObservationCompleteness.COMPLETE)
+            self.assertEqual(observation.structured_state["content_sha256"], digest)
+            self.assertTrue(observation.structured_state["file_exists"])
+            self.assertEqual(len(observation.evidence_refs), 1)
+
+            output.write_bytes(b"replaced")
+            mismatch = observer.observe(
+                task_id=action.task_id, action=action, attempt_id="attempt-2", trace_id="trace-2"
+            )
+            self.assertNotEqual(mismatch.structured_state["content_sha256"], digest)
+
     def test_contract_exposes_no_mutating_methods(self) -> None:
         store = InMemoryEvidenceStore()
         adapter = WindowsObserverAdapter(evidence_store=store)

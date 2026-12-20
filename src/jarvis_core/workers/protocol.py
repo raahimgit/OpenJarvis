@@ -168,7 +168,7 @@ class WorkerExecuteRequest:
                 raise WorkerProtocolError("V2 IPC request requires non-empty native_handle_token")
             if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, int) or ttl_raw < 1 or ttl_raw > 60000:
                 raise WorkerProtocolError(f"Invalid V2 target_freshness_ttl_ms: {ttl_raw!r}")
-            if d["operation"] != "ui.window_activate":
+            if d["operation"] not in {"ui.window_activate", "notepad.create_and_save"}:
                 raise WorkerProtocolError(f"Unsupported V2 operation: {d['operation']!r}")
         elif ttl_raw is not None:
             raise WorkerProtocolError("target_freshness_ttl_ms requires digest_scheme='jcs_v2'")

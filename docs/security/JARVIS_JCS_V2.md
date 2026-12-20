@@ -5,7 +5,7 @@
 **Scheme:** `jarvis-jcs-sha256-v2`  
 **Serialization:** RFC 8785 JSON Canonicalization Scheme (JCS)  
 **Digest:** SHA-256  
-**Initial registry:** `window_identity@1.0`, `ui.window_activate@1.0`, `ui.window_foreground@1.0`.
+**Base registry:** `window_identity@1.0`, `ui.window_activate@1.0`, `ui.window_foreground@1.0`. **Approved capability amendment A1 (2026-12-20):** a constrained `filesystem_path@1.0` target for new Documents text files, `notepad.create_and_save@1.0`, and `fs.content_sha256_equals@1.0`.
 
 This Jarvis profile adds typed plan schemas, strict input validation, resource bounds, digest domains, approval binding, and compatibility rules on top of RFC 8785. RFC 8785 governs canonical JSON serialization; Jarvis-specific requirements are identified as this profile.
 
@@ -13,7 +13,7 @@ This Jarvis profile adds typed plan schemas, strict input validation, resource b
 
 “MUST”, “MUST NOT”, “SHOULD”, and “MAY” are normative. Source behavior is not evidence of conformance. Cross-language compatibility MUST NOT be claimed until the independent Python and Rust implementations pass the same committed conformance corpus against independently established expected values.
 
-The architecture is closed. Implementation MUST NOT broaden the initial registry or change the byte contract without a versioned specification amendment and review.
+The architecture is closed. Implementation MUST NOT broaden the registry or change the byte contract without a versioned specification amendment and review. Amendment A1 adds only the schemas in this section; it does not admit generic filesystem reads/writes, arbitrary UI operations, or multi-operation plans.
 
 ## 2. Accepted registry and operation contract
 
@@ -22,8 +22,11 @@ The architecture is closed. Implementation MUST NOT broaden the initial registry
 | Locator | `window_identity@1.0` | Accept only the locator shape in §4. |
 | Operation | `ui.window_activate@1.0` | The wire action has `operation:"ui.window_activate"` and `operation_version:"1.0"`. |
 | Predicate | `ui.window_foreground@1.0` | Parameters are exactly `{ "expected": true }` for the initial activation proposal. |
+| Locator | `filesystem_path@1.0` | Accepted only for `notepad.create_and_save`; exact semantic locator fields are `path` and `allowed_root`, both absolute UTF-8 paths. |
+| Operation | `notepad.create_and_save@1.0` | Creates a new `.txt` directly in the resolved Windows Documents known folder using the controlled Notepad worker. It MUST reject an existing destination, paths outside Documents, traversal, symlinks/reparse points, and unsupported encodings/oversized input. Risk is `high`, idempotency is `non_idempotent`, external consequence is `true`, and `max_attempts` is exactly 1. |
+| Predicate | `fs.content_sha256_equals@1.0` | Parameters are exactly `{ "sha256": "sha256:<64 lowercase hex>" }`; the independent filesystem observer computes the hash after execution. |
 
-All other locator strategies, operations, predicates, and precondition schemas MUST be rejected by V2. Worker implementation, enum declarations, fakes, tests, and documentation do not establish production registry eligibility.
+All other locator strategies, operations, predicates, and precondition schemas MUST be rejected by V2. The two predicates are operation-bound: activation requires `ui.window_foreground`; Notepad requires `fs.content_sha256_equals` matching the argument hash and target ID. Worker implementation, enum declarations, fakes, tests, and documentation do not establish production registry eligibility.
 
 For the initial activation action, `arguments` is exactly:
 
@@ -34,6 +37,8 @@ For the initial activation action, `arguments` is exactly:
 `require_visible` MUST be a JSON boolean. It is required in V2; no default is inserted before hashing. `preconditions` MUST be an empty array. Expected effects MUST contain the required `ui.window_foreground@1.0` effect with exact boolean parameter `expected:true`.
 
 The end-to-end flow MUST validate and hash the immutable plan, resolve the concrete target through a trusted native resolver for approval display, bind that identity into the approval intent, authenticate and consume one-time authorization, execute through a contained worker with a fresh in-worker resolution, then independently observe and verify the same target and foreground effect.
+
+For Notepad, `arguments` is exactly `{"payload":{"output_path":"<absolute Documents path>","allowed_root":"<resolved Documents known folder>","text":"<user text>","content_sha256":"sha256:<64 lowercase hex>"}}`. `semantic_locator` MUST exactly repeat `output_path` as `path` and `allowed_root`. The server chooses the directory from `FOLDERID_Documents`; the model may choose only a filename and extracted text. The proposed hash is SHA-256 of the UTF-8 bytes of `text`. The native review MUST display the exact path and text. The operation MUST NOT overwrite. The action MUST have exactly one required `fs.content_sha256_equals@1.0` expected effect whose SHA-256 equals `arguments.payload.content_sha256`.
 
 ## 3. Jarvis data profile and numeric rules
 
@@ -52,7 +57,7 @@ Python raw JSON parsing MUST retain integer-token versus floating-token categori
 
 ## 4. Locator schema
 
-The initial production locator is exactly:
+The initial window locator is exactly:
 
 ```json
 {
@@ -71,6 +76,8 @@ The outer object has exactly one field, `window_selector`. That selector has exa
 The following rules reserve cross-language behavior for later reviewed schemas and MUST be used if those fields are admitted by a versioned registry amendment: selector strings other than `title_exact` are 1–4,096 UTF-8 bytes and not whitespace-only; HWND is lowercase canonical `0x` plus 1–16 lowercase hexadecimal digits with no leading zero; PID is an integer token in `1..=4,294,967,295`; ancestor arrays contain at most 64 entries; tree paths contain 1–64 indices, each an integer token in `0..=4095`. Direct model constructors and raw parsers MUST share validators. These broader selector fields are not admitted by the initial registry.
 
 The observer MUST translate the strict nested locator internally to its native query API. That adaptation MUST NOT admit V1 aliases at the V2 boundary.
+
+Amendment A1's `filesystem_path@1.0` semantic locator is exactly `{ "path": "<absolute output path>", "allowed_root": "<absolute Documents known folder>" }`. It is accepted only with `notepad.create_and_save@1.0`. The trusted Windows resolver MUST canonicalize both paths, prove the output is a strict child of the known folder, refuse traversal/reparse points/existing destination, and bind the resolved output path plus parent volume/device and file-index/inode metadata into the approval-binding identity. The worker MUST recheck that identity immediately before saving under one worker-local monotonic TTL interval. Restart or worker replacement requires fresh authorization and resolution.
 
 ## 5. Resource limits
 
@@ -114,12 +121,12 @@ JCS behavior is exactly RFC 8785: UTF-8 output; deterministic property ordering 
 
 ### Payload schemas
 
-- **Target / `target`:** exactly `target_id`, `adapter_namespace`, `strategy`, `semantic_locator`, `version`. Initial values require `strategy:"window_identity"`, `version:"1.0"`, and the locator in §4. Dynamic HWND/process identity, generation, resolver epoch, timestamps, and TTL are excluded.
-- **Arguments / `arguments`:** the exact V2 arguments object in §2.
-- **Expected effects / `expected_effects`:** ordered array of records with exactly `effect_id`, `predicate_id`, `predicate_version`, `target_id`, `parameters`, `required`, `version`; initial predicate is `ui.window_foreground@1.0` with `{ "expected": true }`.
+- **Target / `target`:** exactly `target_id`, `adapter_namespace`, `strategy`, `semantic_locator`, `version`. Window values use `window_identity@1.0`; Notepad values use `filesystem_path@1.0` and `adapter_namespace:"windows.filesystem"`. Dynamic native identity, timestamps, and TTL are excluded.
+- **Arguments / `arguments`:** exactly one of the operation schemas in §2; no unknown fields.
+- **Expected effects / `expected_effects`:** ordered array of records with exactly `effect_id`, `predicate_id`, `predicate_version`, `target_id`, `parameters`, `required`, `version`; predicate and parameters are operation-bound as specified in §2.
 - **Action / `action`:** exactly `task_id`, `action_id`, `sequence_index`, `depends_on`, `operation`, `operation_version`, `target_digest`, `arguments_digest`, `risk_class`, `idempotency`, `required`, `externally_consequential`, `preconditions`, `expected_effects_digest`, `timeout_ms`, `max_attempts`, `target_freshness_ttl_ms`, `version`. Nested digest values are full envelopes. Initial `preconditions` is empty.
 - **Task / `task`:** exactly `task_id` and `actions`. Each action entry contains exactly `action_id`, `sequence_index`, `depends_on`, and `action_digest` envelope. Actions are ordered by `sequence_index`; dependency lists retain declared order, contain unique IDs, and refer only to earlier actions.
-- **Approval binding / `approval_binding`:** exactly `task_id`, `action_id`, `task_digest`, `action_digest`, `authorized_target_identity`, `one_time`. The target identity has exactly `hwnd`, `process_id`, `process_created_at_utc`, `executable_name`, `class_name`. `one_time` is `true`. The initial action has no control identity.
+- **Approval binding / `approval_binding`:** exactly `task_id`, `action_id`, `task_digest`, `action_digest`, `authorized_target_identity`, `one_time`. For window actions, target identity is exactly `hwnd`, `process_id`, `process_created_at_utc`, `executable_name`, `class_name`. For Notepad, it is exactly `identity_type:"filesystem_path"`, `path`, `allowed_root`, `parent_identity:{device,inode}` with safe positive integer device/inode values. `one_time` is `true`.
 
 `action_digest` is the only V2 action-digest reference name. `action_plan_digest` is V1-only and MUST reject in V2. Mutable lifecycle fields are excluded. Unknown digest payload fields reject rather than being ignored.
 
@@ -127,7 +134,7 @@ JCS behavior is exactly RFC 8785: UTF-8 output; deterministic property ordering 
 
 The identity displayed for approval MUST be obtained from a trusted native resolver; caller-provided fields and worker telemetry are not identity sources. If any required identity field is unavailable, approval creation fails closed.
 
-The independently trusted observer MUST independently resolve the target using the strict locator and establish the full identity tuple. It MUST compare exact `target_id`, HWND, PID, process creation instant, and class; executable names compare ordinally case-insensitive. It MUST independently compare the actual foreground HWND to the same HWND. An observation of another valid foreground window MUST fail even if its `is_foreground` value is true. Worker-reported identity MUST NOT be reused as the observer’s identity evidence.
+For window actions, the independently trusted observer MUST independently resolve the target using the strict locator and establish the full window identity tuple. It MUST compare exact `target_id`, HWND, PID, process creation instant, and class; executable names compare ordinally case-insensitive. It MUST independently compare the actual foreground HWND to the same HWND. For Notepad, an independent read-only filesystem observer MUST re-resolve the bound path/root/parent identity, read the resulting file, enforce the evidence size limit, and compute SHA-256 independently of worker output. A file at another path or a mismatched digest MUST fail. Worker-reported identity and effects MUST NOT be reused as observer evidence.
 
 ## 8. Approval and HMAC separation
 

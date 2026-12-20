@@ -3124,10 +3124,8 @@ async fn review_pending_v2_desktop_task(
             .blocking_show_with_result();
         return;
     };
-    if let Err(error) = review_pending_v2_desktop_task_inner(
-        app.clone(), status, session, requested_task_id,
-    )
-    .await
+    if let Err(error) =
+        review_pending_v2_desktop_task_inner(app.clone(), status, session, requested_task_id).await
     {
         let dialog = app
             .dialog()
@@ -3299,40 +3297,90 @@ async fn review_pending_v2_desktop_task_inner(
         return Err("The signed challenge does not match the selected task, digest scheme, and Windows principal".into());
     }
     let id = &bundle.target_identity;
-    let required = [
-        "hwnd",
-        "process_id",
-        "process_created_at_utc",
-        "executable_name",
-        "class_name",
-    ];
-    if !id.is_object()
-        || required
-            .iter()
-            .any(|field| id.get(*field).is_none_or(|value| value.is_null()))
-        || id
-            .get("hwnd")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(str::is_empty)
-        || id
-            .get("process_id")
-            .and_then(serde_json::Value::as_u64)
-            .is_none_or(|pid| pid == 0 || pid > u32::MAX as u64)
-        || id
-            .get("process_created_at_utc")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(str::is_empty)
-        || id
-            .get("executable_name")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(str::is_empty)
-        || id
-            .get("class_name")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(str::is_empty)
-    {
+    let actions = bundle
+        .plan
+        .get("actions")
+        .and_then(serde_json::Value::as_array);
+    let action = actions.and_then(|items| (items.len() == 1).then(|| &items[0]));
+    let operation = action
+        .and_then(|item| item.get("operation"))
+        .and_then(serde_json::Value::as_str);
+    let file_identity_valid = if operation == Some("notepad.create_and_save") {
+        let Some(identity) = id.as_object() else {
+            return Err("The trusted resolver returned malformed filesystem identity".into());
+        };
+        let Some(parent) = id
+            .get("parent_identity")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Err("The trusted resolver returned incomplete parent identity".into());
+        };
+        let target_locator = action
+            .and_then(|item| item.get("target"))
+            .and_then(|target| target.get("semantic_locator"));
+        let args = action
+            .and_then(|item| item.get("arguments"))
+            .and_then(|args| args.get("payload"));
+        identity.len() == 4
+            && id.get("identity_type").and_then(serde_json::Value::as_str)
+                == Some("filesystem_path")
+            && id
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !path.is_empty())
+            && id
+                .get("allowed_root")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !path.is_empty())
+            && parent.len() == 2
+            && parent
+                .get("device")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|value| value > 0)
+            && parent
+                .get("inode")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|value| value > 0)
+            && target_locator.and_then(|v| v.get("path")) == id.get("path")
+            && target_locator.and_then(|v| v.get("allowed_root")) == id.get("allowed_root")
+            && args.and_then(|v| v.get("output_path")) == id.get("path")
+            && args.and_then(|v| v.get("allowed_root")) == id.get("allowed_root")
+    } else {
+        let required = [
+            "hwnd",
+            "process_id",
+            "process_created_at_utc",
+            "executable_name",
+            "class_name",
+        ];
+        id.is_object()
+            && required
+                .iter()
+                .all(|field| id.get(*field).is_some_and(|value| !value.is_null()))
+            && id
+                .get("hwnd")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+            && id
+                .get("process_id")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|pid| pid > 0 && pid <= u32::MAX as u64)
+            && id
+                .get("process_created_at_utc")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+            && id
+                .get("executable_name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+            && id
+                .get("class_name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+    };
+    if !file_identity_valid {
         return Err(
-            "The trusted resolver returned incomplete target identity; refusing approval".into(),
+            "The trusted resolver returned incomplete or plan-mismatched target identity; refusing approval".into(),
         );
     }
     let identity_text = serde_json::to_string_pretty(id)

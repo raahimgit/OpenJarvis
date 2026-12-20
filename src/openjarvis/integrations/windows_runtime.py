@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, MutableMapping
+import threading
 
 from jarvis_core.lifecycle.coordinator import JarvisCoordinator
 from jarvis_core.lifecycle.policy import ApprovalPolicyEngine
@@ -33,6 +34,39 @@ class WindowsJarvisRuntime:
     def close(self) -> None:
         self.state_store.close()
         self.v2_approval_store.close()
+
+
+class WindowsOperationExecutor:
+    """Dispatch only the registered Notepad operation to its isolated worker."""
+
+    adapter_id = "windows.supervised.dispatch:1.0"
+    adapter_namespace = "windows"
+
+    def __init__(self, ui_executor: Any, notepad_executor: Any) -> None:
+        self._ui = ui_executor
+        self._notepad = notepad_executor
+        self._active: dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    def resolve_target(self, target: Any) -> Any:
+        if target.adapter_namespace == "windows.filesystem":
+            return self._notepad.resolve_target(target)
+        return self._ui.resolve_target(target)
+
+    def execute(self, action: Any, attempt: Any) -> Any:
+        executor = self._notepad if action.operation == "notepad.create_and_save" else self._ui
+        with self._lock:
+            self._active[attempt.attempt_id] = executor
+        try:
+            return executor.execute(action, attempt)
+        finally:
+            with self._lock:
+                self._active.pop(attempt.attempt_id, None)
+
+    def cancel(self, attempt_id: str, *, timed_out: bool = False) -> bool:
+        with self._lock:
+            executor = self._active.get(attempt_id)
+        return bool(executor and executor.cancel(attempt_id, timed_out=timed_out))
 
 
 def consume_tauri_approval_key(
@@ -93,10 +127,17 @@ def create_windows_jarvis_runtime(*, config_dir: Path | None = None) -> WindowsJ
             state_store=state_store,
             key_provider=key_provider,
         )
-        executor = SupervisedWorkerExecutor(
+        ui_executor = SupervisedWorkerExecutor(
             worker_cmd=[sys.executable, "-m", "jarvis_core.workers.windows_ui_worker"],
             require_tree_containment=True,
         )
+        notepad_executor = SupervisedWorkerExecutor(
+            worker_cmd=[sys.executable, "-m", "jarvis_core.workers.windows_notepad_worker"],
+            require_tree_containment=True,
+            restrict_child_processes=False,
+            active_process_limit=4,
+        )
+        executor = WindowsOperationExecutor(ui_executor, notepad_executor)
         observer = WindowsObserverAdapter(evidence_store=state_store)
         coordinator = JarvisCoordinator(
             executor=executor,

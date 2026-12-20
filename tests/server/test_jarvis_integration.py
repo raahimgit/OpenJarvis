@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
@@ -480,6 +481,74 @@ def test_chat_task_interpretation_creates_only_a_single_supported_activation():
     assert result["status"] == "proposal_created"
     assert service.proposed == {"identity": None, "window_title": "Untitled - Notepad"}
     assert result["task"]["task"]["task_id"] == "task-chat"
+
+
+def test_chat_uses_configured_model_and_creates_bounded_notepad_v2_plan(monkeypatch):
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    async def inline_to_thread(func, *args, **kwargs):
+        # This route unit test verifies interpretation and proposal semantics.
+        # The uv-managed test Python does not complete asyncio.to_thread runner
+        # teardown reliably, so this fixture avoids testing executor mechanics.
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+
+    class Planner:
+        def generate(self, messages, **kwargs):
+            assert kwargs["temperature"] == 0.0
+            return {"content": json.dumps({
+                "kind": "notepad_create_save", "filename": "session-note.txt",
+                "text": "OpenJarvis real workflow acceptance",
+                "steps": ["open_notepad", "enter_text", "save_document", "verify_saved_file"],
+            })}
+
+    class V2Service:
+        proposed = None
+        def require_local_principal(self):
+            return None
+        def propose_v2_notepad_create_save(self, **kwargs):
+            self.proposed = kwargs
+            return SimpleNamespace(task_id="task-notepad")
+        def get_status(self, **kwargs):
+            return {"task": {"task_id": kwargs["task_id"], "state": "proposed", "digest_scheme": "jarvis-jcs-sha256-v2"}, "actions": []}
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.app.state.engine = Planner()
+    request.app.state.model = "configured-local-model"
+    request.raw_body = json.dumps({"instruction": "Open Notepad, write the acceptance phrase, save as session-note.txt in Documents and verify it"}).encode()
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+    assert result["status"] == "proposal_created"
+    assert service.proposed == {"identity": None, "text": "OpenJarvis real workflow acceptance", "filename": "session-note.txt"}
+    assert "Review the complete plan" in result["message"]
+
+
+def test_chat_rejects_incomplete_model_plan_without_proposing(monkeypatch):
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    async def inline_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+
+    class Planner:
+        def generate(self, messages, **kwargs):
+            return {"content": json.dumps({"kind": "notepad_create_save", "filename": "bad.txt", "text": "x", "steps": ["open_notepad"]})}
+
+    class V2Service:
+        def __init__(self): self.called = False
+        def require_local_principal(self): return None
+        def propose_v2_notepad_create_save(self, **kwargs): self.called = True
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.app.state.engine = Planner()
+    request.app.state.model = "configured-local-model"
+    request.raw_body = json.dumps({"instruction": "Open Notepad and save a file"}).encode()
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+    assert result["status"] == "unsupported_desktop_task"
+    assert service.called is False
 
 
 @pytest.mark.parametrize(

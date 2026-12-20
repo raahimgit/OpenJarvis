@@ -373,6 +373,7 @@ class TestM81SupervisedWorkerSubprocess(unittest.TestCase):
                     }
                 },
                 native_handle_token=_valid_token_json(),
+                freshness_ttl_ms=3000,
             ),
             arguments={"payload": {"require_visible": True}},
             risk_class=RiskClass.MEDIUM,

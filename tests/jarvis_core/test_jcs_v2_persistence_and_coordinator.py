@@ -31,7 +31,7 @@ from jarvis_core.lifecycle.policy import ApprovalPolicyEngine
 from jarvis_core.persistence.sqlite_store import SqliteJarvisStore, StatePersistenceError
 
 
-def _v2_target(target_id: str = "tgt-v2") -> TargetIdentity:
+def _v2_target(target_id: str = "tgt-v2", freshness_ttl_ms: int = 5000) -> TargetIdentity:
     return TargetIdentity(
         target_id=target_id,
         adapter_namespace="windows.ui",
@@ -44,6 +44,7 @@ def _v2_target(target_id: str = "tgt-v2") -> TargetIdentity:
             }
         },
         version="1.0",
+        freshness_ttl_ms=freshness_ttl_ms,
     )
 
 
@@ -64,7 +65,7 @@ def _v2_action(
         depends_on=depends_on,
         operation=operation,
         operation_version="1.0",
-        target=_v2_target(),
+        target=_v2_target(freshness_ttl_ms=ttl_ms),
         arguments={"payload": {"require_visible": True}},
         risk_class=RiskClass.LOW,
         idempotency=IdempotencyClass.IDEMPOTENT,

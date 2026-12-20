@@ -36,9 +36,7 @@ export function JarvisTaskPanel() {
     setBusy(true); setError('');
     try {
       const result = await interpretDesktopInstruction(instruction);
-      if (result.status === 'not_a_desktop_task') {
-        throw new Error('Describe a supported desktop task. Currently, Jarvis can activate an already-open window by its exact title.');
-      }
+      if (result.status === 'not_a_desktop_task') throw new Error('I could not identify a supported desktop task in that request.');
       if (result.status === 'unsupported_desktop_task') {
         throw new Error(result.message);
       }
@@ -71,7 +69,7 @@ export function JarvisTaskPanel() {
           className="rounded bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50">
           {busy ? 'Planning…' : 'Plan task'}
         </button>
-        <span className="text-xs text-muted-foreground">Supported now: activate an already-open window by exact title. Approval is required before execution.</span>
+        <span className="text-xs text-muted-foreground">Describe what you want done. Jarvis shows the supported plan and required approval before execution.</span>
       </form>
       {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
       <div className="mt-2 flex max-h-36 flex-col gap-2 overflow-auto">
@@ -83,8 +81,19 @@ export function JarvisTaskPanel() {
             </div>
             {actions.map((action) => (
               <div key={action.action_id} className="mt-1 text-muted-foreground">
-                <p>{action.operation} · {action.state ?? 'proposed'} · exact title “{String((action.target.semantic_locator.window_selector as Record<string, unknown> | undefined)?.title_exact ?? '')}”</p>
-                <p>Risk: {action.risk_class}; changes the foreground window. Expected effect: independent foreground verification.</p>
+                {action.operation === 'ui.window_activate' ? (
+                  <>
+                    <p>{action.operation} · {action.state ?? 'proposed'} · exact title “{String((action.target.semantic_locator.window_selector as Record<string, unknown> | undefined)?.title_exact ?? '')}”</p>
+                    <p>Risk: {action.risk_class}; changes the foreground window. Expected effect: independent foreground verification.</p>
+                  </>
+                ) : action.operation === 'notepad.create_and_save' ? (
+                  <>
+                    <p>Open Notepad, enter the requested text, and save a new document · {action.state ?? 'proposed'}</p>
+                    <p>File: {String(((action.arguments.payload as Record<string, unknown> | undefined)?.output_path) ?? '')}</p>
+                    <p className="mt-1 whitespace-pre-wrap rounded bg-muted px-2 py-1">Text: {String(((action.arguments.payload as Record<string, unknown> | undefined)?.text) ?? '')}</p>
+                    <p>Expected effect: independent file observation and exact SHA-256 content verification. Risk: {action.risk_class}.</p>
+                  </>
+                ) : <p>{action.operation} · {action.state ?? 'proposed'}</p>}
               </div>
             ))}
             {attempts.map((attempt) => (

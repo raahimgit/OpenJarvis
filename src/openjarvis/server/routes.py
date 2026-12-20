@@ -77,21 +77,66 @@ def _classify_desktop_instruction(instruction: str) -> tuple[str, str | None]:
 
 @router.post("/v2/desktop/tasks/interpret")
 async def interpret_v2_desktop_instruction(request: Request):
-    """Route a narrow supported natural-language task into the V2 proposal flow."""
+    """Use the configured model to interpret a request, then validate against V2 capabilities."""
     body = _v2_object(await _v2_body(request), {"instruction"}, label="Desktop instruction")
     instruction = body["instruction"]
     if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 4096:
         raise HTTPException(status_code=400, detail="instruction must be 1 to 4096 characters")
     kind, title = _classify_desktop_instruction(instruction)
+    notepad_plan: dict[str, Any] | None = None
+    engine = getattr(request.app.state, "engine", None)
+    model = getattr(request.app.state, "model", "")
+    if engine is not None and model:
+        system = Message(
+            role=Role.SYSTEM,
+            content=(
+                "Classify the user's request as one of: conversation, activate_window, "
+                "notepad_create_save, unsupported. Return only one JSON object. "
+                "For activate_window use exactly {kind,title}. For notepad_create_save use exactly "
+                "{kind,filename,text,steps}, where steps must be the complete ordered list "
+                "[open_notepad, enter_text, save_document, verify_saved_file]. The only supported "
+                "document destination is a new .txt file directly in the user's Documents folder. "
+                "Do not omit requested steps. If the request requires anything else, classify it "
+                "unsupported. Never claim execution or approval. For conversation return {kind}."
+            ),
+        )
+        user = Message(role=Role.USER, content=instruction)
+        try:
+            planned = await asyncio.to_thread(
+                engine.generate, [system, user], model=model, temperature=0.0, max_tokens=512
+            )
+            content = planned.get("content") if isinstance(planned, Mapping) else None
+            from jarvis_core.contracts.jcs_v2 import parse_v2_json_bytes
+            parsed_plan = parse_v2_json_bytes(str(content or "").strip().encode("utf-8"))
+            if not isinstance(parsed_plan, Mapping) or not isinstance(parsed_plan.get("kind"), str):
+                raise ValueError("Planner response did not match the required JSON schema")
+            kind = parsed_plan["kind"]
+            if kind == "activate_window" and set(parsed_plan) == {"kind", "title"} and isinstance(parsed_plan["title"], str):
+                title = parsed_plan["title"]
+            elif kind == "notepad_create_save" and set(parsed_plan) == {"kind", "filename", "text", "steps"}:
+                notepad_plan = dict(parsed_plan)
+            elif kind == "conversation" and set(parsed_plan) == {"kind"}:
+                pass
+            elif kind == "unsupported" and set(parsed_plan) == {"kind"}:
+                kind = "unsupported_desktop_task"
+            else:
+                kind = "unsupported_desktop_task"
+        except Exception as exc:
+            logging.getLogger("openjarvis.server").warning("Task interpretation failed closed: %s", exc)
+            return {
+                "status": "unsupported_desktop_task",
+                "message": "I could not safely turn that request into a supported task plan. Nothing was proposed or executed.",
+            }
     if kind == "not_a_desktop_task":
         return {"status": kind}
+    if kind == "conversation":
+        return {"status": "not_a_desktop_task"}
     if kind == "unsupported_desktop_task":
         return {
             "status": kind,
             "message": (
-                "I recognized a desktop task, but this build can only activate an already-open "
-                "window by exact title. App launch, typing, file changes, and multi-step tasks "
-                "are not enabled yet. Nothing was executed or partially proposed."
+                "That request is outside the reviewed desktop actions currently available. "
+                "Nothing was executed or partially proposed."
             ),
         }
 
@@ -100,13 +145,24 @@ async def interpret_v2_desktop_instruction(request: Request):
         raise HTTPException(status_code=503, detail="Native desktop task service is unavailable")
     identity = _local_jarvis_identity(service)
     try:
-        task = service.propose_v2_window_activation(identity=identity, window_title=title)
+        if kind == "notepad_create_save":
+            if not isinstance(notepad_plan, dict) or not isinstance(notepad_plan.get("steps"), list) or not all(isinstance(step, str) for step in notepad_plan["steps"]):
+                raise ValueError("The interpreted plan is incomplete")
+            if notepad_plan["steps"] != ["open_notepad", "enter_text", "save_document", "verify_saved_file"]:
+                return {"status": "unsupported_desktop_task", "message": "The request needs steps outside the reviewed Notepad workflow. Nothing was proposed or executed."}
+            task = service.propose_v2_notepad_create_save(identity=identity, text=notepad_plan["text"], filename=notepad_plan["filename"])
+            message = f"I prepared a plan to open Notepad, enter the requested text, save {notepad_plan['filename']} in Documents, and independently verify the saved file. Review the complete plan before approving."
+        else:
+            if not isinstance(title, str):
+                return {"status": "unsupported_desktop_task", "message": "The interpreted window target is incomplete. Nothing was proposed."}
+            task = service.propose_v2_window_activation(identity=identity, window_title=title)
+            message = f"I prepared one action: activate the existing window titled {title!r}."
         return {
             "status": "proposal_created",
             "task": _serialize_task_response(
                 service.get_status(identity=identity, task_id=task.task_id)
             ),
-            "message": f"I prepared one action: activate the existing window titled {title!r}.",
+            "message": message,
         }
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -116,6 +172,11 @@ async def interpret_v2_desktop_instruction(request: Request):
         raise HTTPException(
             status_code=429 if isinstance(exc, PendingTaskLimitError) else 400,
             detail=str(exc),
+        ) from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"The Windows Documents target is unavailable; no task was proposed: {exc}",
         ) from exc
 
 

@@ -201,6 +201,29 @@ class SupervisedWorkerExecutor:
             )
         if self._target_resolver is not None:
             return self._target_resolver(target)
+        if target.adapter_namespace == "windows.filesystem" and target.strategy.value == "filesystem_path":
+            if sys.platform != "win32":
+                raise TargetResolutionError(FailureCategory.POLICY_DENIAL, "Filesystem V2 target resolution requires Windows")
+            from jarvis_core.adapters.windows_notepad_mutator import validate_safe_output_path
+            import json
+
+            loc = target.semantic_locator
+            if set(loc) != {"path", "allowed_root"}:
+                raise TargetResolutionError(FailureCategory.TARGET_NOT_FOUND, "Invalid filesystem target locator")
+            try:
+                path = validate_safe_output_path(str(loc["path"]), str(loc["allowed_root"]))
+                parent = path.parent.stat()
+                if int(parent.st_dev) <= 0 or int(parent.st_ino) <= 0:
+                    raise ValueError("Filesystem resolver did not provide stable parent identity")
+            except Exception as exc:
+                raise TargetResolutionError(FailureCategory.TARGET_NOT_FOUND, f"Filesystem target could not be safely resolved: {exc}") from exc
+            identity = {
+                "identity_type": "filesystem_path",
+                "path": str(path),
+                "allowed_root": str(Path(str(loc["allowed_root"])).resolve(strict=True)),
+                "parent_identity": {"device": int(parent.st_dev), "inode": int(parent.st_ino)},
+            }
+            return replace(target, native_handle_token=json.dumps({"filesystem_path": identity}, separators=(",", ":")), resolved_at_utc=utc_now_iso())
         if self._preflight_ui_resolution and target.adapter_namespace == "windows.ui":
             return resolve_windows_ui_target(target)
         loc = target.semantic_locator

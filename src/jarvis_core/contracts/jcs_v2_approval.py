@@ -311,24 +311,29 @@ def build_v2_approval_binding_from_target(
     if not native_handle_token:
         raise V2ApprovalError("Trusted native resolution required before approval binding")
     try:
-        win = json.loads(native_handle_token).get("window")
+        token = json.loads(native_handle_token)
     except Exception as exc:
         raise V2ApprovalError(f"Malformed native_handle_token: {exc}") from exc
-    if not isinstance(win, dict):
-        raise V2ApprovalError("native_handle_token missing 'window' identity")
+    if isinstance(token, dict) and isinstance(token.get("filesystem_path"), dict):
+        authorized_identity = token["filesystem_path"]
+    else:
+        win = token.get("window") if isinstance(token, dict) else None
+        if not isinstance(win, dict):
+            raise V2ApprovalError("native_handle_token missing trusted target identity")
+        authorized_identity = {
+            "hwnd": win.get("hwnd"),
+            "process_id": win.get("process_id"),
+            "process_created_at_utc": win.get("process_created_at_utc"),
+            "executable_name": win.get("executable_name"),
+            "class_name": win.get("class_name"),
+        }
     binding = validate_v2_approval_binding_payload(
         {
             "task_id": task_id,
             "action_id": action_id,
             "task_digest": task_digest.to_dict(),
             "action_digest": action_digest.to_dict(),
-            "authorized_target_identity": {
-                "hwnd": win.get("hwnd"),
-                "process_id": win.get("process_id"),
-                "process_created_at_utc": win.get("process_created_at_utc"),
-                "executable_name": win.get("executable_name"),
-                "class_name": win.get("class_name"),
-            },
+            "authorized_target_identity": authorized_identity,
             "one_time": True,
         }
     )

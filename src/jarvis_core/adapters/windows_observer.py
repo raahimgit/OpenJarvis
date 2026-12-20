@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import json
+import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -368,6 +370,49 @@ class WindowsObserverAdapter:
         loc: Mapping[str, Any] = action.target.semantic_locator
         is_v2 = getattr(action, "digest_scheme", None) == "jarvis-jcs-sha256-v2"
 
+        if action.operation == "notepad.create_and_save":
+            try:
+                payload = action.arguments["payload"]
+                path = Path(str(payload["output_path"]))
+                root = Path(str(payload["allowed_root"]))
+                if set(loc) != {"path", "allowed_root"} or str(loc["path"]) != str(path) or str(loc["allowed_root"]) != str(root):
+                    raise ValueError("V2 filesystem target and arguments do not match")
+                from jarvis_core.adapters.windows_notepad_mutator import _is_reparse_or_symlink
+                if not path.is_absolute() or not root.is_absolute() or ".." in path.parts or not root.is_dir() or _is_reparse_or_symlink(root):
+                    raise ValueError("Filesystem target is not an absolute safe path under a regular root")
+                resolved_root = root.resolve(strict=True)
+                resolved_path = path.resolve(strict=False)
+                if resolved_path == resolved_root or not resolved_path.is_relative_to(resolved_root):
+                    raise ValueError("Observed output path is outside the authorized root")
+                try:
+                    bound = json.loads(action.target.native_handle_token or "{}")["filesystem_path"]
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise ValueError("Approval-bound filesystem identity is unavailable") from exc
+                if bound.get("path") != str(resolved_path) or bound.get("allowed_root") != str(resolved_root):
+                    raise ValueError("Observed path differs from approval-bound filesystem identity")
+                current = resolved_root
+                for component in resolved_path.relative_to(resolved_root).parts[:-1]:
+                    current = current / component
+                    if _is_reparse_or_symlink(current):
+                        raise ValueError("Observed output path traverses a reparse point")
+                parent_stat = resolved_path.parent.stat()
+                parent_identity = bound.get("parent_identity")
+                if not isinstance(parent_identity, Mapping) or (int(parent_stat.st_dev), int(parent_stat.st_ino)) != (parent_identity.get("device"), parent_identity.get("inode")):
+                    raise ValueError("Observed parent directory differs from approval-bound identity")
+                if not resolved_path.exists():
+                    raw = {"status": "ok", "completeness": "complete", "observed_at_utc": utc_now_iso(), "file_exists": False}
+                elif _is_reparse_or_symlink(resolved_path) or not resolved_path.is_file():
+                    raise ValueError("Observed output is not a regular file")
+                else:
+                    if resolved_path.stat().st_size > 1_048_576:
+                        raise ValueError("Observed file exceeds 1 MiB evidence limit")
+                    data = resolved_path.read_bytes()
+                    raw = {"status": "ok", "completeness": "complete", "observed_at_utc": utc_now_iso(), "file_exists": True, "content_sha256": f"sha256:{hashlib.sha256(data).hexdigest()}", "_evidence_bytes": data}
+            except Exception as exc:
+                raw = {"status": "error", "completeness": "unavailable", "observed_at_utc": utc_now_iso(), "error_code": "observer_error", "error_message": f"Independent filesystem observation failed: {exc}"}
+            elapsed_ms = max(0, int((time.perf_counter() - t0) * 1000))
+            return self._map_response_to_record(raw=raw, task_id=task_id, action=action, attempt_id=attempt_id, preflight_check_id=preflight_check_id, trace_id=trace_id, elapsed_ms=elapsed_ms)
+
         if is_v2:
             if set(loc.keys()) != {"window_selector"} or not isinstance(loc.get("window_selector"), Mapping):
                 raw = {
@@ -537,6 +582,9 @@ class WindowsObserverAdapter:
         }
         if isinstance(raw.get("windows"), list):
             state["windows"] = raw["windows"]
+        for key in ("file_exists", "content_sha256"):
+            if key in raw:
+                state[key] = raw[key]
         if isinstance(raw.get("selected_window"), dict):
             state["selected_window"] = raw["selected_window"]
             state["window_exists"] = True
@@ -576,7 +624,7 @@ class WindowsObserverAdapter:
                     state["control_value"] = ctrl_val
 
         evidence_refs: tuple[EvidenceRef, ...] = ()
-        if completeness != ObservationCompleteness.UNAVAILABLE:
+        if completeness != ObservationCompleteness.UNAVAILABLE and not isinstance(raw.get("_evidence_bytes"), bytes):
             payload_bytes = json.dumps(state, sort_keys=True).encode("utf-8")
             ref = self._evidence_store.put(
                 payload_bytes,
@@ -586,6 +634,15 @@ class WindowsObserverAdapter:
                 sensitivity=SensitivityClass.INTERNAL,
             )
             evidence_refs = (ref,)
+        evidence_bytes = raw.get("_evidence_bytes")
+        if completeness != ObservationCompleteness.UNAVAILABLE and isinstance(evidence_bytes, bytes):
+            evidence_refs = (self._evidence_store.put(
+                evidence_bytes,
+                media_type="text/plain",
+                source_identity=self.observer_id,
+                source_trust=self.observer_trust,
+                sensitivity=SensitivityClass.INTERNAL,
+            ),)
 
         return ObservationRecord(
             observation_id=f"obs-{uuid.uuid4().hex[:12]}",

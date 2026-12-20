@@ -431,6 +431,62 @@ class JarvisTaskService:
                 actions=(action,),
             )
 
+    def propose_v2_notepad_create_save(self, *, identity: object, text: str, filename: str) -> TaskRecord:
+        """Propose a single supervised Notepad create/save action with independent hash verification."""
+        import hashlib
+        from pathlib import Path
+        from jarvis_core.adapters.windows_notepad_mutator import windows_documents_directory
+        from jarvis_core.contracts.action import ExpectedEffect, IdempotencyClass
+        from jarvis_core.contracts.common import RiskClass
+        from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
+        from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
+
+        principal_id = self._principal_id(identity)
+        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 65536:
+            raise ValueError("Document text must contain 1 to 65536 UTF-8 bytes")
+        if not isinstance(filename, str) or filename != filename.strip() or filename in {"", ".", ".."}:
+            raise ValueError("Choose a non-empty Documents filename")
+        if Path(filename).name != filename or any(c in filename for c in '\\/:\x00'):
+            raise ValueError("Filename must be a single name inside Documents")
+        if not filename.lower().endswith(".txt"):
+            raise ValueError("The initial Notepad workflow supports .txt files only")
+        if len(filename.encode("utf-8")) > 240 or any(ord(ch) < 32 or ord(ch) == 127 for ch in filename):
+            raise ValueError("Filename is too long or contains control characters")
+        documents = windows_documents_directory()
+        allowed_root = str(documents)
+        output_path = str(documents / filename)
+        content_sha256 = f"sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+        task_id = f"task-{secrets.token_hex(16)}"
+        action_id = f"action-{secrets.token_hex(16)}"
+        target_id = f"file:{action_id}"
+        target = TargetIdentity(
+            target_id=target_id, adapter_namespace="windows.filesystem",
+            strategy=LocatorStrategy.FILESYSTEM_PATH,
+            semantic_locator={"path": output_path, "allowed_root": allowed_root}, freshness_ttl_ms=60000,
+        )
+        action = ActionRecord(
+            action_id=action_id, task_id=task_id, sequence_index=0,
+            operation="notepad.create_and_save", operation_version="1.0", target=target,
+            arguments={"payload": {"output_path": output_path, "allowed_root": allowed_root, "text": text, "content_sha256": content_sha256}},
+            risk_class=RiskClass.HIGH, idempotency=IdempotencyClass.NON_IDEMPOTENT,
+            externally_consequential=True,
+            expected_effects=(ExpectedEffect(
+                effect_id=f"content:{action_id}", predicate_id="fs.content_sha256_equals",
+                predicate_version="1.0", target_id=target_id,
+                parameters={"sha256": content_sha256}, required=True,
+            ),),
+            timeout_ms=60000, max_attempts=1, target_freshness_ttl_ms=60000,
+            digest_scheme=JCS_V2_SCHEME,
+        )
+        with self._proposal_lock:
+            if self._pending_owned_count(principal_id) >= 10:
+                raise PendingTaskLimitError("Resolve a pending desktop task before creating another proposal")
+            return self._coordinator.propose_task(
+                task_id=task_id, correlation_id=secrets.token_hex(16), trace_id=secrets.token_hex(16),
+                goal_summary=f"Create {filename} in Documents using Notepad, then verify its exact contents",
+                initiated_by=principal_id, actions=(action,),
+            )
+
     def _require_v2_task(self, task_id: str, principal_id: str) -> tuple[TaskRecord, tuple[ActionRecord, ...]]:
         from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
         task = self._get_owned_task(task_id, principal_id)
@@ -473,9 +529,10 @@ class JarvisTaskService:
             raise ValueError("V2 approval challenge was not created pending")
         token = action.target.native_handle_token
         try:
-            resolved_identity = json.loads(token or "{}")["window"]
+            token_payload = json.loads(token or "{}")
+            resolved_identity = token_payload.get("filesystem_path") or token_payload["window"]
         except (ValueError, KeyError, TypeError) as exc:
-            raise ApprovalIdentityError("Trusted resolver did not provide a displayable window identity") from exc
+            raise ApprovalIdentityError("Trusted resolver did not provide a displayable target identity") from exc
         bundle = {
             "protocol": "jarvis-tauri-v2-approval-v1",
             "digest_scheme": JCS_V2_SCHEME,
@@ -631,6 +688,7 @@ class JarvisTaskService:
             "sequence_index": action.sequence_index,
             "version": action.version,
             "operation": action.operation,
+            "operation_version": action.operation_version,
             "risk_class": action.risk_class.value,
             "externally_consequential": action.externally_consequential,
             "idempotency": action.idempotency.value,

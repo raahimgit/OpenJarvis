@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sys
 import unittest
 from pathlib import Path
@@ -114,14 +115,81 @@ class TestJcsV2RegistryAndSchemas(unittest.TestCase):
         base_action = json.loads(
             next(v["raw"] for v in corpus["v2_domains"] if v["domain"] == "action")
         )
-        for bad_op in ("ui.value_set", "ui.keyboard_fallback", "notepad.create_and_save"):
+        for bad_op in ("ui.value_set", "ui.keyboard_fallback"):
             mut = dict(base_action, operation=bad_op)
             with self.assertRaises(JcsV2SchemaError):
                 parse_and_digest_v2("action", json.dumps(mut).encode("utf-8"))
 
+        notepad = dict(base_action, operation="notepad.create_and_save", operation_version="1.0", risk_class="high", idempotency="non_idempotent", externally_consequential=True)
+        self.assertEqual(parse_and_digest_v2("action", json.dumps(notepad).encode("utf-8"))[0]["operation"], "notepad.create_and_save")
+
         mut_pre = dict(base_action, preconditions=[{"type": "x"}])
         with self.assertRaises(JcsV2SchemaError):
             parse_and_digest_v2("action", json.dumps(mut_pre).encode("utf-8"))
+
+    def test_notepad_v2_action_binds_file_identity_text_and_expected_hash(self) -> None:
+        from jarvis_core.contracts.action import ActionRecord, ExpectedEffect, IdempotencyClass
+        from jarvis_core.contracts.common import RiskClass
+        from jarvis_core.contracts.target import LocatorStrategy, TargetIdentity
+
+        text = "Jarvis V2 plan"
+        digest = f"sha256:{hashlib.sha256(text.encode()).hexdigest()}"
+        target = TargetIdentity(
+            target_id="file-target", adapter_namespace="windows.filesystem",
+            strategy=LocatorStrategy.FILESYSTEM_PATH,
+            semantic_locator={"path": r"C:\\Users\\user\\Documents\\note.txt", "allowed_root": r"C:\\Users\\user\\Documents"},
+            freshness_ttl_ms=60000,
+        )
+        action = ActionRecord(
+            action_id="action-file", task_id="task-file", sequence_index=0,
+            operation="notepad.create_and_save", operation_version="1.0", target=target,
+            arguments={"payload": {"output_path": r"C:\\Users\\user\\Documents\\note.txt", "allowed_root": r"C:\\Users\\user\\Documents", "text": text, "content_sha256": digest}},
+            risk_class=RiskClass.HIGH, idempotency=IdempotencyClass.NON_IDEMPOTENT,
+            externally_consequential=True,
+            expected_effects=(ExpectedEffect(
+                effect_id="content-file", predicate_id="fs.content_sha256_equals",
+                predicate_version="1.0", target_id="file-target", parameters={"sha256": digest},
+            ),),
+            timeout_ms=60000, max_attempts=1, target_freshness_ttl_ms=60000,
+            digest_scheme=JCS_V2_SCHEME,
+        )
+        self.assertEqual(action.v2_action_digest.digest[:7], "sha256:")
+        with self.assertRaises(ValueError):
+            ActionRecord(
+                action_id="action-bad", task_id="task-file", sequence_index=0,
+                operation="notepad.create_and_save", operation_version="1.0", target=target,
+                arguments={"payload": {"output_path": r"C:\\Users\\user\\Documents\\note.txt", "allowed_root": r"C:\\Users\\user\\Documents", "text": text, "content_sha256": digest, "extra": True}},
+                risk_class=RiskClass.HIGH, idempotency=IdempotencyClass.NON_IDEMPOTENT,
+                externally_consequential=True, expected_effects=action.expected_effects,
+                timeout_ms=60000, max_attempts=1, target_freshness_ttl_ms=60000,
+                digest_scheme=JCS_V2_SCHEME,
+            )
+
+    def test_filesystem_approval_binding_requires_resolved_parent_identity(self) -> None:
+        from jarvis_core.contracts.jcs_v2_approval import build_v2_approval_binding_from_target
+
+        task_digest = V2DigestEnvelope(JCS_V2_SCHEME, "task", "sha256:" + "a" * 64)
+        action_digest = V2DigestEnvelope(JCS_V2_SCHEME, "action", "sha256:" + "b" * 64)
+        identity = {
+            "identity_type": "filesystem_path",
+            "path": r"C:\\Users\\user\\Documents\\note.txt",
+            "allowed_root": r"C:\\Users\\user\\Documents",
+            "parent_identity": {"device": 3, "inode": 42},
+        }
+        import json as _json
+        _binding, envelope = build_v2_approval_binding_from_target(
+            task_id="task-file", action_id="action-file", task_digest=task_digest,
+            action_digest=action_digest,
+            native_handle_token=_json.dumps({"filesystem_path": identity}),
+        )
+        self.assertEqual(envelope.digest_domain, "approval_binding")
+        with self.assertRaises(Exception):
+            bad = dict(identity, extra="not permitted")
+            build_v2_approval_binding_from_target(
+                task_id="task-file", action_id="action-file", task_digest=task_digest,
+                action_digest=action_digest,
+                native_handle_token=_json.dumps({"filesystem_path": bad}),
+            )
 
     def test_locator_aliases_whitespace_and_direct_constructor_parity(self) -> None:
         for bad_title in ("", "   ", " Notepad", "Notepad ", "x" * 257):

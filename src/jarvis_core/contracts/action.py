@@ -161,6 +161,8 @@ class ActionRecord:
     def _validate_and_bind_v2(self) -> None:
         if self.target_freshness_ttl_ms is None:
             raise ValueError("V2 ActionRecord requires target_freshness_ttl_ms")
+        if self.target.freshness_ttl_ms != self.target_freshness_ttl_ms:
+            raise ValueError("Persisted target freshness_ttl_ms must equal the immutable action-bound TTL")
         target_payload = validate_v2_target_payload(
             {
                 "target_id": self.target.target_id,
@@ -176,6 +178,25 @@ class ActionRecord:
         object.__setattr__(self, "v2_target_digest", t_env)
 
         args_payload = validate_v2_arguments_payload(unfreeze_json_value(self.arguments))
+        if self.operation == "notepad.create_and_save":
+            if self.operation_version != "1.0":
+                raise ValueError("Unregistered Notepad operation version")
+            loc = unfreeze_json_value(self.target.semantic_locator)
+            payload = args_payload["payload"]
+            if self.target.adapter_namespace != "windows.filesystem" or self.target.strategy.value != "filesystem_path":
+                raise ValueError("Notepad V2 action requires a windows.filesystem target")
+            if loc != {"path": payload["output_path"], "allowed_root": payload["allowed_root"]}:
+                raise ValueError("Notepad target locator must match the bound output_path and allowed_root")
+            expected_hash = payload["content_sha256"]
+            if len(self.expected_effects) != 1 or self.expected_effects[0].predicate_id != "fs.content_sha256_equals" or self.expected_effects[0].predicate_version != "1.0" or unfreeze_json_value(self.expected_effects[0].parameters) != {"sha256": expected_hash}:
+                raise ValueError("Notepad V2 action requires an expected content hash matching its arguments")
+            if self.max_attempts != 1 or self.target_freshness_ttl_ms > 60000:
+                raise ValueError("Notepad V2 create/save must be one-time and use a freshness TTL at most 60000ms")
+        elif self.operation == "ui.window_activate":
+            if self.operation_version != "1.0" or self.target.adapter_namespace != "windows.ui" or self.target.strategy.value != "window_identity":
+                raise ValueError("ui.window_activate@1.0 requires a windows.ui window_identity target")
+            if len(self.expected_effects) != 1 or self.expected_effects[0].predicate_id != "ui.window_foreground" or self.expected_effects[0].predicate_version != "1.0" or unfreeze_json_value(self.expected_effects[0].parameters) != {"expected": True}:
+                raise ValueError("ui.window_activate@1.0 requires its foreground verification predicate")
         a_env = V2DigestEnvelope(JCS_V2_SCHEME, "arguments", compute_v2_digest("arguments", args_payload))
         if self.v2_arguments_digest is not None and self.v2_arguments_digest != a_env:
             raise ValueError("v2_arguments_digest mismatch")
