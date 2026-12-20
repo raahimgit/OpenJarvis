@@ -524,6 +524,105 @@ def test_chat_uses_configured_model_and_creates_bounded_notepad_v2_plan(monkeypa
     assert "Review the complete plan" in result["message"]
 
 
+def test_chat_accepts_explicit_documents_creation_and_preserves_requested_content(monkeypatch):
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    async def inline_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+    requested_text = "Jarvis successfully executed and independently verified this task."
+    instruction = (
+        "Create a text document named JarvisAcceptance.txt in my Documents folder "
+        f"containing: {requested_text}"
+    )
+
+    class Planner:
+        def generate(self, *_args, **_kwargs):
+            return {"content": json.dumps({
+                "kind": "notepad_create_save",
+                "filename": "JarvisAcceptance.txt",
+                "text": requested_text,
+                "steps": ["open_notepad", "enter_text", "save_document", "verify_saved_file"],
+            })}
+
+    class V2Service:
+        proposed = None
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_notepad_create_save(self, **kwargs):
+            self.proposed = kwargs
+            return SimpleNamespace(task_id="task-acceptance")
+
+        def get_status(self, **kwargs):
+            return {"task": {"task_id": kwargs["task_id"], "state": "proposed"}, "actions": []}
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.app.state.engine = Planner()
+    request.app.state.model = "configured-local-model"
+    request.raw_body = json.dumps({"instruction": instruction}).encode()
+
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+
+    assert result["status"] == "proposal_created"
+    assert service.proposed == {
+        "identity": None,
+        "text": requested_text,
+        "filename": "JarvisAcceptance.txt",
+    }
+
+
+@pytest.mark.parametrize(
+    ("planned_filename", "planned_text"),
+    [
+        ("Different.txt", "requested text"),
+        ("Requested.txt", "model-invented text"),
+    ],
+)
+def test_chat_rejects_notepad_plan_values_that_conflict_with_explicit_request(
+    monkeypatch, planned_filename, planned_text
+):
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    async def inline_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+
+    class Planner:
+        def generate(self, *_args, **_kwargs):
+            return {"content": json.dumps({
+                "kind": "notepad_create_save",
+                "filename": planned_filename,
+                "text": planned_text,
+                "steps": ["open_notepad", "enter_text", "save_document", "verify_saved_file"],
+            })}
+
+    class V2Service:
+        proposed = False
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_notepad_create_save(self, **_kwargs):
+            self.proposed = True
+
+    instruction = "Create Requested.txt in Documents containing: requested text"
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.app.state.engine = Planner()
+    request.app.state.model = "configured-local-model"
+    request.raw_body = json.dumps({"instruction": instruction}).encode()
+
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+
+    assert result["status"] == "unsupported_desktop_task"
+    assert service.proposed is False
+
+
 def test_chat_rejects_incomplete_model_plan_without_proposing(monkeypatch):
     from openjarvis.server.routes import interpret_v2_desktop_instruction
 

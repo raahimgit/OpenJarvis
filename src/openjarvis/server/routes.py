@@ -100,7 +100,8 @@ async def interpret_v2_desktop_instruction(request: Request):
                 "Classify the user's request as one of: conversation, activate_window, "
                 "notepad_create_save, unsupported. Return only one JSON object. "
                 "For activate_window use exactly {kind,title}. For notepad_create_save use exactly "
-                "{kind,filename,text,steps}, where steps must be the complete ordered list "
+                "{kind,filename,text,steps}, where filename and text must preserve the user's exact "
+                "requested values and steps must be the complete ordered list "
                 "[open_notepad, enter_text, save_document, verify_saved_file]. The only supported "
                 "document destination is a new .txt file directly in the user's Documents folder. "
                 "Do not omit requested steps. If the request requires anything else, classify it "
@@ -124,14 +125,46 @@ async def interpret_v2_desktop_instruction(request: Request):
                 else:
                     kind = "unsupported_desktop_task"
             elif planned_kind == "notepad_create_save" and set(parsed_plan) == {"kind", "filename", "text", "steps"}:
-                # This operation saves a new file; it cannot promise a
-                # no-save interaction or close Notepad. Require that the user
-                # actually requested saving a named .txt file so the model
-                # cannot expand the request with an invented side effect.
+                # This operation persists a new file in Documents; the user
+                # may express that as either "save as" or "create a document
+                # in Documents". The model cannot invent a filename or
+                # override text explicitly supplied after "containing:".
                 requested_save = re.search(r"\b(save|saved|saving)\b", instruction, re.IGNORECASE)
-                requested_txt_name = re.search(r"\b[A-Za-z0-9][A-Za-z0-9._ -]{0,230}\.txt\b", instruction, re.IGNORECASE)
-                requested_close = re.search(r"\b(close|exit|quit)\b", instruction, re.IGNORECASE)
-                if explicit_action_intent and requested_save and requested_txt_name and not requested_close:
+                requested_txt_name = re.search(
+                    r"\b(?:named|called|as)\s+[\"']?([A-Za-z0-9][A-Za-z0-9._ -]{0,230}\.txt)\b",
+                    instruction,
+                    re.IGNORECASE,
+                )
+                requested_create = re.search(
+                    r"\b(create|make|write)\b", instruction, re.IGNORECASE
+                )
+                requested_documents = re.search(
+                    r"\bdocuments?\b", instruction, re.IGNORECASE
+                )
+                requested_close = re.search(
+                    r"\b(close|exit|quit)\b", instruction, re.IGNORECASE
+                )
+                requested_content = re.search(
+                    r"\bcontaining\s*:\s*(.+?)\s*[\"']?\s*$",
+                    instruction,
+                    re.IGNORECASE | re.DOTALL,
+                )
+                plan_matches_request = (
+                    requested_txt_name is not None
+                    and parsed_plan["filename"] == requested_txt_name.group(1).strip()
+                    and (
+                        requested_content is None
+                        or parsed_plan["text"] == requested_content.group(1).strip()
+                    )
+                )
+                requested_persistence = requested_save or (requested_create and requested_documents)
+                if (
+                    explicit_action_intent
+                    and requested_persistence
+                    and requested_txt_name
+                    and not requested_close
+                    and plan_matches_request
+                ):
                     notepad_plan = dict(parsed_plan)
                     kind = planned_kind
                 else:
