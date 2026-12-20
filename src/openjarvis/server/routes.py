@@ -77,16 +77,23 @@ def _classify_desktop_instruction(instruction: str) -> tuple[str, str | None]:
 
 @router.post("/v2/desktop/tasks/interpret")
 async def interpret_v2_desktop_instruction(request: Request):
-    """Use the configured model to interpret a request, then validate against V2 capabilities."""
+    """Plan a desktop request without letting the model erase explicit action intent."""
     body = _v2_object(await _v2_body(request), {"instruction"}, label="Desktop instruction")
     instruction = body["instruction"]
     if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 4096:
         raise HTTPException(status_code=400, detail="instruction must be 1 to 4096 characters")
     kind, title = _classify_desktop_instruction(instruction)
+    deterministic_kind = kind
+    explicit_action_intent = _DESKTOP_ACTION_LEAD.match(instruction.strip()) is not None
     notepad_plan: dict[str, Any] | None = None
     engine = getattr(request.app.state, "engine", None)
     model = getattr(request.app.state, "model", "")
-    if engine is not None and model:
+    # Exact window activation is already completely specified by the user's
+    # exact-title instruction. Do not ask a probabilistic planner to rewrite
+    # its target. Other action requests may use the model to produce a bounded
+    # registered plan, but a "conversation" classification cannot erase an
+    # explicit action request and an inferred activation title is never valid.
+    if engine is not None and model and deterministic_kind != "activate_window":
         system = Message(
             role=Role.SYSTEM,
             content=(
@@ -110,14 +117,28 @@ async def interpret_v2_desktop_instruction(request: Request):
             parsed_plan = parse_v2_json_bytes(str(content or "").strip().encode("utf-8"))
             if not isinstance(parsed_plan, Mapping) or not isinstance(parsed_plan.get("kind"), str):
                 raise ValueError("Planner response did not match the required JSON schema")
-            kind = parsed_plan["kind"]
-            if kind == "activate_window" and set(parsed_plan) == {"kind", "title"} and isinstance(parsed_plan["title"], str):
-                title = parsed_plan["title"]
-            elif kind == "notepad_create_save" and set(parsed_plan) == {"kind", "filename", "text", "steps"}:
-                notepad_plan = dict(parsed_plan)
-            elif kind == "conversation" and set(parsed_plan) == {"kind"}:
-                pass
-            elif kind == "unsupported" and set(parsed_plan) == {"kind"}:
+            planned_kind = parsed_plan["kind"]
+            if planned_kind == "activate_window":
+                if deterministic_kind == "activate_window":
+                    kind = deterministic_kind
+                else:
+                    kind = "unsupported_desktop_task"
+            elif planned_kind == "notepad_create_save" and set(parsed_plan) == {"kind", "filename", "text", "steps"}:
+                # This operation saves a new file; it cannot promise a
+                # no-save interaction or close Notepad. Require that the user
+                # actually requested saving a named .txt file so the model
+                # cannot expand the request with an invented side effect.
+                requested_save = re.search(r"\b(save|saved|saving)\b", instruction, re.IGNORECASE)
+                requested_txt_name = re.search(r"\b[A-Za-z0-9][A-Za-z0-9._ -]{0,230}\.txt\b", instruction, re.IGNORECASE)
+                requested_close = re.search(r"\b(close|exit|quit)\b", instruction, re.IGNORECASE)
+                if explicit_action_intent and requested_save and requested_txt_name and not requested_close:
+                    notepad_plan = dict(parsed_plan)
+                    kind = planned_kind
+                else:
+                    kind = "unsupported_desktop_task"
+            elif planned_kind == "conversation" and set(parsed_plan) == {"kind"}:
+                kind = "unsupported_desktop_task" if explicit_action_intent else "not_a_desktop_task"
+            elif planned_kind == "unsupported" and set(parsed_plan) == {"kind"}:
                 kind = "unsupported_desktop_task"
             else:
                 kind = "unsupported_desktop_task"
@@ -135,8 +156,9 @@ async def interpret_v2_desktop_instruction(request: Request):
         return {
             "status": kind,
             "message": (
-                "That request is outside the reviewed desktop actions currently available. "
-                "Nothing was executed or partially proposed."
+                "I recognized this as a desktop action, but it is not supported by the currently registered and verified operations. "
+                "Available operations are exact-title window activation and the reviewed Notepad create-and-save workflow. "
+                "Nothing was executed or partially proposed; this request was not executed and no task was proposed."
             ),
         }
 

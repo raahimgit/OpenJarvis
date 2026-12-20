@@ -552,6 +552,86 @@ def test_chat_rejects_incomplete_model_plan_without_proposing(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "instruction",
+    [
+        "Open Notepad, write hi, and close it",
+        "Open Notepad and write hi",
+    ],
+)
+def test_chat_does_not_turn_explicit_unsupported_desktop_action_into_conversation(
+    instruction, monkeypatch
+):
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    async def inline_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+
+    class Planner:
+        def generate(self, *_args, **_kwargs):
+            return {"content": json.dumps({"kind": "conversation"})}
+
+    class V2Service:
+        proposed = False
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_window_activation(self, **_kwargs):
+            self.proposed = True
+
+        def propose_v2_notepad_create_save(self, **_kwargs):
+            self.proposed = True
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.app.state.engine = Planner()
+    request.app.state.model = "configured-local-model"
+    request.raw_body = json.dumps({"instruction": instruction}).encode()
+
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+
+    assert result["status"] == "unsupported_desktop_task"
+    assert "not supported" in result["message"]
+    assert "not executed" in result["message"]
+    assert service.proposed is False
+
+
+def test_chat_does_not_infer_window_activation_target_from_other_action(monkeypatch):
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    async def inline_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+
+    class Planner:
+        def generate(self, *_args, **_kwargs):
+            return {"content": json.dumps({"kind": "activate_window", "title": "Notepad"})}
+
+    class V2Service:
+        proposed = None
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_window_activation(self, **kwargs):
+            self.proposed = kwargs
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.app.state.engine = Planner()
+    request.app.state.model = "configured-local-model"
+    request.raw_body = json.dumps({"instruction": "Open Notepad, write hi, and close it"}).encode()
+
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+
+    assert result["status"] == "unsupported_desktop_task"
+    assert service.proposed is None
+
+
+@pytest.mark.parametrize(
     ("instruction", "expected_status"),
     [
         ("Open Notepad, write a note, and save it", "unsupported_desktop_task"),
