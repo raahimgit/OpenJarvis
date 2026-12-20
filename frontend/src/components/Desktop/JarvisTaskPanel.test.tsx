@@ -44,6 +44,32 @@ const sampleTask: JarvisDesktopTask = {
   attempts: [{ attempt_id: 'attempt-e2e-1', state: 'WORKER_DISPATCHED', failure: null }],
 };
 
+const sampleNotepadTask: JarvisDesktopTask = {
+  task: {
+    task_id: 'task-notepad-1', state: 'proposed',
+    goal_summary: 'Create session-note.txt in Documents using Notepad, then verify its exact contents',
+    plan_digest: 'sha256:notepad', digest_scheme: 'jarvis-jcs-sha256-v2',
+  },
+  actions: [{
+    action_id: 'action-notepad-1', sequence_index: 0,
+    operation: 'notepad.create_and_save', risk_class: 'high',
+    externally_consequential: true, idempotency: 'non_idempotent',
+    target: { semantic_locator: {
+      path: 'C:\\Users\\PC\\Documents\\session-note.txt',
+      allowed_root: 'C:\\Users\\PC\\Documents',
+    } },
+    state: 'proposed',
+    arguments: { payload: {
+      output_path: 'C:\\Users\\PC\\Documents\\session-note.txt',
+      allowed_root: 'C:\\Users\\PC\\Documents',
+      text: 'OpenJarvis real workflow acceptance',
+      content_sha256: `sha256:${'a'.repeat(64)}`,
+    } },
+    expected_effects: [{ predicate_id: 'fs.content_sha256_equals', parameters: { sha256: `sha256:${'a'.repeat(64)}` } }],
+  }],
+  attempts: [],
+};
+
 describe('JarvisTaskPanel (isolated frontend component tests)', () => {
   beforeEach(() => {
     listDesktopTasks.mockReset();
@@ -111,17 +137,40 @@ describe('JarvisTaskPanel (isolated frontend component tests)', () => {
     expect(listDesktopTasks).toHaveBeenCalledTimes(2);
   });
 
-  it('does not partially propose unsupported multi-step desktop work', async () => {
-    listDesktopTasks.mockResolvedValueOnce([]);
+  it('renders the exact Notepad plan and requires native review before execution', async () => {
+    listDesktopTasks.mockResolvedValueOnce([]).mockResolvedValueOnce([sampleNotepadTask]);
     interpretDesktopInstruction.mockResolvedValueOnce({
-      status: 'unsupported_desktop_task',
-      message: 'This build cannot execute multi-step file work. Nothing was executed or partially proposed.',
+      status: 'proposal_created',
+      message: 'I prepared a plan to create and verify the note.',
+      task: sampleNotepadTask,
     });
     render(<JarvisTaskPanel />);
     await screen.findByText('No desktop tasks yet.');
 
     fireEvent.change(screen.getByLabelText('Desktop task instruction'), {
-      target: { value: 'Open Notepad, write a note, and save it' },
+      target: { value: 'Open Notepad, write the acceptance text, save it as session-note.txt in Documents, then verify it' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Plan task' }));
+
+    expect(await screen.findByText(/Open Notepad, enter the requested text, and save a new document/)).toBeTruthy();
+    expect(screen.getByText(/C:\\Users\\PC\\Documents\\session-note.txt/)).toBeTruthy();
+    expect(screen.getByText(/OpenJarvis real workflow acceptance/)).toBeTruthy();
+    expect(screen.getByText(/Risk: high/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Review and authorize' })).toBeTruthy();
+    expect(screen.queryByText(/Operation succeeded|Execution complete/i)).toBeNull();
+  });
+
+  it('rejects unsupported desktop workflows without proposing partial work', async () => {
+    listDesktopTasks.mockResolvedValueOnce([]);
+    interpretDesktopInstruction.mockResolvedValueOnce({
+      status: 'unsupported_desktop_task',
+      message: 'This request needs an unsupported operation. Nothing was executed or partially proposed.',
+    });
+    render(<JarvisTaskPanel />);
+    await screen.findByText('No desktop tasks yet.');
+
+    fireEvent.change(screen.getByLabelText('Desktop task instruction'), {
+      target: { value: 'Open Notepad, create a note, upload it, and email it' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Plan task' }));
 

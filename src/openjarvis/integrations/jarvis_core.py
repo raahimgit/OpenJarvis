@@ -54,6 +54,18 @@ class PendingTaskLimitError(ValueError):
     """The principal must resolve existing proposals before creating more."""
 
 
+def _newest_task_first(task: TaskRecord) -> tuple[float, str]:
+    """Sort user-visible task lists newest-first, with a stable ID tie-breaker."""
+    try:
+        created = datetime.fromisoformat(task.created_at_utc)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        timestamp = created.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        timestamp = float("-inf")
+    return (-timestamp, task.task_id)
+
+
 def windows_process_principal_id() -> str:
     """Read the current Windows process token's user SID using Win32 APIs.
 
@@ -944,19 +956,7 @@ class JarvisTaskService:
         # Keep task_id as a deterministic tie-breaker for equal timestamps.
         pending = [task for task in self._state_store.list_tasks() if eligible(task)]
 
-        def recency(task: TaskRecord) -> tuple[float, str]:
-            try:
-                created = datetime.fromisoformat(task.created_at_utc)
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=timezone.utc)
-                timestamp = created.timestamp()
-            except (TypeError, ValueError, OverflowError, OSError):
-                # Keep legacy/malformed timestamp records visible only as the
-                # oldest entries; the native reviewer labels their time unknown.
-                timestamp = float("-inf")
-            return (-timestamp, task.task_id)
-
-        pending.sort(key=recency)
+        pending.sort(key=_newest_task_first)
         return tuple(self._status(task) for task in pending)
 
     def list_owned(self, *, identity: object) -> tuple[TaskStatus, ...]:
@@ -971,10 +971,17 @@ class JarvisTaskService:
     def list_owned_v2(self, *, identity: object) -> tuple[TaskStatus, ...]:
         from jarvis_core.contracts.jcs_v2 import JCS_V2_SCHEME
         principal_id = self._principal_id(identity)
-        return tuple(
-            self._status(task)
+        # Keep the latest proposal visible at the top of the main app's task
+        # panel, matching the native review queue rather than SQLite's
+        # oldest-first persistence order.
+        tasks = [
+            task
             for task in self._state_store.list_tasks()
             if task.initiated_by == principal_id and task.digest_scheme == JCS_V2_SCHEME
+        ]
+        tasks.sort(key=_newest_task_first)
+        return tuple(
+            self._status(task) for task in tasks
         )
 
     def reconcile(self, *, identity: object, task_id: str) -> TaskStatus:

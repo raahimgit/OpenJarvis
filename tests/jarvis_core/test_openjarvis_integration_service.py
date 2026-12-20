@@ -183,9 +183,14 @@ def test_pending_v2_tasks_are_ordered_newest_first_with_stable_ties():
         principal_verifier=PrincipalVerifier(),
     )
     result = service.list_pending_v2(identity=Identity("user-1"))
-    assert [status.task.task_id for status in result] == [
+    expected = [
         "task-newer-a", "task-newer-b", "task-older"
     ]
+    assert [status.task.task_id for status in result] == expected
+    # The main task panel uses the owned-task endpoint, not only the pending
+    # review queue, and must keep new proposals visible above stale records.
+    owned = service.list_owned_v2(identity=Identity("user-1"))
+    assert [status.task.task_id for status in owned] == expected
 
 
 def test_missing_or_invalid_identity_fails_before_coordinator_call():
