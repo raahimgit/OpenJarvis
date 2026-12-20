@@ -16,7 +16,6 @@ const result = spawnSync(command, [tauriCli,
 ], {
   cwd: frontendDir,
   stdio: 'inherit',
-  shell: process.platform === 'win32',
   env: { ...process.env, VITE_JARVIS_WDIO: '1' },
 });
 

@@ -531,26 +531,17 @@ Build the product. Prove it works. Move forward.
 
 Current Objective:
 
+**M8.5 — IN PROGRESS; native Windows approval and execution remain the gate.**
 
-1. Reconcile the Git baseline
-   
-   Establish the intended repository, current commit, and whether the five-file repair exists in history.
-2. Freeze the V2 specification
-   
-   Finalize scheme identifiers, digest domains, byte layout, numeric rules, duplicate-key handling, and resource limits.
-3. Select and verify libraries
-   
-   Review the actual Python and Rust implementations, licenses, dependencies, and conformance behavior.
-4. Build the shared golden corpus
-   
-   Establish independently calculated expected bytes and hashes before integrating either implementation.
-5. Implement Python and Rust independently
-   
-   Both implementations must pass the same test corpus.
-6. Integrate persistence and approval
-   
-   Introduce scheme-aware verification without breaking historical V1 records or HMAC verification.
-7. Run full acceptance
-   
-   Python, Rust, SQLite migration, native Windows, approval replay, modified-plan rejection, and restart tests.
+- The original `D:\Dev\OpenJarvis` checkout remains untouched. A separate clean native Windows checkout at `D:\Dev\OpenJarvis-M85` is aligned to source commit `68c323f`; the Linux repository remains on its current D:-backed WSL2 storage design. No reproducible build or runtime limitation requiring C: was found.
+- The D: Windows checkout built both the WDIO-enabled debug app and the normal production Tauri executable. No Visual Studio workload change was needed; the existing MSVC toolchain compiled both builds.
+- WDIO infrastructure fixes: the runner now lists the current spec explicitly (the former relative glob matched zero tests), its failure hook handles WDIO test-title shapes, and its isolated debug capability includes the service's execute permission. Production isolation check passed; WDIO remains absent from the default Cargo feature graph and production Tauri capabilities.
+- Native Windows frontend unit suite: 29 files / 169 tests passed. Native default-feature Tauri Rust suite: 65 passed. Production Tauri build: passed. WDIO real-app smoke: 1 passed; proposal flow was intentionally skipped in that run.
+- A separate WDIO run submitted a real V2 `ui.window_activate` proposal for the open Notepad window and observed the pending card in the desktop UI. The initial assertion expected internal state text `proposed`, while the UI correctly displays `Pending native review`; the assertion has been corrected to the user-visible state. That corrected proposal test has not yet been rerun. WDIO shutdown left a test-started backend process behind; the exact D: test processes were stopped before the production app was launched.
+- Reviewer-flow repair: V2 proposals are now ordered newest-first (creation-time UTC, stable task-ID tie-break), selection summaries display state/created/expiry metadata, and selection is bound to the chosen task ID plus a validated matching V2 task-digest envelope. The signed challenge must match that exact envelope. A process-local review guard prevents overlapping tray sessions. Review errors, denial, cancel, Stop, and queue exhaustion now produce visible native feedback; no approval/execution semantics were relaxed.
+- Native Windows validation of the repair: focused service tests 11 passed; V2 coordinator integration 5 passed; complete `tests/jarvis_core` 261 passed, 6 skipped, 97 subtests passed; Tauri Rust suite 70 passed; Windows rustfmt check and release-profile `cargo check` passed. Linux pytest was unavailable and Linux Tauri linking lacked pkg-config/DBus development files, so those were not counted as validation.
+- The prior process (PID 21064) exited normally before replacement. The updated native Windows release build then passed and was launched as PID 24124. The tray-review behavior has not yet been clicked through in the real desktop; no approval, execution, or independent observation is claimed for this repair.
+- **Next action:** in the running app, open tray **Review pending JCS V2 task** and verify newest-first ordering, choose **Next task** through to the clear queue-complete message, reopen and choose **Stop review** to verify a dismissal message without task-state change, then reopen and choose **Review exact plan** for a current pending proposal. Confirm a complete signed plan dialog appears or a useful error explains the failure. Keep M8.5 open until the real native approval, supervised execution, independent observation, and terminal verification pass; separately test denial, replay, expiry, target mismatch, and interruption/recovery.
+
+Do not mark M8.5 complete based on builds, WDIO, API health, or proposal creation alone. The roadmap priority remains: one instruction reliably executed, then multiple instructions in one turn, personal Windows workflow validation, business/global reliability, then macOS.
    

@@ -19,7 +19,7 @@ const rustEntry = await fs.readFile(path.join(tauriDir, 'src/lib.rs'), 'utf8');
 assert.deepEqual(normalConfig.app.security.capabilities, ['default']);
 assert.equal(normalConfig.app.withGlobalTauri, false);
 assert.ok(defaultCapability.permissions.every((permission) => !permission.startsWith('wdio')));
-assert.deepEqual(wdioCapability.permissions, ['wdio:allow-log-frontend', 'wdio-webdriver:default']);
+assert.deepEqual(wdioCapability.permissions, ['wdio:allow-execute', 'wdio:allow-log-frontend', 'wdio-webdriver:default']);
 assert.deepEqual(wdioConfig.app.security.capabilities, ['default', 'wdio']);
 assert.equal(wdioConfig.app.withGlobalTauri, true);
 assert.ok(packageJson.devDependencies['@wdio/cli']);

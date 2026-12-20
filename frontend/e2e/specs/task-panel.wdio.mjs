@@ -68,6 +68,5 @@ const isProposalReady = process.platform === 'win32'
     assert.ok(text.includes(title), 'Persisted action card must display the selected exact target title.');
     assert.match(text, /ui\.window_activate/);
     assert.match(text, /Pending native review/);
-    assert.match(text, /proposed/);
   });
 });

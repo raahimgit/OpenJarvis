@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -549,6 +550,23 @@ impl ApprovalSession {
 }
 
 type SharedApprovalSession = Arc<Option<ApprovalSession>>;
+
+static V2_NATIVE_REVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct V2NativeReviewGuard;
+
+impl Drop for V2NativeReviewGuard {
+    fn drop(&mut self) {
+        V2_NATIVE_REVIEW_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn begin_v2_native_review() -> Option<V2NativeReviewGuard> {
+    V2_NATIVE_REVIEW_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| V2NativeReviewGuard)
+}
 
 /// Spawn exactly one tracked boot task. Keeping its handle lets recovery
 /// abort an in-flight endpoint check/model download before killing children.
@@ -2783,6 +2801,19 @@ fn pending_task_choice_text(
         .get("goal_summary")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("(no summary)");
+    let state = task
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let created_at = task
+        .get("created_at_utc")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let expires_at = task
+        .get("expires_at_utc")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("no expiry recorded");
     let actions = entry
         .get("actions")
         .and_then(serde_json::Value::as_array)
@@ -2815,10 +2846,13 @@ fn pending_task_choice_text(
         ));
     }
     let message = format!(
-        "Pending desktop task {}/{}\n\nTask: {}\nGoal: {}\nPlan digest: {}\n\n{}\n\nChoose ‘Review exact plan’ to select this task, ‘Next task’ to inspect another, or ‘Stop review’ to dismiss.",
+        "Pending desktop task {}/{}\n\nTask: {}\nState: {}\nCreated (UTC): {}\nExpires (UTC): {}\nGoal: {}\nPlan digest: {}\n\n{}\n\nChoose ‘Review exact plan’ to select this task, ‘Next task’ to inspect another, or ‘Stop review’ to dismiss.",
         index + 1,
         total,
         task_id,
+        state,
+        created_at,
+        expires_at,
         goal,
         plan_digest,
         action_summaries.join("\n\n")
@@ -2834,6 +2868,95 @@ enum NativeTaskChoice {
     Select,
     Next,
     Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeTaskSelection {
+    Selected(usize),
+    Dismissed,
+    Exhausted,
+}
+
+fn choose_pending_task<T>(
+    tasks: &[T],
+    mut prompt: impl FnMut(usize, &T) -> NativeTaskChoice,
+) -> NativeTaskSelection {
+    for (index, task) in tasks.iter().enumerate() {
+        match prompt(index, task) {
+            NativeTaskChoice::Select => return NativeTaskSelection::Selected(index),
+            NativeTaskChoice::Next => continue,
+            NativeTaskChoice::Dismiss => return NativeTaskSelection::Dismissed,
+        }
+    }
+    NativeTaskSelection::Exhausted
+}
+
+fn native_task_choice_from_dialog(
+    choice: tauri_plugin_dialog::MessageDialogResult,
+) -> NativeTaskChoice {
+    use tauri_plugin_dialog::MessageDialogResult;
+    match choice {
+        MessageDialogResult::Custom(label) if label == "Review exact plan" => {
+            NativeTaskChoice::Select
+        }
+        MessageDialogResult::Yes => NativeTaskChoice::Select,
+        MessageDialogResult::Custom(label) if label == "Next task" => NativeTaskChoice::Next,
+        MessageDialogResult::No => NativeTaskChoice::Next,
+        _ => NativeTaskChoice::Dismiss,
+    }
+}
+
+fn pending_v2_task_digest(
+    entry: &serde_json::Value,
+) -> Result<(String, String, serde_json::Value), String> {
+    let task = entry
+        .get("task")
+        .ok_or_else(|| "Pending task response omitted task identity".to_string())?;
+    if task.get("state").and_then(serde_json::Value::as_str) != Some("proposed") {
+        return Err("The selected task is no longer in proposed state. Refresh the task panel and review again.".into());
+    }
+    if task
+        .get("digest_scheme")
+        .and_then(serde_json::Value::as_str)
+        != Some("jarvis-jcs-sha256-v2")
+    {
+        return Err("Pending task has an unsupported or missing digest scheme".into());
+    }
+    let task_id = task
+        .get("task_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        })
+        .ok_or_else(|| "Pending task response contained an invalid task ID".to_string())?;
+    let plan_digest = task
+        .get("plan_digest")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Pending task response omitted its plan digest".to_string())?;
+    let task_digest = task
+        .get("v2_task_digest")
+        .filter(|digest| valid_v2_envelope(digest, "task"))
+        .ok_or_else(|| {
+            "Pending task response omitted a valid V2 task digest envelope".to_string()
+        })?;
+    if task_digest
+        .get("digest")
+        .and_then(serde_json::Value::as_str)
+        != Some(plan_digest)
+    {
+        return Err(
+            "Pending task digest fields conflict; refusing to review stale or altered data".into(),
+        );
+    }
+    Ok((
+        task_id.to_string(),
+        plan_digest.to_string(),
+        task_digest.clone(),
+    ))
 }
 
 fn choose_pending_task_index<T>(
@@ -2989,38 +3112,64 @@ async fn review_pending_v2_desktop_task(
     status: SharedStatus,
     session: SharedApprovalSession,
 ) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+    let Some(_guard) = begin_v2_native_review() else {
+        let _ = app
+            .dialog()
+            .message("A JCS V2 review is already open. Finish or dismiss that review before starting another.")
+            .title("OpenJarvis — V2 review already active")
+            .kind(MessageDialogKind::Info)
+            .blocking_show_with_result();
+        return;
+    };
+    if let Err(error) = review_pending_v2_desktop_task_inner(app.clone(), status, session).await {
+        let dialog = app
+            .dialog()
+            .message(error)
+            .title("OpenJarvis — V2 review could not continue")
+            .kind(MessageDialogKind::Error);
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = dialog.parent(&window).blocking_show_with_result();
+        } else {
+            let _ = dialog.blocking_show_with_result();
+        }
+    }
+}
+
+async fn review_pending_v2_desktop_task_inner(
+    app: tauri::AppHandle,
+    status: SharedStatus,
+    session: SharedApprovalSession,
+) -> Result<(), String> {
     use tauri_plugin_dialog::{
         DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
     };
-    let Some(session) = session.as_ref() else {
-        return;
-    };
+
+    let session = session
+        .as_ref()
+        .as_ref()
+        .ok_or_else(|| "Native approval signing is unavailable in this session".to_string())?;
     if !status.lock().await.native_approval_ready {
-        return;
+        return Err("The backend is not owned by this native approval session. Restart the desktop backend before reviewing.".into());
     }
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "The OpenJarvis task window is unavailable".to_string())?;
     let client = reqwest::Client::new();
     let base = api_base();
-    let api_key = match configured_server_api_key() {
-        Ok(key) => key,
-        Err(_) => return,
-    };
-    let response = match apply_server_auth(
+    let api_key = configured_server_api_key()
+        .map_err(|error| format!("Could not load local backend credentials: {error}"))?;
+    let response = apply_server_auth(
         client.get(format!("{base}/v2/desktop/tasks/pending")),
         api_key.as_deref(),
     )
     .send()
     .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return,
-    };
-    let tasks: Vec<serde_json::Value> = match response.json().await {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    .map_err(|error| format!("Could not retrieve pending V2 tasks: {error}"))?;
+    let body = v2_response_body(response, "Could not retrieve pending V2 tasks").await?;
+    let tasks: Vec<serde_json::Value> = serde_json::from_str(&body)
+        .map_err(|error| format!("Backend returned an invalid pending-task response: {error}"))?;
     if tasks.is_empty() {
         let _ = window
             .dialog()
@@ -3029,13 +3178,21 @@ async fn review_pending_v2_desktop_task(
             .kind(MessageDialogKind::Info)
             .parent(&window)
             .blocking_show_with_result();
-        return;
+        return Ok(());
     }
-    let Some(index) = choose_pending_task_index(&tasks, |index, entry| {
+
+    // Reject malformed, terminal, or non-V2 entries explicitly instead of
+    // silently mapping a parsing failure to the Stop button outcome.
+    for entry in &tasks {
+        pending_v2_task_digest(entry)?;
+        pending_task_choice_text(entry, 0, tasks.len())?;
+    }
+
+    let selection = choose_pending_task(&tasks, |index, entry| {
         let Ok((_, _, message)) = pending_task_choice_text(entry, index, tasks.len()) else {
             return NativeTaskChoice::Dismiss;
         };
-        match window
+        let choice = window
             .dialog()
             .message(message)
             .title("OpenJarvis — Select JCS V2 task")
@@ -3046,29 +3203,38 @@ async fn review_pending_v2_desktop_task(
                 "Stop review".into(),
             ))
             .parent(&window)
-            .blocking_show_with_result()
-        {
-            MessageDialogResult::Custom(label) if label == "Review exact plan" => {
-                NativeTaskChoice::Select
-            }
-            MessageDialogResult::Yes => NativeTaskChoice::Select,
-            MessageDialogResult::Custom(label) if label == "Next task" => NativeTaskChoice::Next,
-            MessageDialogResult::No => NativeTaskChoice::Next,
-            _ => NativeTaskChoice::Dismiss,
+            .blocking_show_with_result();
+        native_task_choice_from_dialog(choice)
+    });
+    let index = match selection {
+        NativeTaskSelection::Selected(index) => index,
+        NativeTaskSelection::Dismissed => {
+            let _ = window
+                .dialog()
+                .message(
+                    "V2 review stopped. No approval was submitted and no task state was changed.",
+                )
+                .title("OpenJarvis — V2 review stopped")
+                .kind(MessageDialogKind::Info)
+                .parent(&window)
+                .blocking_show_with_result();
+            return Ok(());
         }
-    }) else {
-        return;
+        NativeTaskSelection::Exhausted => {
+            let _ = window
+                .dialog()
+                .message("There are no more eligible V2 tasks in this review queue.")
+                .title("OpenJarvis — V2 review queue complete")
+                .kind(MessageDialogKind::Info)
+                .parent(&window)
+                .blocking_show_with_result();
+            return Ok(());
+        }
     };
-    let (task_id, plan_digest, _) =
-        match pending_task_choice_text(&tasks[index], index, tasks.len()) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-    let intent = match native_review_intent(session, &task_id, &plan_digest) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let prompt_response = match apply_server_auth(
+    let (task_id, plan_digest, selected_task_digest) = pending_v2_task_digest(&tasks[index])?;
+    let intent = native_review_intent(&session, &task_id, &plan_digest)
+        .map_err(|error| format!("Could not bind native review to task {task_id}: {error}"))?;
+    let prompt_response = apply_server_auth(
         client.post(format!(
             "{base}/v2/desktop/tasks/{task_id}/approval-challenge"
         )),
@@ -3077,38 +3243,37 @@ async fn review_pending_v2_desktop_task(
     .json(&intent)
     .send()
     .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return,
-    };
-    let prompt: NativeApprovalPrompt = match prompt_response.json().await {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    .map_err(|error| {
+        format!("Could not create an approval challenge for task {task_id}: {error}")
+    })?;
+    let prompt_body = v2_response_body(
+        prompt_response,
+        &format!("Approval challenge for task {task_id} was rejected"),
+    )
+    .await?;
+    let prompt: NativeApprovalPrompt = serde_json::from_str(&prompt_body)
+        .map_err(|error| format!("Backend returned a malformed approval challenge: {error}"))?;
     if !verify_approval_hmac_bytes(
         &session.key,
         prompt.signed_payload.as_bytes(),
         &prompt.signature,
     ) {
-        return;
+        return Err("The signed approval challenge failed native signature verification".into());
     }
-    let bundle: NativeV2ApprovalBundle = match serde_json::from_str(&prompt.signed_payload) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    let bundle: NativeV2ApprovalBundle = serde_json::from_str(&prompt.signed_payload)
+        .map_err(|error| format!("The signed approval challenge has an invalid schema: {error}"))?;
+    let principal_id = windows_process_principal_id()
+        .map_err(|error| format!("Could not verify the Windows approval principal: {error}"))?;
     if bundle.protocol != "jarvis-tauri-v2-approval-v1"
         || bundle.digest_scheme != "jarvis-jcs-sha256-v2"
         || bundle.task_id != task_id
-        || bundle.principal_id
-            != match windows_process_principal_id() {
-                Ok(v) => v,
-                Err(_) => return,
-            }
+        || bundle.principal_id != principal_id
+        || bundle.task_digest != selected_task_digest
         || !valid_v2_envelope(&bundle.task_digest, "task")
         || !valid_v2_envelope(&bundle.action_digest, "action")
         || !valid_v2_envelope(&bundle.approval_binding_digest, "approval_binding")
     {
-        return;
+        return Err("The signed challenge does not match the selected task, digest scheme, and Windows principal".into());
     }
     let id = &bundle.target_identity;
     let required = [
@@ -3121,7 +3286,7 @@ async fn review_pending_v2_desktop_task(
     if !id.is_object()
         || required
             .iter()
-            .any(|field| id.get(*field).is_none_or(|v| v.is_null()))
+            .any(|field| id.get(*field).is_none_or(|value| value.is_null()))
         || id
             .get("hwnd")
             .and_then(serde_json::Value::as_str)
@@ -3143,24 +3308,22 @@ async fn review_pending_v2_desktop_task(
             .and_then(serde_json::Value::as_str)
             .is_none_or(str::is_empty)
     {
-        return;
+        return Err(
+            "The trusted resolver returned incomplete target identity; refusing approval".into(),
+        );
     }
-    let identity_text = match serde_json::to_string_pretty(id) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let plan_text = match serde_json::to_string_pretty(&bundle.plan) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    let identity_text = serde_json::to_string_pretty(id)
+        .map_err(|error| format!("Could not format resolved target identity: {error}"))?;
+    let plan_text = serde_json::to_string_pretty(&bundle.plan)
+        .map_err(|error| format!("Could not format the exact authorized plan: {error}"))?;
     let message = format!(
         "Review the exact JCS V2 action. The target identity below came from the trusted native resolver.\n\nTask: {}\nAction: {}\nProposal: {}\nPrincipal: {}\nChallenge: {}\nCreated (UTC): {}\nExpires (UTC): {}\nTask digest: {}\nAction digest: {}\nApproval binding: {}\n\nAuthorized target identity:\n{}\n\nRequested operation and effects:\n{}",
         bundle.task_id, bundle.action_id, bundle.proposal_id, bundle.principal_id, bundle.challenge_id,
-        bundle.created_at_utc, bundle.expires_at_utc,
-        bundle.task_digest, bundle.action_digest, bundle.approval_binding_digest, identity_text, plan_text,
+        bundle.created_at_utc, bundle.expires_at_utc, bundle.task_digest, bundle.action_digest,
+        bundle.approval_binding_digest, identity_text, plan_text,
     );
     if message.len() > 64_000 {
-        return;
+        return Err("The signed review plan exceeds the native dialog size limit".into());
     }
     let selected = window
         .dialog()
@@ -3179,7 +3342,11 @@ async fn review_pending_v2_desktop_task(
         MessageDialogResult::Custom(label) if label == "Deny" => "deny",
         MessageDialogResult::Yes => "approve",
         MessageDialogResult::No => "deny",
-        _ => return,
+        _ => {
+            let _ = window.dialog().message("Review cancelled. No approval decision was submitted and no execution was started.")
+                .title("OpenJarvis — V2 review cancelled").kind(MessageDialogKind::Info).parent(&window).blocking_show_with_result();
+            return Ok(());
+        }
     };
     let mut proof = serde_json::json!({
         "protocol": "jarvis-tauri-v2-decision-v1", "digest_scheme": bundle.digest_scheme,
@@ -3188,12 +3355,10 @@ async fn review_pending_v2_desktop_task(
         "task_digest": bundle.task_digest, "action_digest": bundle.action_digest,
         "approval_binding_digest": bundle.approval_binding_digest, "decision": decision,
     });
-    let signature = match approval_hmac(&session.key, &proof) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    let signature = approval_hmac(&session.key, &proof)
+        .map_err(|error| format!("Could not sign the native decision: {error}"))?;
     proof["signature"] = serde_json::Value::String(signature);
-    let decision_response = match apply_server_auth(
+    let decision_response = apply_server_auth(
         client.post(format!(
             "{base}/v2/desktop/tasks/{task_id}/approval-decision"
         )),
@@ -3202,15 +3367,17 @@ async fn review_pending_v2_desktop_task(
     .json(&proof)
     .send()
     .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return,
-    };
+    .map_err(|error| format!("Could not submit the native decision for task {task_id}: {error}"))?;
+    let decision_body = v2_response_body(
+        decision_response,
+        "The backend rejected the native decision",
+    )
+    .await?;
     if decision != "approve" {
-        let recorded: serde_json::Value = match decision_response.json().await {
-            Ok(value) => value,
-            Err(_) => return,
-        };
+        let recorded: serde_json::Value =
+            serde_json::from_str(&decision_body).map_err(|error| {
+                format!("Backend recorded a denial but returned invalid status data: {error}")
+            })?;
         let _ = window
             .dialog()
             .message(format!("Native denial recorded.\n\n{recorded:#}"))
@@ -3218,34 +3385,24 @@ async fn review_pending_v2_desktop_task(
             .kind(MessageDialogKind::Info)
             .parent(&window)
             .blocking_show_with_result();
-        return;
+        return Ok(());
     }
     let action_id = bundle.action_id;
     let execute_body = serde_json::json!({
         "challenge_id": bundle.challenge_id,
         "approval_binding_digest": bundle.approval_binding_digest,
     });
-    let execute_response = match apply_server_auth(
-        client.post(format!(
-            "{base}/v2/desktop/tasks/{task_id}/actions/{action_id}/execute"
-        )),
+    let execute_response = apply_server_auth(
+        client.post(format!("{base}/v2/desktop/tasks/{task_id}/actions/{action_id}/execute")),
         api_key.as_deref(),
     )
     .json(&execute_body)
     .send()
     .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => {
-            let _ = window.dialog().message("Approval was recorded, but execution did not reach a verified terminal result. Review task status before retrying.")
-                .title("OpenJarvis — V2 execution status").kind(MessageDialogKind::Error).parent(&window).blocking_show_with_result();
-            return;
-        }
-    };
-    let result: serde_json::Value = match execute_response.json().await {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    .map_err(|error| format!("Approval was recorded, but execution request failed: {error}. Check task status before retrying."))?;
+    let result_body = v2_response_body(execute_response, "Approval was recorded, but supervised execution was rejected; check task status before retrying").await?;
+    let result: serde_json::Value = serde_json::from_str(&result_body)
+        .map_err(|error| format!("Execution returned invalid terminal status data: {error}"))?;
     let state = result
         .pointer("/task/state")
         .and_then(serde_json::Value::as_str)
@@ -3263,7 +3420,24 @@ async fn review_pending_v2_desktop_task(
         })
         .parent(&window)
         .blocking_show_with_result();
-    let _ = decision_response;
+    Ok(())
+}
+
+async fn v2_response_body(response: reqwest::Response, context: &str) -> Result<String, String> {
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("{context}: could not read backend response: {error}"))?;
+    if !status.is_success() {
+        return Err(v2_response_failure(context, status, &body));
+    }
+    Ok(body)
+}
+
+fn v2_response_failure(context: &str, status: reqwest::StatusCode, body: &str) -> String {
+    let detail = body.chars().take(1200).collect::<String>();
+    format!("{context} (HTTP {status}): {detail}")
 }
 
 #[tauri::command]
@@ -5078,23 +5252,24 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        api_base, apply_server_auth, backend_checkout_target, boot_plan, check_port_available,
-        choose_pending_task_index, classify_desktop_task_route_status, default_local_model,
-        desktop_backend_serve_args, desktop_task_route_error, discard_pending_inference_setup_at,
+        api_base, apply_server_auth, backend_checkout_target, begin_v2_native_review, boot_plan,
+        check_port_available, choose_pending_task, choose_pending_task_index,
+        classify_desktop_task_route_status, default_local_model, desktop_backend_serve_args,
+        desktop_task_route_error, discard_pending_inference_setup_at,
         format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
         format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
         matching_installed_model, model_download_layer_percent, model_names_match,
-        new_backend_instance_id, normalize_host, openjarvis_config_path_from,
-        parse_configured_inference_config, parse_ollama_model_names, pending_task_choice_text,
-        persist_confirmed_inference_config_at, preferred_installed_model,
-        project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
-        server_api_key_from_config, should_persist_resolved_model, spawn_owned_child,
-        stage_pending_inference_config_at, startup_installed_model, upsert_engine_host,
-        uv_sync_stderr_tail, valid_desktop_task_list, valid_v2_envelope,
-        validate_jarvis_command_args, verify_desktop_task_api, BackendManager,
-        DesktopTaskRouteStatus, InferenceConfig, InferenceCredentialStore, NativeTaskChoice,
-        PendingInferenceRollback, SetupStatus, SourceKind, DESKTOP_UV_SYNC_COMMAND, JARVIS_PORT,
-        PENDING_INFERENCE_API_KEY,
+        native_task_choice_from_dialog, new_backend_instance_id, normalize_host,
+        openjarvis_config_path_from, parse_configured_inference_config, parse_ollama_model_names,
+        pending_task_choice_text, pending_v2_task_digest, persist_confirmed_inference_config_at,
+        preferred_installed_model, project_root_near_executable,
+        reload_cloud_keys_for_owned_backend_at, server_api_key_from_config,
+        should_persist_resolved_model, spawn_owned_child, stage_pending_inference_config_at,
+        startup_installed_model, upsert_engine_host, uv_sync_stderr_tail, v2_response_failure,
+        valid_desktop_task_list, valid_v2_envelope, validate_jarvis_command_args,
+        verify_desktop_task_api, BackendManager, DesktopTaskRouteStatus, InferenceConfig,
+        InferenceCredentialStore, NativeTaskChoice, NativeTaskSelection, PendingInferenceRollback,
+        SetupStatus, SourceKind, DESKTOP_UV_SYNC_COMMAND, JARVIS_PORT, PENDING_INFERENCE_API_KEY,
     };
     use std::collections::HashMap;
     use std::path::Path;
@@ -5559,12 +5734,71 @@ mod tests {
     }
 
     #[test]
+    fn native_v2_picker_distinguishes_selection_stop_and_queue_exhaustion() {
+        let tasks = ["newest", "older"];
+        assert_eq!(
+            choose_pending_task(&tasks, |index, _| {
+                if index == 0 {
+                    NativeTaskChoice::Next
+                } else {
+                    NativeTaskChoice::Select
+                }
+            }),
+            NativeTaskSelection::Selected(1)
+        );
+        assert_eq!(
+            choose_pending_task(&tasks, |_, _| NativeTaskChoice::Dismiss),
+            NativeTaskSelection::Dismissed
+        );
+        assert_eq!(
+            choose_pending_task(&tasks, |_, _| NativeTaskChoice::Next),
+            NativeTaskSelection::Exhausted
+        );
+        assert_eq!(
+            choose_pending_task::<&str>(&[], |_, _| NativeTaskChoice::Select),
+            NativeTaskSelection::Exhausted
+        );
+    }
+
+    #[test]
+    fn native_v2_dialog_buttons_map_to_explicit_actions() {
+        use tauri_plugin_dialog::MessageDialogResult;
+        assert_eq!(
+            native_task_choice_from_dialog(MessageDialogResult::Custom("Review exact plan".into())),
+            NativeTaskChoice::Select
+        );
+        assert_eq!(
+            native_task_choice_from_dialog(MessageDialogResult::Custom("Next task".into())),
+            NativeTaskChoice::Next
+        );
+        assert_eq!(
+            native_task_choice_from_dialog(MessageDialogResult::Custom("Stop review".into())),
+            NativeTaskChoice::Dismiss
+        );
+        assert_eq!(
+            native_task_choice_from_dialog(MessageDialogResult::Cancel),
+            NativeTaskChoice::Dismiss
+        );
+    }
+
+    #[test]
+    fn native_v2_review_guard_blocks_overlap_and_releases_for_reopen() {
+        let active = begin_v2_native_review().expect("first review should acquire the guard");
+        assert!(begin_v2_native_review().is_none());
+        drop(active);
+        assert!(begin_v2_native_review().is_some());
+    }
+
+    #[test]
     fn native_task_picker_summary_contains_identity_target_effect_and_risk() {
         let entry = serde_json::json!({
             "task": {
                 "task_id": "task-second",
                 "goal_summary": "Activate Notes",
-                "plan_digest": "sha256:plan-second"
+                "plan_digest": "sha256:plan-second",
+                "state": "proposed",
+                "created_at_utc": "2026-12-19T10:00:00Z",
+                "expires_at_utc": "2026-12-19T10:05:00Z"
             },
             "actions": [{
                 "operation": "ui.window_activate",
@@ -5577,9 +5811,68 @@ mod tests {
         assert_eq!(task_id, "task-second");
         assert_eq!(digest, "sha256:plan-second");
         assert!(message.contains("Pending desktop task 2/2"));
+        assert!(message.contains("Created (UTC): 2026-12-19T10:00:00Z"));
+        assert!(message.contains("Expires (UTC): 2026-12-19T10:05:00Z"));
         assert!(message.contains("title_exact"));
         assert!(message.contains("ui.window_foreground"));
         assert!(message.contains("Risk: medium"));
+    }
+
+    #[test]
+    fn native_v2_selection_requires_current_proposed_record_and_matching_digest_envelope() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let entry = serde_json::json!({
+            "task": {
+                "task_id": "task-1",
+                "state": "proposed",
+                "digest_scheme": "jarvis-jcs-sha256-v2",
+                "plan_digest": digest,
+                "v2_task_digest": {
+                    "digest_scheme": "jarvis-jcs-sha256-v2",
+                    "digest_domain": "task",
+                    "digest": digest
+                }
+            }
+        });
+        let (task_id, plan_digest, envelope) = pending_v2_task_digest(&entry).unwrap();
+        assert_eq!(task_id, "task-1");
+        assert_eq!(plan_digest, digest);
+        assert_eq!(envelope["digest_domain"], "task");
+
+        let stale = serde_json::json!({ "task": {
+            "task_id": "task-1", "state": "verified",
+            "digest_scheme": "jarvis-jcs-sha256-v2", "plan_digest": digest,
+            "v2_task_digest": envelope
+        }});
+        assert!(pending_v2_task_digest(&stale)
+            .unwrap_err()
+            .contains("no longer"));
+        let conflict = serde_json::json!({ "task": {
+            "task_id": "task-1", "state": "proposed",
+            "digest_scheme": "jarvis-jcs-sha256-v2", "plan_digest": "sha256:other",
+            "v2_task_digest": envelope
+        }});
+        assert!(pending_v2_task_digest(&conflict)
+            .unwrap_err()
+            .contains("conflict"));
+    }
+
+    #[test]
+    fn native_v2_backend_failures_keep_status_and_bounded_detail() {
+        let error = v2_response_failure(
+            "Approval challenge was rejected",
+            reqwest::StatusCode::CONFLICT,
+            "task is no longer proposed",
+        );
+        assert!(error.contains("HTTP 409 Conflict"));
+        assert!(error.contains("task is no longer proposed"));
+        let oversized = "x".repeat(1400);
+        let bounded = v2_response_failure(
+            "Backend request failed",
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            &oversized,
+        );
+        assert!(bounded.chars().count() < 1300);
     }
 
     #[derive(Default)]

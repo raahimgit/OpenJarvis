@@ -160,6 +160,34 @@ def test_v1_and_v2_task_lists_do_not_mix_schemes():
     assert len(service.list_owned_v2(identity=identity)) == 1
 
 
+def test_pending_v2_tasks_are_ordered_newest_first_with_stable_ties():
+    older = replace(
+        _task(), task_id="task-older", digest_scheme="jarvis-jcs-sha256-v2",
+        created_at_utc="2026-12-18T10:00:00Z", expires_at_utc="2099-01-01T00:00:00Z",
+    )
+    newer_b = replace(
+        _task(), task_id="task-newer-b", digest_scheme="jarvis-jcs-sha256-v2",
+        created_at_utc="2026-12-19T10:00:00+00:00", expires_at_utc="2099-01-01T00:00:00Z",
+    )
+    newer_a = replace(newer_b, task_id="task-newer-a")
+
+    class MultiTaskStore(StateStore):
+        def list_tasks(self):
+            # Deliberately model the persistence layer's oldest-first order.
+            return (older, newer_b, newer_a)
+
+    coordinator = FakeCoordinator()
+    service = JarvisTaskService(
+        coordinator=coordinator,
+        state_store=MultiTaskStore(),
+        principal_verifier=PrincipalVerifier(),
+    )
+    result = service.list_pending_v2(identity=Identity("user-1"))
+    assert [status.task.task_id for status in result] == [
+        "task-newer-a", "task-newer-b", "task-older"
+    ]
+
+
 def test_missing_or_invalid_identity_fails_before_coordinator_call():
     coordinator = FakeCoordinator()
     service = _service(coordinator)

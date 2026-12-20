@@ -12,7 +12,10 @@ const backendUrl = process.env.OPENJARVIS_WDIO_BACKEND_URL || 'http://127.0.0.1:
 
 export const config = {
   runner: 'local',
-  specs: ['./e2e/specs/**/*.wdio.mjs'],
+  // Use an absolute single-file entry here: WDIO's glob matcher treated the
+  // relative ./e2e/** pattern as unmatched on Windows even though the spec was
+  // present. Add further suites explicitly as they are introduced.
+  specs: [path.join(e2eDir, 'specs', 'task-panel.wdio.mjs')],
   maxInstances: 1,
   hostname: '127.0.0.1',
   port: 4445,
@@ -51,7 +54,14 @@ export const config = {
     while (Date.now() < deadline) {
       try {
         const response = await fetch(`${backendUrl}/health`, { signal: AbortSignal.timeout(2_000) });
-        if (response.ok) return;
+        if (response.ok) {
+          // Make the app window selection explicit. The service's automatic
+          // focus recovery requires Tauri window-state invoke commands; when
+          // those globals are unavailable, every selector pays its timeout.
+          const handles = await browser.getWindowHandles();
+          if (handles.length > 0) await browser.switchToWindow(handles[0]);
+          return;
+        }
         lastError = new Error(`Backend health returned HTTP ${response.status}`);
       } catch (error) {
         lastError = error;
@@ -64,7 +74,10 @@ export const config = {
   async afterTest(test, _context, result) {
     if (result.passed) return;
     await fs.mkdir(artifactsDir, { recursive: true });
-    const safeName = test.fullTitle.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').slice(0, 90) || 'failure';
+    const fullTitle = typeof test.fullTitle === 'function'
+      ? test.fullTitle()
+      : (test.fullTitle || test.title || 'failure');
+    const safeName = fullTitle.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').slice(0, 90) || 'failure';
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const prefix = path.join(artifactsDir, `${stamp}-${safeName}`);
     const diagnostic = {

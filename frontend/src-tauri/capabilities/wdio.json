@@ -4,6 +4,7 @@
   "description": "WDIO-only permissions for explicitly enabled debug test builds",
   "windows": ["main"],
   "permissions": [
+    "wdio:allow-execute",
     "wdio:allow-log-frontend",
     "wdio-webdriver:default"
   ]

@@ -881,7 +881,25 @@ class JarvisTaskService:
             except ValueError:
                 return False
 
-        return tuple(self._status(task) for task in self._state_store.list_tasks() if eligible(task))
+        # The native reviewer is a queue: show the newest eligible proposal
+        # first so an older still-live proposal cannot hide a recent request.
+        # Keep task_id as a deterministic tie-breaker for equal timestamps.
+        pending = [task for task in self._state_store.list_tasks() if eligible(task)]
+
+        def recency(task: TaskRecord) -> tuple[float, str]:
+            try:
+                created = datetime.fromisoformat(task.created_at_utc)
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                timestamp = created.timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                # Keep legacy/malformed timestamp records visible only as the
+                # oldest entries; the native reviewer labels their time unknown.
+                timestamp = float("-inf")
+            return (-timestamp, task.task_id)
+
+        pending.sort(key=recency)
+        return tuple(self._status(task) for task in pending)
 
     def list_owned(self, *, identity: object) -> tuple[TaskStatus, ...]:
         """List persisted task summaries belonging to the authenticated principal."""
