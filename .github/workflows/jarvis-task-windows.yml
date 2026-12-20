@@ -6,6 +6,11 @@ on:
     paths:
       - '.github/workflows/jarvis-task-windows.yml'
       - 'frontend/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'README.md'
+      - 'src/**'
+      - 'rust/**'
       - 'src/jarvis_core/**'
       - 'src/openjarvis/integrations/**'
       - 'src/openjarvis/cli/serve.py'
@@ -21,6 +26,11 @@ on:
     paths:
       - '.github/workflows/jarvis-task-windows.yml'
       - 'frontend/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'README.md'
+      - 'src/**'
+      - 'rust/**'
       - 'src/jarvis_core/**'
       - 'src/openjarvis/integrations/**'
       - 'src/openjarvis/cli/serve.py'
@@ -139,17 +149,58 @@ jobs:
           cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --bin openjarvis-desktop 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\tauri-windows-build.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Preserve Windows build and test evidence
+      - name: Package desktop executable with matching backend source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseRoot = Join-Path $env:GITHUB_WORKSPACE 'release'
+          $appRoot = Join-Path $releaseRoot 'OpenJarvis'
+          $backendRoot = Join-Path $appRoot 'src'
+          New-Item -ItemType Directory -Force -Path $backendRoot | Out-Null
+
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'frontend/src-tauri/target/x86_64-pc-windows-msvc/release/openjarvis-desktop.exe'
+          if (-not (Test-Path $exe -PathType Leaf)) { throw "Built desktop executable is missing: $exe" }
+          Copy-Item $exe (Join-Path $appRoot 'openjarvis-desktop.exe')
+
+          # Ship the exact Python/Rust backend revision built alongside this
+          # executable. The app resolves this sibling src/ before stale user
+          # checkouts, preventing a new UI from launching an old API backend.
+          $sourceArchive = Join-Path $env:RUNNER_TEMP 'openjarvis-backend-source.zip'
+          git archive --format=zip --output=$sourceArchive HEAD pyproject.toml uv.lock README.md src rust
+          if ($LASTEXITCODE -ne 0) { throw 'Could not archive the backend source at this workflow commit.' }
+          Expand-Archive -LiteralPath $sourceArchive -DestinationPath $backendRoot -Force
+
+          $taskRoutes = Join-Path $backendRoot 'src/openjarvis/server/routes.py'
+          if (-not (Test-Path (Join-Path $backendRoot 'pyproject.toml') -PathType Leaf) -or
+              -not (Select-String -Path $taskRoutes -Pattern '@router.get\("/v1/desktop/tasks"\)' -Quiet)) {
+            throw 'The packaged backend source is missing the V2-compatible desktop task API.'
+          }
+
+          $revision = (git rev-parse HEAD).Trim()
+          @(
+            'OpenJarvis portable Windows desktop package'
+            ''
+            'Keep openjarvis-desktop.exe and the sibling src directory together.'
+            'The src directory contains the backend source matching this desktop build.'
+            'Do not copy the executable by itself over an older installation.'
+            "Source revision: $revision"
+          ) | Set-Content -Encoding utf8 (Join-Path $appRoot 'README.txt')
+
+      - name: Stage Windows build and test evidence
+        if: always()
+        shell: pwsh
+        run: |
+          $evidenceRoot = Join-Path $env:GITHUB_WORKSPACE 'release/evidence'
+          New-Item -ItemType Directory -Force -Path $evidenceRoot | Out-Null
+          foreach ($name in @('frontend-test.log', 'frontend-build.log', 'python-test.log', 'cargo-test.log', 'tauri-frontend-build.log', 'tauri-windows-build.log')) {
+            $source = Join-Path $env:RUNNER_TEMP $name
+            if (Test-Path $source -PathType Leaf) { Copy-Item $source (Join-Path $evidenceRoot $name) -Force }
+          }
+
+      - name: Upload Windows package and build evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: jarvis-task-windows-${{ github.run_id }}
+          name: openjarvis-windows-${{ github.run_id }}
           if-no-files-found: warn
-          path: |
-            ${{ runner.temp }}/frontend-test.log
-            ${{ runner.temp }}/frontend-build.log
-            ${{ runner.temp }}/python-test.log
-            ${{ runner.temp }}/cargo-test.log
-            ${{ runner.temp }}/tauri-frontend-build.log
-            ${{ runner.temp }}/tauri-windows-build.log
-            frontend/src-tauri/target/x86_64-pc-windows-msvc/release/openjarvis-desktop.exe
+          path: release/**

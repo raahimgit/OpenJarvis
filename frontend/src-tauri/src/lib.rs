@@ -2311,9 +2311,9 @@ async fn boot_backend(
         stop_owned_jarvis_backend(&backend).await;
         let mut s = status.lock().await;
         s.error = Some(format!(
-            "Backend started, but desktop task routing is unavailable: {error}\n\nCheck whether another process owns port {}:\n  {}",
+            "The backend process started from `{}` but failed desktop API validation: {error}\n\nThis desktop build expects the matching backend source beside the application (or at the configured OPENJARVIS_ROOT). The API listener checked was 127.0.0.1:{}.",
+            root.display(),
             JARVIS_PORT,
-            port_owner_hint(JARVIS_PORT),
         ));
         return;
     }
