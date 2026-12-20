@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import ntpath
 import os
 import re
 import secrets
@@ -55,23 +57,75 @@ def _linux_process_identity(pid: int) -> dict | None:
         return None
 
 
+def _windows_process_identity(pid: int) -> dict | None:
+    """Return a Windows PID plus stable process creation-time identity."""
+    import psutil
+
+    try:
+        process = psutil.Process(pid)
+        if process.status() == psutil.STATUS_ZOMBIE:
+            return None
+        created_at = process.create_time()
+    except psutil.NoSuchProcess:
+        return None
+    except psutil.AccessDenied as exc:
+        # An inaccessible live process is unknown, not stale. Callers must
+        # preserve its registration rather than risk claiming another daemon.
+        raise PermissionError from exc
+    if not math.isfinite(created_at) or created_at < 0:
+        raise PermissionError("Windows process creation time is unavailable")
+    return {"pid": pid, "created_at": created_at}
+
+
+def _windows_process_command(pid: int) -> list[str] | None:
+    """Return a readable Windows process command line for legacy PID records."""
+    import psutil
+
+    try:
+        command = psutil.Process(pid).cmdline()
+    except psutil.NoSuchProcess:
+        return None
+    except psutil.AccessDenied as exc:
+        raise PermissionError from exc
+    return command or None
+
+
+def _is_serve_command(argv: list[str] | None) -> bool:
+    """Recognize the Jarvis CLI serve command in a process command line."""
+    command = _legacy_cli_args(argv or [])
+    if command is None:
+        return False
+    while command and command[0] in {"--verbose", "--quiet", "--pick-model"}:
+        command = command[1:]
+    if command and command[0] == "--":
+        command = command[1:]
+    return bool(command) and command[0] == "serve"
+
+
 def _read_pid_identity() -> dict:
-    """Read the optional Linux identity sidecar, preserving legacy PID files."""
+    """Read a recognized process-identity sidecar, preserving legacy files."""
     try:
         identity = json.loads(_PID_FILE.with_suffix(".identity.json").read_text())
     except (OSError, ValueError):
         return {}
-    if (
-        not isinstance(identity, dict)
-        or type(identity.get("pid")) is not int
-        or identity["pid"] <= 0
-        or type(identity.get("start_ticks")) is not int
-        or identity["start_ticks"] < 0
-        or not isinstance(identity.get("boot_id"), str)
-        or not identity["boot_id"]
-    ):
+    if not isinstance(identity, dict) or type(identity.get("pid")) is not int or identity["pid"] <= 0:
         return {}
-    return identity
+    if (
+        type(identity.get("start_ticks")) is int
+        and identity["start_ticks"] >= 0
+        and isinstance(identity.get("boot_id"), str)
+        and bool(identity["boot_id"])
+    ):
+        return identity
+    created_at = identity.get("created_at")
+    if (
+        type(created_at) in {int, float}
+        and math.isfinite(created_at)
+        and created_at >= 0
+        and set(identity) == {"pid", "created_at"}
+    ):
+        return identity
+    return {}
 
 
 def _legacy_cli_args(argv: list[str]) -> list[str] | None:
@@ -79,7 +133,7 @@ def _legacy_cli_args(argv: list[str]) -> list[str] | None:
     entry_points = {"jarvis", "jarvis.exe"}
     if not argv:
         return None
-    executable = Path(argv[0]).name
+    executable = ntpath.basename(argv[0]) if sys.platform == "win32" else Path(argv[0]).name
     if executable in entry_points:
         return argv[1:]
     if not re.fullmatch(
@@ -122,7 +176,12 @@ def _legacy_cli_args(argv: list[str]) -> list[str] | None:
         index += 1
     # The first positional argument is the script. Never look beyond it for
     # -m: those tokens belong to that script, not the Python interpreter.
-    if index < len(argv) and Path(argv[index]).name in entry_points:
+    script_name = (
+        ntpath.basename(argv[index])
+        if sys.platform == "win32" and index < len(argv)
+        else Path(argv[index]).name if index < len(argv) else ""
+    )
+    if index < len(argv) and script_name in entry_points:
         return argv[index + 1 :]
     return None
 
@@ -138,22 +197,42 @@ def _legacy_linux_daemon(pid: int) -> bool | None:
     # Empty option values still occupy an argument; dropping them shifts the
     # execution boundary and can make a script's own -m look like Python's.
     argv = [os.fsdecode(arg) for arg in arguments]
-    command = _legacy_cli_args(argv)
-    if command is None:
-        return False
-    # These are the CLI's global boolean options. Help/version and unknown
-    # options do not launch a server, even when followed by the word serve.
-    while command and command[0] in {"--verbose", "--quiet", "--pick-model"}:
-        command = command[1:]
-    if command and command[0] == "--":
-        command = command[1:]
-    return bool(command) and command[0] == "serve"
+    return _is_serve_command(argv)
 
 
 def _registered_pid_alive(pid: int) -> bool:
-    """Reject reused Linux PIDs without comparing mutable wall-clock times."""
+    """Verify a registered process instance instead of trusting a bare PID."""
     if not _pid_alive(pid):
         return False
+    if sys.platform == "win32":
+        try:
+            current = _windows_process_identity(pid)
+        except PermissionError:
+            return True  # Unknown identity must never orphan a possibly live daemon.
+        if current is None:
+            return False
+        recorded = _read_pid_identity()
+        if recorded.get("pid") == pid and "created_at" in recorded:
+            return current == recorded
+        # Legacy Windows records contain only a PID. Verify the actual process
+        # command before adopting it; PID reuse by an unrelated app is stale.
+        try:
+            argv = _windows_process_command(pid)
+        except PermissionError:
+            return True
+        if argv is None or not _is_serve_command(argv):
+            return False
+        try:
+            confirmed = _windows_process_identity(pid)
+        except PermissionError:
+            return True
+        if confirmed is None or confirmed != current:
+            return False
+        try:
+            secure_write_json(_PID_FILE.with_suffix(".identity.json"), confirmed)
+        except OSError:
+            pass
+        return True
     if sys.platform != "linux":
         return True
     current = _linux_process_identity(pid)
@@ -289,7 +368,13 @@ def _write_pid_unlocked(
     if existing is not None and existing != pid and _registered_pid_alive(existing):
         if not (ready and same_launch and current.get("ready") is False):
             raise RuntimeError(f"Another server is already registered (PID {existing})")
-    identity = _linux_process_identity(pid)
+    identity = (
+        _linux_process_identity(pid)
+        if sys.platform == "linux"
+        else _windows_process_identity(pid)
+        if sys.platform == "win32"
+        else None
+    )
     if identity is not None:
         secure_write_json(_PID_FILE.with_suffix(".identity.json"), identity)
     else:

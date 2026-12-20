@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
+from jarvis_core.lifecycle.coordinator import TargetResolutionError
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
 from openjarvis.server.model_capabilities import is_embed_only_model
@@ -118,6 +119,14 @@ async def create_v2_desktop_approval_challenge(task_id: str, request: Request):
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TargetResolutionError as exc:
+        # A stale, missing, or ambiguous native target is a rejected review
+        # precondition, not an internal server error. No approval challenge is
+        # created when resolution fails in authorize_v2_action.
+        raise HTTPException(
+            status_code=409,
+            detail=f"Target resolution failed ({exc.category.value}): {exc}",
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

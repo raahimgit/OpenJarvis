@@ -57,6 +57,44 @@ def linux_process(tmp_path, monkeypatch):
     return process
 
 
+@pytest.fixture
+def windows_process(tmp_path, monkeypatch):
+    """Mock Windows process identity and command inspection without WMI."""
+    monkeypatch.setattr(daemon_cmd, "_PID_FILE", tmp_path / "server.pid")
+    monkeypatch.setattr(daemon_cmd, "_STATE_FILE", tmp_path / "server.json")
+    monkeypatch.setattr(daemon_cmd, "DEFAULT_CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(daemon_cmd.sys, "platform", "win32")
+    monkeypatch.setattr(daemon_cmd, "_pid_alive", lambda pid: True)
+    process = {
+        "identities": {
+            3556: {"pid": 3556, "created_at": 1700000000.25},
+            10320: {"pid": 10320, "created_at": 1700000100.5},
+        },
+        "commands": {
+            3556: [
+                r"C:\Users\PC\AppData\Local\Programs\Python\Python313\python.exe",
+                r"D:\Dev\OpenJarvis-M85\.venv\Scripts\jarvis.exe",
+                "serve",
+            ],
+            10320: [
+                r"C:\Users\PC\AppData\Local\Programs\Python\Python313\python.exe",
+                r"D:\Dev\OpenJarvis-M85\.venv\Scripts\jarvis.exe",
+                "serve",
+            ],
+        },
+    }
+
+    def identity(pid):
+        return process["identities"].get(pid)
+
+    def command(pid):
+        return process["commands"].get(pid)
+
+    monkeypatch.setattr(daemon_cmd, "_windows_process_identity", identity)
+    monkeypatch.setattr(daemon_cmd, "_windows_process_command", command)
+    return process
+
+
 @pytest.mark.parametrize("mtime", [1, 1700000100.5, 2000000000])
 def test_clock_adjustment_does_not_discard_registered_daemon(linux_process, mtime):
     daemon_cmd._write_pid(4321, "127.0.0.1", 8899)
@@ -247,15 +285,67 @@ def test_child_promotion_preserves_the_child_identity(linux_process):
     assert daemon_cmd._read_pid_identity()["pid"] == 9876
 
 
-@pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_non_linux_legacy_liveness_is_unchanged(linux_process, monkeypatch, platform):
+def test_macos_legacy_liveness_is_unchanged(linux_process, monkeypatch):
     # The mocked lock must still use this test host's filesystem locking API.
-    monkeypatch.setattr(daemon_cmd.sys, "platform", platform)
+    monkeypatch.setattr(daemon_cmd.sys, "platform", "darwin")
     linux_process["readable"] = False
     daemon_cmd._write_pid(4321, "127.0.0.1", 8899)
 
     assert daemon_cmd._read_pid() == 4321
     assert daemon_cmd._read_pid_identity() == {}
+
+
+def test_windows_legacy_server_registration_migrates_to_process_identity(windows_process):
+    daemon_cmd._PID_FILE.write_text("3556")
+    daemon_cmd._STATE_FILE.write_text(
+        json.dumps({"pid": 3556, "host": "127.0.0.1", "port": 8000})
+    )
+
+    assert daemon_cmd._read_pid() == 3556
+    assert daemon_cmd._read_pid_identity() == windows_process["identities"][3556]
+
+
+def test_windows_recycled_pid_does_not_block_new_server(windows_process):
+    daemon_cmd._PID_FILE.write_text("3556")
+    daemon_cmd._STATE_FILE.write_text(
+        json.dumps({"pid": 3556, "host": "127.0.0.1", "port": 8000})
+    )
+    windows_process["commands"][3556] = [r"C:\Windows\System32\some-other-app.exe"]
+
+    daemon_cmd._write_pid(10320, "127.0.0.1", 8000)
+
+    assert daemon_cmd._read_pid_file() == 10320
+    assert daemon_cmd._read_state()["pid"] == 10320
+    assert daemon_cmd._read_pid_identity() == windows_process["identities"][10320]
+
+
+def test_windows_reused_pid_with_identity_mismatch_is_stale(windows_process):
+    daemon_cmd._PID_FILE.write_text("3556")
+    daemon_cmd._STATE_FILE.write_text(
+        json.dumps({"pid": 3556, "host": "127.0.0.1", "port": 8000})
+    )
+    daemon_cmd._PID_FILE.with_suffix(".identity.json").write_text(
+        json.dumps({"pid": 3556, "created_at": 1699999999.0})
+    )
+
+    assert daemon_cmd._read_pid() is None
+    assert not daemon_cmd._PID_FILE.exists()
+    assert not daemon_cmd._STATE_FILE.exists()
+
+
+def test_windows_inaccessible_process_identity_fails_closed(windows_process, monkeypatch):
+    daemon_cmd._PID_FILE.write_text("3556")
+    daemon_cmd._STATE_FILE.write_text(
+        json.dumps({"pid": 3556, "host": "127.0.0.1", "port": 8000})
+    )
+    monkeypatch.setattr(
+        daemon_cmd,
+        "_windows_process_identity",
+        Mock(side_effect=PermissionError("access denied")),
+    )
+
+    assert daemon_cmd._read_pid() == 3556
+    assert daemon_cmd._PID_FILE.read_text() == "3556"
 
 
 @pytest.mark.parametrize(

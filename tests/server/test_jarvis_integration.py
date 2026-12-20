@@ -564,6 +564,44 @@ def test_webview_cannot_request_approval_challenge_without_native_intent():
     assert len(service.challenge_requests) == 1
 
 
+@pytest.mark.parametrize(
+    ("category", "expected_detail"),
+    [
+        ("TARGET_NOT_FOUND", "target_not_found"),
+        ("TARGET_STALE", "target_stale"),
+        ("TARGET_AMBIGUOUS", "target_ambiguous"),
+    ],
+)
+def test_v2_target_resolution_rejection_is_a_conflict_not_internal_error(
+    category, expected_detail
+):
+    from jarvis_core.contracts.common import FailureCategory
+    from jarvis_core.lifecycle.coordinator import TargetResolutionError
+    from openjarvis.server.routes import create_v2_desktop_approval_challenge
+
+    class V2Service:
+        challenge_requests = 0
+
+        def require_local_principal(self):
+            return None
+
+        def create_v2_native_approval_prompt(self, **kwargs):
+            self.challenge_requests += 1
+            raise TargetResolutionError(
+                getattr(FailureCategory, category), "The authorized window no longer matches"
+            )
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.raw_body = b'{"purpose":"native-review"}'
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(create_v2_desktop_approval_challenge("task-1", request))
+    assert error.value.status_code == 409
+    assert expected_detail in error.value.detail
+    assert "authorized window no longer matches" in error.value.detail
+    assert service.challenge_requests == 1
+
+
 def test_native_decision_signer_is_not_registered_for_webview_ipc():
     from pathlib import Path
 

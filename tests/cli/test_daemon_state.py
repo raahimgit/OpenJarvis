@@ -21,6 +21,14 @@ def state_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon_cmd, "_PID_FILE", tmp_path / "server.pid")
     monkeypatch.setattr(daemon_cmd, "_STATE_FILE", tmp_path / "server.json")
     monkeypatch.setattr(daemon_cmd, "DEFAULT_CONFIG_DIR", tmp_path)
+    if daemon_cmd.sys.platform == "win32":
+        # These tests use synthetic PIDs. Model stable Windows process identity
+        # alongside the liveness checks rather than querying the host process table.
+        monkeypatch.setattr(
+            daemon_cmd,
+            "_windows_process_identity",
+            lambda pid: {"pid": pid, "created_at": float(pid)},
+        )
     return tmp_path
 
 
