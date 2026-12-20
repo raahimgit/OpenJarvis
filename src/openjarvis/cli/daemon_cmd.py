@@ -310,6 +310,31 @@ def _clear_state_unlocked(pid: int) -> None:
         _PID_FILE.with_suffix(".identity.json").unlink(missing_ok=True)
 
 
+def _registered_pid_owns_listener(pid: int, port: int) -> bool | None:
+    """Return whether the registered process still owns its advertised port.
+
+    ``None`` means the OS denied or could not provide socket ownership data;
+    callers must preserve the registration in that case. A successful new
+    bind can reuse a port after an old server exits while its process is still
+    unwinding, so process liveness alone is insufficient to identify an active
+    daemon during registration.
+    """
+    import psutil
+
+    try:
+        process = psutil.Process(pid)
+        connections = process.net_connections(kind="inet")
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.AccessDenied, OSError):
+        return None
+    return any(
+        connection.status == psutil.CONN_LISTEN
+        and getattr(connection.laddr, "port", None) == port
+        for connection in connections
+    )
+
+
 def _read_pid_unlocked() -> int | None:
     """Read and clean up daemon state while the state lock is held."""
     pid = _read_pid_file()
@@ -366,7 +391,19 @@ def _write_pid_unlocked(
         # Keep the actual PID and bound address in either ordering.
         return
     if existing is not None and existing != pid and _registered_pid_alive(existing):
-        if not (ready and same_launch and current.get("ready") is False):
+        if ready and not same_launch and current.get("pid") == existing:
+            old_port = current.get("port")
+            if type(old_port) is int and 0 < old_port <= 65535:
+                owns_listener = _registered_pid_owns_listener(existing, old_port)
+                if owns_listener is False:
+                    # The PID is still alive, but it no longer owns the
+                    # listener recorded for it. Remove only its registration;
+                    # never terminate a process during bookkeeping.
+                    _clear_state_unlocked(existing)
+                    existing = None
+        if existing is not None and not (
+            ready and same_launch and current.get("ready") is False
+        ):
             raise RuntimeError(f"Another server is already registered (PID {existing})")
     identity = (
         _linux_process_identity(pid)

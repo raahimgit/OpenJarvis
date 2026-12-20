@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
+import psutil
 from click.testing import CliRunner
 
 from openjarvis.cli import daemon_cmd
@@ -206,6 +208,79 @@ def test_other_launcher_cannot_replace_ready_server(state_dir, monkeypatch):
 
     assert daemon_cmd._read_pid_file() == 9876
     assert daemon_cmd._read_state()["port"] == 8899
+
+
+def test_new_server_reclaims_registration_when_live_old_pid_no_longer_owns_listener(
+    state_dir, monkeypatch
+):
+    daemon_cmd.record_server_state(111, "127.0.0.1", 8899)
+    monkeypatch.setattr(daemon_cmd, "_registered_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        daemon_cmd, "_registered_pid_owns_listener", lambda _pid, _port: False
+    )
+
+    daemon_cmd.record_server_state(222, "127.0.0.1", 8899)
+
+    assert daemon_cmd._read_pid_file() == 222
+    assert daemon_cmd._read_state() == {
+        "pid": 222,
+        "host": "127.0.0.1",
+        "port": 8899,
+    }
+
+
+@pytest.mark.parametrize("listener_state", [True, None])
+def test_registration_is_preserved_when_old_listener_is_live_or_unverifiable(
+    state_dir, monkeypatch, listener_state
+):
+    daemon_cmd.record_server_state(111, "127.0.0.1", 8899)
+    monkeypatch.setattr(daemon_cmd, "_registered_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        daemon_cmd,
+        "_registered_pid_owns_listener",
+        lambda _pid, _port: listener_state,
+    )
+
+    with pytest.raises(RuntimeError, match="Another server is already registered"):
+        daemon_cmd.record_server_state(222, "127.0.0.1", 8899)
+
+    assert daemon_cmd._read_pid_file() == 111
+    assert daemon_cmd._read_state()["pid"] == 111
+
+
+@pytest.mark.parametrize("owns_listener", [True, False])
+def test_registered_listener_check_uses_process_socket_ownership(
+    monkeypatch, owns_listener
+):
+    class Process:
+        def __init__(self, _pid):
+            pass
+
+        def net_connections(self, *, kind):
+            assert kind == "inet"
+            if owns_listener:
+                return [SimpleNamespace(
+                    status=psutil.CONN_LISTEN,
+                    laddr=SimpleNamespace(port=8899),
+                )]
+            return []
+
+    monkeypatch.setattr(psutil, "Process", Process)
+    assert daemon_cmd._registered_pid_owns_listener(111, 8899) is owns_listener
+
+
+def test_registered_listener_check_fails_closed_when_socket_ownership_is_denied(
+    monkeypatch,
+):
+    class Process:
+        def __init__(self, _pid):
+            pass
+
+        def net_connections(self, *, kind):
+            raise psutil.AccessDenied(111)
+
+    monkeypatch.setattr(psutil, "Process", Process)
+    assert daemon_cmd._registered_pid_owns_listener(111, 8899) is None
 
 
 def test_pending_start_does_not_claim_an_address_is_listening(state_dir, monkeypatch):

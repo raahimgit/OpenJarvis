@@ -3115,17 +3115,7 @@ async fn review_pending_v2_desktop_task(
 ) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-    let Some(_guard) = begin_v2_native_review() else {
-        let _ = app
-            .dialog()
-            .message("A JCS V2 review is already open. Finish or dismiss that review before starting another.")
-            .title("OpenJarvis — V2 review already active")
-            .kind(MessageDialogKind::Info)
-            .blocking_show_with_result();
-        return;
-    };
-    if let Err(error) =
-        review_pending_v2_desktop_task_inner(app.clone(), status, session, requested_task_id).await
+    if let Err(error) = run_v2_desktop_review(app.clone(), status, session, requested_task_id).await
     {
         let dialog = app
             .dialog()
@@ -3138,6 +3128,21 @@ async fn review_pending_v2_desktop_task(
             let _ = dialog.blocking_show_with_result();
         }
     }
+}
+
+/// Run one native review while preserving its failure for callers such as the
+/// main task panel. Tray callers display the returned error in a native dialog.
+async fn run_v2_desktop_review(
+    app: tauri::AppHandle,
+    status: SharedStatus,
+    session: SharedApprovalSession,
+    requested_task_id: Option<String>,
+) -> Result<(), String> {
+    let _guard = begin_v2_native_review().ok_or_else(|| {
+        "A JCS V2 review is already open. Finish or dismiss that review before starting another."
+            .to_string()
+    })?;
+    review_pending_v2_desktop_task_inner(app, status, session, requested_task_id).await
 }
 
 async fn review_pending_v2_desktop_task_inner(
@@ -3507,14 +3512,13 @@ async fn review_v2_task_from_ui(
     if task_id.is_empty() || task_id.len() > 128 {
         return Err("Invalid task ID for native review".into());
     }
-    review_pending_v2_desktop_task(
+    run_v2_desktop_review(
         app,
         status.inner().clone(),
         session.inner().clone(),
         Some(task_id),
     )
-    .await;
-    Ok(())
+    .await
 }
 
 async fn v2_response_body(response: reqwest::Response, context: &str) -> Result<String, String> {

@@ -203,4 +203,15 @@ describe('JarvisTaskPanel (isolated frontend component tests)', () => {
     await waitFor(() => expect(reviewDesktopTask).toHaveBeenCalledWith('task-e2e-1'));
     await waitFor(() => expect(listDesktopTasks).toHaveBeenCalledTimes(2));
   });
+
+  it('shows native review failures in the task panel instead of treating them as success', async () => {
+    listDesktopTasks.mockResolvedValue([sampleTask]);
+    reviewDesktopTask.mockRejectedValue(new Error('Approval challenge was rejected (HTTP 409).'));
+    render(<JarvisTaskPanel />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Review and authorize' }));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('Approval challenge was rejected (HTTP 409).');
+    expect(listDesktopTasks).toHaveBeenCalledTimes(1);
+  });
 });
