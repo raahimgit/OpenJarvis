@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "vite",
     "build": "node node_modules/typescript/bin/tsc -b && node node_modules/vite/bin/vite.js build",
-    "build:tauri": "node node_modules/typescript/bin/tsc -b && node node_modules/vite/bin/vite.js build --outDir dist",
+    "build:tauri": "node node_modules/typescript/bin/tsc -b && node node_modules/vite/bin/vite.js build --mode tauri --outDir dist && node scripts/verify-tauri-dist.mjs",
     "build:tauri:wdio:frontend": "node e2e/build-frontend-wdio.mjs",
     "preview": "vite preview",
     "tauri": "tauri",

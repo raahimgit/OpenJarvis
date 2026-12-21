@@ -13,6 +13,36 @@ use tokio::sync::Mutex;
 const OLLAMA_PORT: u16 = 11434;
 const JARVIS_PORT: u16 = 8000;
 const DESKTOP_TASK_API_VERSION: &str = "1";
+const TAURI_PWA_CACHE_MIGRATION_JS: &str = r#"
+(() => {
+  const key = '__openjarvis_tauri_pwa_cleanup_attempts_v1';
+  const attempts = Number(sessionStorage.getItem(key) || '0');
+  if (attempts >= 2 || !('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.getRegistrations().then(async (registrations) => {
+    const origin = location.origin;
+    const appRegistrations = registrations.filter((registration) => {
+      try { return new URL(registration.scope).origin === origin; }
+      catch { return false; }
+    });
+    if (!appRegistrations.length) {
+      sessionStorage.setItem(key, '2');
+      return;
+    }
+    sessionStorage.setItem(key, String(attempts + 1));
+    await Promise.all(appRegistrations.map((registration) => registration.unregister()));
+    const cachesToClear = (await caches.keys()).filter((name) => name.startsWith('workbox-'));
+    await Promise.all(cachesToClear.map((name) => caches.delete(name)));
+    location.reload();
+  }).catch((error) => console.error('OpenJarvis could not clear its retired desktop service worker:', error));
+})();
+"#;
+
+fn is_tauri_app_url(url: &tauri::Url) -> bool {
+    (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+        || ((url.scheme() == "http" || url.scheme() == "https")
+            && url.host_str() == Some("tauri.localhost"))
+}
+
 #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 const DESKTOP_UV_SYNC_COMMAND: &str =
     "uv sync --extra desktop --extra inference-cloud --extra inference-google --group desktop-native --inexact";
@@ -5172,6 +5202,13 @@ pub fn run() {
     let boot_approval_ref = approval_session.clone();
 
     let builder = tauri::Builder::default()
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished
+                && is_tauri_app_url(payload.url())
+            {
+                let _ = webview.eval(TAURI_PWA_CACHE_MIGRATION_JS);
+            }
+        })
         .manage(backend.clone())
         .manage(status.clone())
         .manage(approval_session.clone())
@@ -5541,6 +5578,22 @@ mod tests {
             desktop_task_route_error(DesktopTaskRouteStatus::ServiceUnavailable)
                 .contains("Jarvis Core task service is unavailable")
         );
+    }
+
+    #[test]
+    fn retired_pwa_cleanup_only_runs_for_tauri_application_origins() {
+        assert!(is_tauri_app_url(
+            &tauri::Url::parse("tauri://localhost/index.html").unwrap()
+        ));
+        assert!(is_tauri_app_url(
+            &tauri::Url::parse("http://tauri.localhost/index.html").unwrap()
+        ));
+        assert!(!is_tauri_app_url(
+            &tauri::Url::parse("http://localhost:5173/index.html").unwrap()
+        ));
+        assert!(!is_tauri_app_url(
+            &tauri::Url::parse("https://example.com/").unwrap()
+        ));
     }
 
     #[test]

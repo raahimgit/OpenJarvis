@@ -13,7 +13,9 @@ const apiTarget = process.env.OPENJARVIS_VITE_PROXY_TARGET
   || process.env.VITE_API_URL
   || 'http://localhost:8000';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const desktopBuild = mode === 'tauri';
+  return {
   resolve: {
     alias: {
       '@': path.resolve(import.meta.dirname, './src'),
@@ -22,25 +24,29 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
-    VitePWA({
-      registerType: 'autoUpdate',
-      manifest: {
-        name: 'OpenJarvis',
-        short_name: 'Jarvis',
-        description: 'On-device AI assistant',
-        theme_color: '#161618',
-        background_color: '#161618',
-        display: 'standalone',
-        icons: [
-          { src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png' },
-          { src: 'pwa-512x512.png', sizes: '512x512', type: 'image/png' },
-        ],
-      },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//],
-      },
-    }),
+    ...(!desktopBuild
+      ? [
+          VitePWA({
+            registerType: 'autoUpdate',
+            manifest: {
+              name: 'OpenJarvis',
+              short_name: 'Jarvis',
+              description: 'On-device AI assistant',
+              theme_color: '#161618',
+              background_color: '#161618',
+              display: 'standalone',
+              icons: [
+                { src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png' },
+                { src: 'pwa-512x512.png', sizes: '512x512', type: 'image/png' },
+              ],
+            },
+            workbox: {
+              globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+              navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//],
+            },
+          }),
+        ]
+      : []),
   ],
   build: {
     outDir: '../src/openjarvis/server/static',
@@ -79,4 +85,5 @@ export default defineConfig({
       '/api': apiTarget,
     },
   },
+  };
 });
