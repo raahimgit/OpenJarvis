@@ -36,7 +36,13 @@ function Invoke-Step {
         [Parameter(Mandatory = $true)][string]$LogFile
     )
     Write-Host "==> $Name" -ForegroundColor Cyan
-    & $Command 2>&1 | Tee-Object -FilePath $LogFile
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Command 2>&1 | Tee-Object -FilePath $LogFile
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Step '$Name' failed with exit code $LASTEXITCODE. See $LogFile"
     }
