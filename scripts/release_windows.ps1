@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$SourceRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [string]$SourceRoot = "",
     [string]$ReleaseRoot = "",
     [string]$ExpectedRemoteSubstring = "raahimgit/OpenJarvis",
     [string]$ExpectedBranch = "main",
@@ -62,6 +62,10 @@ function Get-DirectoryManifestHash {
     }
 }
 
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $SourceRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..")).Path
+}
 $sourceRootResolved = (Resolve-Path -LiteralPath $SourceRoot).Path
 if ([string]::IsNullOrWhiteSpace($ReleaseRoot)) {
     $ReleaseRoot = Join-Path $sourceRootResolved "release"
