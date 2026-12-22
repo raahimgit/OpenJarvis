@@ -623,6 +623,76 @@ def test_chat_rejects_notepad_plan_values_that_conflict_with_explicit_request(
     assert service.proposed is False
 
 
+def test_chat_deterministically_plans_explicit_documents_txt_without_llm():
+    from openjarvis.server.routes import interpret_v2_desktop_instruction
+
+    requested_text = "Jarvis successfully executed and independently verified this task."
+    instruction = (
+        "Create a text document named JarvisAcceptance.txt in my Documents folder "
+        f"containing: {requested_text}"
+    )
+
+    class FailingPlanner:
+        def generate(self, *_args, **_kwargs):
+            raise AssertionError("Deterministic Documents .txt request must not rely on the LLM")
+
+    class V2Service:
+        proposed = None
+
+        def require_local_principal(self):
+            return None
+
+        def propose_v2_notepad_create_save(self, **kwargs):
+            self.proposed = kwargs
+            return SimpleNamespace(task_id="task-det-doc")
+
+        def get_status(self, **kwargs):
+            return {"task": {"task_id": kwargs["task_id"], "state": "proposed", "digest_scheme": "jarvis-jcs-sha256-v2"}, "actions": []}
+
+    service = V2Service()
+    request = RawRequestStub(service, {})
+    request.app.state.engine = FailingPlanner()
+    request.app.state.model = "qwen3.5:2b"
+    request.raw_body = json.dumps({"instruction": instruction}).encode()
+
+    result = asyncio.run(interpret_v2_desktop_instruction(request))
+
+    assert result["status"] == "proposal_created"
+    assert service.proposed == {
+        "identity": None,
+        "text": requested_text,
+        "filename": "JarvisAcceptance.txt",
+    }
+
+
+def test_cancel_v2_desktop_proposal_rejects_non_proposed_and_cancels_proposed():
+    from openjarvis.server.routes import cancel_v2_desktop_proposal
+
+    class V2Service:
+        def __init__(self, state: str):
+            self.state = state
+            self.cancelled_id = None
+
+        def require_local_principal(self):
+            return None
+
+        def cancel_v2_proposal(self, *, identity, task_id):
+            if self.state != "proposed":
+                raise ValueError(f"Only a pending PROPOSED V2 task can be cancelled (state={self.state})")
+            self.cancelled_id = task_id
+            return {"task": {"task_id": task_id, "state": "cancelled"}, "actions": []}
+
+    ok_svc = V2Service("proposed")
+    ok_res = asyncio.run(cancel_v2_desktop_proposal("task-stale-1", RawRequestStub(ok_svc, {})))
+    assert ok_svc.cancelled_id == "task-stale-1"
+    assert ok_res["task"]["state"] == "cancelled"
+
+    bad_svc = V2Service("verified")
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(cancel_v2_desktop_proposal("task-done-1", RawRequestStub(bad_svc, {})))
+    assert exc_info.value.status_code == 409
+
+
 def test_chat_rejects_incomplete_model_plan_without_proposing(monkeypatch):
     from openjarvis.server.routes import interpret_v2_desktop_instruction
 

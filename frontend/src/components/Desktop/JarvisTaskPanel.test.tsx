@@ -6,13 +6,15 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { JarvisDesktopTask } from '../../lib/jarvis-tasks';
 
-const { interpretDesktopInstruction, listDesktopTasks, reviewDesktopTask } = vi.hoisted(() => ({
+const { cancelDesktopTask, interpretDesktopInstruction, listDesktopTasks, reviewDesktopTask } = vi.hoisted(() => ({
+  cancelDesktopTask: vi.fn(),
   interpretDesktopInstruction: vi.fn(),
   listDesktopTasks: vi.fn(),
   reviewDesktopTask: vi.fn(),
 }));
 
 vi.mock('../../lib/jarvis-tasks', () => ({
+  cancelDesktopTask,
   interpretDesktopInstruction,
   listDesktopTasks,
   reviewDesktopTask,
@@ -72,6 +74,7 @@ const sampleNotepadTask: JarvisDesktopTask = {
 
 describe('JarvisTaskPanel (isolated frontend component tests)', () => {
   beforeEach(() => {
+    cancelDesktopTask.mockReset();
     listDesktopTasks.mockReset();
     interpretDesktopInstruction.mockReset();
     reviewDesktopTask.mockReset();
@@ -213,5 +216,47 @@ describe('JarvisTaskPanel (isolated frontend component tests)', () => {
 
     expect((await screen.findByRole('alert')).textContent).toContain('Approval challenge was rejected (HTTP 409).');
     expect(listDesktopTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves raw string errors rejected by Tauri invoke across background refreshes', async () => {
+    vi.useFakeTimers();
+    try {
+      listDesktopTasks.mockResolvedValue([sampleTask]);
+      reviewDesktopTask.mockRejectedValue(
+        'Approval challenge for task task-e2e-1 was rejected (HTTP 409 Conflict): {"detail":"Target resolution failed (target_not_found)"}',
+      );
+      render(<JarvisTaskPanel />);
+
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Review and authorize' })).toBeTruthy());
+      fireEvent.click(screen.getByRole('button', { name: 'Review and authorize' }));
+
+      await vi.waitFor(() => {
+        expect(screen.getByRole('alert').textContent).toContain('Target resolution failed (target_not_found)');
+      });
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(screen.getByRole('alert').textContent).toContain('Target resolution failed (target_not_found)');
+      expect(listDesktopTasks).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('allows dismissing a stale pending proposal and disables review when expired', async () => {
+    const expiredTask: JarvisDesktopTask = {
+      ...sampleTask,
+      task: { ...sampleTask.task, task_id: 'task-expired-1', expires_at_utc: '2020-01-01T00:00:00+00:00' },
+    };
+    listDesktopTasks.mockResolvedValueOnce([expiredTask]).mockResolvedValueOnce([]);
+    cancelDesktopTask.mockResolvedValueOnce({ ...expiredTask, task: { ...expiredTask.task, state: 'cancelled' } });
+    render(<JarvisTaskPanel />);
+
+    expect(await screen.findByText('Expired proposal')).toBeTruthy();
+    const reviewBtn = screen.getByRole('button', { name: 'Expired' }) as HTMLButtonElement;
+    expect(reviewBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss proposal' }));
+    await waitFor(() => expect(cancelDesktopTask).toHaveBeenCalledWith('task-expired-1'));
+    expect(await screen.findByText('No desktop tasks yet.')).toBeTruthy();
   });
 });

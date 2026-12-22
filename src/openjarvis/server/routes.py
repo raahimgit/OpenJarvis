@@ -61,6 +61,42 @@ _DESKTOP_ACTION_LEAD = re.compile(
 )
 
 
+_DETERMINISTIC_NOTEPAD_DOC_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:create|make|write)\s+"
+    r"(?:a\s+)?(?:new\s+)?(?:text\s+)?(?:document|file|note)\s+"
+    r"(?:named|called)\s+[\"']?(?P<filename>[A-Za-z0-9][A-Za-z0-9._ -]{0,230}\.txt)[\"']?\s+"
+    r"in\s+(?:my\s+)?documents(?:\s+folder)?\s+"
+    r"containing\s*:\s*(?P<text>.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_UNSUPPORTED_DOC_SIDE_EFFECTS = re.compile(
+    r"\b(?:close|exit|quit|email|upload|send|share|delete|remove|overwrite)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_deterministic_notepad_create_save(instruction: str) -> dict[str, Any] | None:
+    """Parse an unambiguous Documents .txt create-and-save request without an LLM."""
+    text = instruction.strip()
+    match = _DETERMINISTIC_NOTEPAD_DOC_PATTERN.fullmatch(text)
+    if not match:
+        return None
+    filename = match.group("filename").strip()
+    body_text = match.group("text").strip()
+    if not filename or not body_text:
+        return None
+    if "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    if _UNSUPPORTED_DOC_SIDE_EFFECTS.search(text.split(":", 1)[0]):
+        return None
+    return {
+        "kind": "notepad_create_save",
+        "filename": filename,
+        "text": body_text,
+        "steps": ["open_notepad", "enter_text", "save_document", "verify_saved_file"],
+    }
+
+
 def _classify_desktop_instruction(instruction: str) -> tuple[str, str | None]:
     """Recognize only one exact-title activation; never extract a partial plan."""
     text = instruction.strip()
@@ -85,15 +121,19 @@ async def interpret_v2_desktop_instruction(request: Request):
     kind, title = _classify_desktop_instruction(instruction)
     deterministic_kind = kind
     explicit_action_intent = _DESKTOP_ACTION_LEAD.match(instruction.strip()) is not None
-    notepad_plan: dict[str, Any] | None = None
+    notepad_plan: dict[str, Any] | None = _parse_deterministic_notepad_create_save(instruction)
+    if notepad_plan is not None:
+        kind = "notepad_create_save"
+        deterministic_kind = "notepad_create_save"
     engine = getattr(request.app.state, "engine", None)
     model = getattr(request.app.state, "model", "")
-    # Exact window activation is already completely specified by the user's
-    # exact-title instruction. Do not ask a probabilistic planner to rewrite
-    # its target. Other action requests may use the model to produce a bounded
-    # registered plan, but a "conversation" classification cannot erase an
-    # explicit action request and an inferred activation title is never valid.
-    if engine is not None and model and deterministic_kind != "activate_window":
+    # Exact window activation and unambiguous Documents .txt create-and-save
+    # requests are completely specified by the user's instruction. Do not ask
+    # a small local model to rewrite or misclassify them. Other action requests
+    # may use the model to produce a bounded registered plan, but a
+    # "conversation" classification cannot erase an explicit action request and
+    # an inferred activation title is never valid.
+    if engine is not None and model and deterministic_kind not in {"activate_window", "notepad_create_save"}:
         system = Message(
             role=Role.SYSTEM,
             content=(
@@ -282,6 +322,23 @@ async def list_v2_desktop_tasks(request: Request):
         raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
     identity = _local_jarvis_identity(service)
     return _serialize_task_response(service.list_owned_v2(identity=identity))
+
+
+@router.post("/v2/desktop/tasks/{task_id}/cancel")
+async def cancel_v2_desktop_proposal(task_id: str, request: Request):
+    """Cancel an unapproved pending V2 proposal so stale items leave the queue."""
+    service = getattr(request.app.state, "jarvis_task_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Jarvis Core integration is not configured")
+    identity = _local_jarvis_identity(service)
+    try:
+        return _serialize_task_response(service.cancel_v2_proposal(identity=identity, task_id=task_id))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/v2/desktop/tasks/{task_id}")

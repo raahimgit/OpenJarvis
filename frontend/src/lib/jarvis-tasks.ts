@@ -14,7 +14,14 @@ export interface JarvisDesktopAction {
 }
 
 export interface JarvisDesktopTask {
-  task: { task_id: string; state: string; goal_summary: string; plan_digest: string; digest_scheme?: string };
+  task: {
+    task_id: string;
+    state: string;
+    goal_summary: string;
+    plan_digest: string;
+    digest_scheme?: string;
+    expires_at_utc?: string | null;
+  };
   actions: JarvisDesktopAction[];
   attempts?: Array<{ attempt_id: string; state: string; failure?: { code?: string; message?: string } | null }>;
 }
@@ -81,6 +88,24 @@ export async function reviewDesktopTask(taskId: string): Promise<void> {
   if (!isTauri()) throw new Error('Native approval is available only in the desktop app.');
   const { invoke } = await import('@tauri-apps/api/core');
   await invoke<void>('review_v2_task_from_ui', { taskId });
+}
+
+/** Dismiss/cancel an unapproved pending V2 proposal. */
+export async function cancelDesktopTask(taskId: string): Promise<JarvisDesktopTask> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) throw new Error('Invalid desktop task ID.');
+  if (!isTauri()) throw new Error('Desktop tasks are available only in the native app.');
+  const response = await taskApiFetch(`/v2/desktop/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const body = await response.json() as { detail?: unknown };
+      if (typeof body.detail === 'string') detail = body.detail;
+    } catch { /* keep the status-based message */ }
+    throw new Error(detail || `Could not dismiss desktop task (${response.status}).`);
+  }
+  return response.json() as Promise<JarvisDesktopTask>;
 }
 
 export async function getDesktopTaskStatus(taskId: string): Promise<JarvisDesktopTask> {

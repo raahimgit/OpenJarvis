@@ -984,6 +984,14 @@ class JarvisTaskService:
             self._status(task) for task in tasks
         )
 
+    def cancel_v2_proposal(self, *, identity: object, task_id: str) -> TaskStatus:
+        """Cancel an unapproved PROPOSED V2 task while preserving audit history."""
+        principal_id = self._principal_id(identity)
+        task, _ = self._require_v2_task(task_id, principal_id)
+        if task.state != TaskState.PROPOSED:
+            raise ValueError(f"Only a pending PROPOSED V2 task can be cancelled (state={task.state.value})")
+        return self._status(self._coordinator.cancel_task(task))
+
     def reconcile(self, *, identity: object, task_id: str) -> TaskStatus:
         principal_id = self._principal_id(identity)
         task = self._get_owned_task(task_id, principal_id)
